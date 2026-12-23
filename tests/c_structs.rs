@@ -302,6 +302,8 @@ fn writable_slot_beyond_nul() {
 "#;
     std::fs::write(dir.join("src/lib.rs"), format!("{lib}\n{slot_test}")).unwrap();
     let port = common::rust_stubs(&port);
+    // The gate would read the unported functions left in it.
+    std::fs::remove_file(dir.join("src/port.blood")).unwrap();
     let head = port.split("\n/// Port of").next().unwrap();
     std::fs::write(dir.join("src/port.rs"), format!("{head}\n{PORT}")).unwrap();
     let fmt = Command::new("cargo")
