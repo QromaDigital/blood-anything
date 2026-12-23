@@ -34,6 +34,7 @@ fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env 
     if args[0] == "explain" { return explain(rest)? }
     if args[0] == "rules" { return rules(rest)? }
     if args[0] == "log" { return log(rest)? }
+    if args[0] == "new" { return new_app(rest)? }
     if args[0] == "clean" { return clean(rest)? }
     if args[0] == "bench" { return bench(rest)? }
     if args[0] == "cases" { return cases(rest)? }

@@ -1,0 +1,142 @@
+// `new`: the files of an app started in Blood, from src/spec.rs.
+namespace blood_anything
+
+/// A path as a command hint shows it, quoted for the shell in use. Spellings with quotes, `$$` or
+/// letters outside ASCII are Rust's.
+fn cli_path(path: str) -> str needs { std.sys.Env } fails { NotPorted } {
+    if path.is_empty() || path.starts_with("-") { fail NotPorted {} }
+    let plain = true
+    let posix = !(std.os.target() is .Windows) || std.sys.Env.var_bytes("MSYSTEM").is_some()
+    let safe = if posix { "/:.-_+=,@%" } else { "/:.-_+=" }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b > 126 || b == 34 || b == 36 || b == 39 || b == 96 { fail NotPorted {} }
+        let known = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || safe.contains(path[i..i + 1])
+        if !known { plain = false }
+    }
+    if plain { return path.clone() }
+    if posix { return "'$path'" }
+    if path.ends_with("\\") { fail NotPorted {} }
+    "\"$path\""
+}
+
+fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+fn is_app_name(name: str) -> bool {
+    if name.is_empty() || !is_letter(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_letter(b) && !(b >= 48 && b <= 57) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+fn spec_template(name: str) -> str {
+    r#"# NAME
+
+What NAME does, in a few sentences: who runs it, what goes in, what comes out.
+
+## Inputs
+
+Arguments, standard input and files it reads.
+
+## Outputs
+
+What it prints, the files it writes and its exit codes.
+
+## Errors
+
+What it does with bad input: the message, where it goes and the exit code.
+
+## Out of scope
+
+What it does not do.
+
+## Open questions
+
+One line per question the spec does not answer yet, as `- [ ] the question`. Once the user answers, write it as `- [x] the question: the answer`. `blood-anything spec check` does not call the app done while a question is open.
+"#.replace("NAME", name)
+}
+
+fn app_files(name: str) -> Vec<(str, str)> {
+    let package = std.text.ascii_lower_str(name.replace("-", "_"))
+    let config: Vec<str> = [
+        pair("schema", "\"blood-anything/app-cases@1\""), pair("name", json_string(name)), pair("run", "[]"),
+        pair("timeout_secs", "30"),
+    ]
+    [
+        ("package.blood", "Package {\n    name: \"$package\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"$package.main\"\n}\n"),
+        ("src/main.blood", "namespace $package\n\npub fn main() -> u8 needs { std.sys.Host } {\n    std.sys.Stdio.eprintln(\"$name: not written yet, see spec/SPEC.md\")\n    1\n}\n"),
+        (".gitignore", "/target\n/.blood\n"),
+        ("spec/SPEC.md", spec_template(name)),
+        ("spec/RULES.md", "# Rules\n\nBehavior the app must keep, learned from corrections. Add one with `blood-anything rules --add`.\n\n"),
+        ("spec/cases/blood-anything.json", pretty(json_object(config))),
+        ("spec/cases/hello.toml", "bin.name = \"$name\"\nargs = [\"world\"]\nstatus.code = 0\nfs.sandbox = true\n"),
+        ("spec/cases/hello.stdout", "Hello, world!\n"),
+    ]
+}
+
+/// Creates `path`, refusing one that is there: the folder was empty a moment ago.
+fn create_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let failed: Option<std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; .None } catch { e => .Some(e) }
+    std.sys.Fs.close(move fd)?
+    if failed is .Some(e) { fail e }
+}
+
+pub fn new_app(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { NotPorted, Refused } {
+    let rest: Vec<str> = []
+    let named: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--name" && i + 1 < args.len() && named.is_none() {
+            named = .Some(args[i + 1].clone())
+            i = i + 1
+        } else if args[i].starts_with("--name=") && named.is_none() {
+            named = .Some(args[i][7..args[i].len()].clone())
+        } else {
+            rest.push(args[i].clone())
+        }
+        i = i + 1
+    }
+    // The folder is required.
+    if rest.is_empty() || (rest.len() == 1 && rest[0] == "--json") { fail NotPorted {} }
+    let given = folder_args(rest)?
+    let dir = absolute(given.root)?
+    let last: u64 = 0
+    for at in 0..dir.len() { if is_separator(dir.byte(at)) { last = at + 1 } }
+    let name = named ?? dir[last..dir.len()].clone()
+    if !is_app_name(name) { fail NotPorted {} }
+    if exists(dir)? {
+        let empty = try { std.sys.Fs.stat(dir)?.kind == .Dir && std.sys.Fs.list(dir)?.is_empty() } catch { std.sys.IoError { .. } => fail NotPorted {} }
+        if !empty { fail NotPorted {} }
+    }
+    let hint = cli_path(dir)?
+    let files = app_files(name)
+    let listed: Vec<str> = []
+    for (path, text) in files {
+        let file = join(dir, path)
+        let slash = file.rfind("/") ?? 0
+        let folder = if path.contains("/") { file[0..slash].clone() } else { dir.clone() }
+        // Rust would refuse the half-made folder, so a failure ends here.
+        try {
+            std.sys.Fs.make_dir_all(folder)?
+            create_file(file, text)?
+        } catch { std.sys.IoError { .. } => fail Refused { message: "writing $file: the file could not be written" } }
+        listed.push(path.clone())
+    }
+    if given.json {
+        return pretty(json_object([pair("dir", json_string(dir)), pair("name", json_string(name)), pair("files", json_strings(listed))]))
+    }
+    let out = "Made $name in $dir:\n"
+    for path in listed { out.push("  $path\n") }
+    let spec = join(dir, "spec")
+    out.push("Next: write what the app does in ${join(spec, "SPEC.md")} and its cases in ${join(spec, "cases")} (hello is an example to replace), then approve them with `blood-anything spec approve $hint`.\n")
+    out
+}
+
+test "app names" {
+    assert is_app_name("a-1_b")
+    assert !is_app_name("1a")
+    assert !is_app_name("")
+}

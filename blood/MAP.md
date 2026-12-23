@@ -21,21 +21,25 @@ command and not by module.
 | --- | --- | --- |
 | `--help`, `-h`, `help`, `--version` | done | `--version --json`, unknown commands |
 | `explain` | done | usage errors |
-| `rules` | done | UTF-16 or a byte-order mark, crates of `bridge`, apps of `new`, the hint for another folder |
+| `rules` | done | UTF-16 or a byte-order mark, crates of `bridge`, apps of `new` |
 | `log` | done | logs with unreadable lines, `--json` with held-out counts, crates of `bridge` |
 | `cases` | reading, `--stats` | `--minimize`, recordings it would refuse |
+| `new` | done | folders or names it refuses, paths with quotes or letters outside ASCII |
 | `clean` | done | caches holding links, a relative `CARGO_TARGET_DIR` |
 | `result` | done | errors |
 | `bench` | `--compare` | measuring, reports it cannot read or that are empty |
 | every other command | open | all of it |
 
-Next, smallest first: the manifest (`src/bridge.rs`), with `contract`, `brief` and `cases --minimize`
-on it, then
-`record`/`diff` (process and harness), the generators (`codegen_*`), the language readers
-(`src/lang`, `src/ts`, `src/obligations`), `gate`, `app`, `mcp`.
+What the rest waits for:
 
-Open question: the language readers use oxc, syn and tree-sitter. tree-sitter is C, which Blood can
-link. oxc and syn are Rust and have no Blood version.
+- `spec`, `app` and `drift` read and write TOML cases: Blood's `toml` package.
+- `contract`, `brief`, `map`, `diff`, `gate`, `report`, `enable` and `cases --minimize` start from the
+  manifest and check the recording against the original's source. That check follows the original's
+  imports (`harness::imported_closure`), so it needs the language readers.
+- The language readers: Blood's `tree_sitter` package for all but TypeScript/JavaScript.
+
+Open question: TypeScript and JavaScript are read with oxc, and Rust source with syn. Both are Rust
+and have no Blood version. Reading those languages with tree-sitter would have to match oxc's answers.
 
 ## Check
 
@@ -46,4 +50,4 @@ the build of `blood/app`:
     BLOOD_ANYTHING_RUST=RUST RUST app replay . --build BLOOD
 
 With `BLOOD_ANYTHING_RUST` naming no file, the cases that fail are the ones that fall back.
-Last run, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 563 of 563 match, 437 without Rust.
+Last run, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 579 of 579 match, 442 without Rust.

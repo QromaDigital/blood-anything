@@ -130,7 +130,7 @@ fn add_rules(root: str, given: Vec<str>) -> Added needs { std.sys.Fs } fails { N
     done ?? fail NotPorted {}
 }
 
-pub fn rules(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted, Refused } {
+pub fn rules(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { NotPorted, Refused } {
     let new: Vec<str> = []
     let rest: Vec<str> = []
     let i: u64 = 0
@@ -171,9 +171,8 @@ pub fn rules(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted, Refu
         return out
     }
     if done.rules.is_empty() {
-        // The hint quotes any other folder for the shell in use.
-        if given.root != "." { fail NotPorted {} }
-        return "No port rules yet in $file. Add one with `blood-anything rules --add \"...\"`.\n"
+        let at = if given.root == "." { "" } else { " ${cli_path(given.root)?}" }
+        return "No port rules yet in $file. Add one with `blood-anything rules$at --add \"...\"`.\n"
     }
     out.push("$file:\n")
     for r in done.rules { out.push("- $r\n") }
