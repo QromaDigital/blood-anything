@@ -1,0 +1,137 @@
+// `clean`: empties the shared cargo target folder, from src/cache.rs.
+namespace blood_anything
+
+/// An absolute path that Rust's `std::path::absolute` would leave as it is.
+fn is_plain_absolute(path: str) -> bool {
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    let start: u64 = if std.os.target() is .Windows { 2 } else { 0 }
+    if path.len() <= start + 1 || (start == 2 && (path.byte(1) != 58 || path.contains("/"))) { return false }
+    let tail = path[start..path.len()].clone()
+    let first = true
+    for p in tail.split(sep) {
+        if first {
+            if !p.is_empty() { return false }
+            first = false
+        } else if p.is_empty() || p.ends_with(".") || p.ends_with(" ") { return false }
+    }
+    true
+}
+
+/// The user's cache folder, as `cache::user_cache` finds it.
+fn user_cache() -> str needs { std.sys.Env } fails { NotPorted } {
+    match std.os.target() {
+        .Windows => env_dir("LOCALAPPDATA") ?? fail NotPorted {},
+        .MacOs => join(join(env_dir("HOME") ?? fail NotPorted {}, "Library"), "Caches"),
+        _ => match env_dir("XDG_CACHE_HOME") {
+            .Some(dir) => dir,
+            .None => join(env_dir("HOME") ?? fail NotPorted {}, ".cache"),
+        },
+    }
+}
+
+fn env_dir(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.is_empty() || v.ends_with(":") { .None } else { .Some(v) }
+}
+
+/// The bytes under `dir`. A link, a name that is not UTF-8 or a folder that cannot be read goes to Rust.
+fn folder_size(dir: str) -> u64 needs { std.sys.Fs } fails { NotPorted } {
+    let total: u64 = 0
+    let left: Vec<str> = [dir.clone()]
+    while !left.is_empty() {
+        let at = left.pop() ?? break
+        let found = try { std.sys.Fs.list_lossless(at)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+        if !found.invalid.is_empty() { fail NotPorted {} }
+        for e in found.entries {
+            let path = join(at, e.name)
+            let s = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+            match s.kind {
+                .File => { total = total + s.len },
+                .Dir => left.push(path),
+                _ => fail NotPorted {},
+            }
+        }
+    }
+    total
+}
+
+/// Removes everything in `dir` but the owners and their lock, holding that lock as a build does.
+fn empty_folder(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(join(dir, "owners.lock"), .ReadWriteCreate)?
+    let failed: Option<std.sys.IoError> = try { remove_entries(lock, dir)?; .None } catch { e => .Some(e) }
+    std.sys.Fs.close(move lock)?
+    if failed is .Some(e) { fail e }
+}
+
+fn remove_entries(lock: std.os.Fd, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(lock, .Exclusive)?
+    for e in std.sys.Fs.list(dir)? {
+        if e.name == "owners.lock" || e.name == "owners.json" { continue }
+        std.sys.Fs.remove_tree(join(dir, e.name))?
+    }
+}
+
+fn human(bytes: u64) -> str {
+    let units: Vec<str> = ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes.to_f64() / 1024.0
+    let unit: u64 = 1
+    // From here one decimal would read `1024.0`.
+    while value >= 1023.95 && unit < 6 {
+        value = value / 1024.0
+        unit = unit + 1
+    }
+    "${std.text.fmt_f64_fixed_ties_even(value, 1)} ${units[unit]}"
+}
+
+pub fn clean(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { NotPorted } {
+    let dry_run = false
+    let force = false
+    let json = false
+    for a in args {
+        if a == "--dry-run" && !dry_run { dry_run = true }
+        else if a == "--force" && !force { force = true }
+        else if a == "--json" && !json { json = true }
+        else { fail NotPorted {} }
+    }
+    // An unreadable value is set all the same: Rust decides what it means.
+    let named = std.sys.Env.var_bytes("CARGO_TARGET_DIR")
+    let from_env = named is .Some(b) && !b.is_empty()
+    let dir = if from_env {
+        std.sys.Env.var("CARGO_TARGET_DIR") ?? fail NotPorted {}
+    } else {
+        join(join(user_cache()?, "blood-anything"), "target")
+    }
+    if from_env && !is_plain_absolute(dir) { fail NotPorted {} }
+    let there = exists(dir)?
+    let bytes: u64 = 0
+    if there {
+        let kind = try { std.sys.Fs.stat(dir)?.kind } catch { std.sys.IoError { .. } => fail NotPorted {} }
+        if kind != .Dir { fail NotPorted {} }
+        bytes = folder_size(dir)?
+    }
+    let removed = !dry_run && (!from_env || force) && there
+    let refused = !dry_run && there && from_env && !force
+    // Rust removes what is left, or says what holds it.
+    if removed { try { empty_folder(dir)? } catch { std.sys.IoError { .. } => fail NotPorted {} } }
+    if json {
+        let out: Vec<str> = [
+            pair("dir", json_string(dir)), pair("bytes", "$bytes"), pair("removed", "$removed"),
+            pair("from_env", "$from_env"), pair("exists", "$there"), pair("dry_run", "$dry_run"),
+        ]
+        if refused { out.push(pair("next", "\"blood-anything clean --force\"")) }
+        return pretty(json_object(out))
+    }
+    if !there { return "nothing to remove: $dir does not exist\n" }
+    let what = "$dir (${human(bytes)})"
+    if removed { return "Removed $what\n" }
+    if refused {
+        return "$what is CARGO_TARGET_DIR, which other cargo projects may share; pass --force to remove it\n"
+    }
+    "would remove $what\n"
+}
+
+test "sizes" {
+    assert human(1023) == "1023 B"
+    assert human(1_048_575) == "1.0 MB"
+}

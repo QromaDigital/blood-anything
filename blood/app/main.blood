@@ -9,12 +9,15 @@ pub struct Refused { message: str }
 @derive(Copy)
 pub struct NotPorted {}
 
-fn answer(args: Vec<str>) -> str needs { std.sys.Fs } fails { Refused, NotPorted } {
+fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused, NotPorted } {
     if args.is_empty() { fail NotPorted {} }
     let rest = args.slice(1, args.len())
     if args[0] == "explain" { return explain(rest)? }
     if args[0] == "rules" { return rules(rest)? }
     if args[0] == "log" { return log(rest)? }
+    if args[0] == "clean" { return clean(rest)? }
+    if args[0] == "bench" { return bench(rest)? }
+    if args[0] == "result" { return result(rest)? }
     fail NotPorted {}
 }
 

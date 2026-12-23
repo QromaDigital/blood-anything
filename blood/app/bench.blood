@@ -1,0 +1,161 @@
+// `bench --compare`: two saved reports side by side, from src/bench_compare.rs.
+namespace blood_anything
+
+struct SavedRow {
+    name: str,
+    cases: u64,
+    original_ns: Option<f64>,
+    blood_ns: Option<f64>,
+    speedup: Option<f64>,
+    failing: bool,
+    /// The row as Rust writes it back.
+    json: str,
+}
+
+fn number(x: std.json.Value) -> Option<f64> fails { NotPorted } {
+    if x is .Null { return .None }
+    let n = x.as_f64() ?? fail NotPorted {}
+    if !std.f64.is_finite(n) { fail NotPorted {} }
+    .Some(n)
+}
+
+fn need_number(v: std.json.Value, key: str) -> Option<f64> fails { NotPorted } {
+    let .Some(x) = field(v, key) else { fail NotPorted {} }
+    number(x)?
+}
+
+fn json_number(n: Option<f64>) -> str fails { NotPorted } {
+    match n { .Some(v) => json_f64(v)?, .None => "null" }
+}
+
+fn saved_row(v: std.json.Value) -> SavedRow fails { NotPorted } {
+    if !(v is .Object { .. }) { fail NotPorted {} }
+    no_repeated_key(v)?
+    let name = need_str(v, "fn")?
+    if words(name).is_empty() { fail NotPorted {} }
+    let cases = need_u64(v, "cases")?
+    let original_ns = need_number(v, "original_ns")?
+    let blood_ns = need_number(v, "rust_ns")?
+    let speedup = need_number(v, "speedup")?
+    let failing = flag(v, "failing")?
+    let out: Vec<str> = [
+        pair("fn", json_string(name)), pair("cases", "$cases"), pair("original_ns", json_number(original_ns)?),
+        pair("rust_ns", json_number(blood_ns)?), pair("speedup", json_number(speedup)?),
+    ]
+    if failing { out.push(pair("failing", "true")) }
+    for key in ["port_ns", "crossing_ns", "port_allocations", "port_instructions"] {
+        if field(v, key) is .Some(x) { if number(x)? is .Some(n) { out.push(pair(key, json_f64(n)?)) } }
+    }
+    if field(v, "original_calls") is .Some(calls) {
+        let .Object { keys, .. } = calls else { fail NotPorted {} }
+        let names: Vec<str> = []
+        for k in std.buf.view_of(keys) { names.push(k.clone()) }
+        names.sort()
+        let counts: Vec<str> = []
+        for k in names { counts.push(pair(k, json_f64(need_number(calls, k)? ?? fail NotPorted {})?)) }
+        if !counts.is_empty() { out.push(pair("original_calls", json_object(counts))) }
+    }
+    SavedRow { name, cases, original_ns, blood_ns, speedup, failing, json: json_object(out) }
+}
+
+/// The rows by name. An empty report draws a warning, so it stays with Rust as an unreadable one does.
+fn load_report(path: str) -> std.BTreeMap<str, SavedRow> needs { std.sys.Fs } fails { NotPorted } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    let v = try { std.json.decode_value_bytes(bytes, 100)? } catch { std.json.Bad { .. } => fail NotPorted {} }
+    let .List { items } = v else { fail NotPorted {} }
+    let out = std.BTreeMap.new<str, SavedRow>()
+    for i in std.buf.view_of(items) {
+        let row = saved_row(i)?
+        if out.contains(row.name) { fail NotPorted {} }
+        out.insert(row.name.clone(), row)
+    }
+    if out.is_empty() { fail NotPorted {} }
+    out
+}
+
+fn above_zero(n: Option<f64>) -> Option<f64> {
+    match n { .Some(v) => if v > 0.0 { .Some(v) } else { .None }, .None => .None }
+}
+
+/// Percent more time in Blood, when both rows were measured.
+fn time_change(a: SavedRow, b: SavedRow) -> Option<f64> {
+    if a.speedup.is_none() || b.speedup.is_none() { return .None }
+    if above_zero(a.original_ns).is_none() || above_zero(b.original_ns).is_none() { return .None }
+    let .Some(x) = above_zero(a.blood_ns) else { return .None }
+    let .Some(y) = above_zero(b.blood_ns) else { return .None }
+    let pct = (y - x) / x * 100.0
+    if std.f64.is_finite(pct) { .Some(pct) } else { .None }
+}
+
+fn ns(n: Option<f64>) -> str {
+    match n { .Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 2)} ns", .None => "n/a" }
+}
+
+fn side(row: SavedRow) -> str {
+    "${row.cases} ${if row.cases == 1 { "case" } else { "cases" }}, Blood ${ns(row.blood_ns)}, original ${ns(row.original_ns)}"
+}
+
+/// A name Rust's `escape_debug` prints as it is.
+fn is_plain_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b > 126 || b == 34 || b == 39 || b == 92 { return false }
+    }
+    true
+}
+
+pub fn bench(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
+    let json = args.contains("--json")
+    let given: Vec<str> = []
+    for a in args { if a != "--json" { given.push(a.clone()) } }
+    if given.len() != 3 || args.len() != given.len() + (if json { 1 } else { 0 }) || given[0] != "--compare" { fail NotPorted {} }
+    // `--compare` takes two values in a row.
+    if json && args[0] != "--json" && args[3] != "--json" { fail NotPorted {} }
+    if given[1].starts_with("-") || given[2].starts_with("-") { fail NotPorted {} }
+    let before = load_report(given[1])?
+    let after = load_report(given[2])?
+    let names = before.keys_cloned()
+    for n in move after.keys_cloned() { if !before.contains(n) { names.push(n) } }
+    names.sort()
+    let rows: Vec<str> = []
+    let out = "Before -> after, per call. Positive changes mean slower Blood.\n"
+    for name in names {
+        let a = before.get_view(name)
+        let b = after.get_view(name)
+        let status = "removed"
+        let pct: Option<f64> = .None
+        let a_json = "null"
+        let b_json = "null"
+        let a_side = "-"
+        let b_side = "-"
+        if a is .Some(x) { a_json = x.json.clone(); a_side = side(x) } else { status = "added" }
+        if b is .Some(y) { b_json = y.json.clone(); b_side = side(y) }
+        if a is .Some(x) && b is .Some(y) {
+            if x.failing || y.failing { status = "failing" }
+            else if x.cases != y.cases { status = "cases_changed" }
+            else if x.cases == 0 { status = "no_cases" }
+            else {
+                pct = time_change(x, y)
+                status = if pct.is_some() { "compared" } else { "invalid_time" }
+            }
+        }
+        if json {
+            let o: Vec<str> = [pair("fn", json_string(name)), pair("status", json_string(status)), pair("before", a_json), pair("after", b_json)]
+            if pct is .Some(p) { o.push(pair("change_pct", json_f64(p)?)) }
+            rows.push(json_object(o))
+            continue
+        }
+        if !is_plain_name(name) { fail NotPorted {} }
+        let change = match pct {
+            .Some(p) => {
+                let t = std.text.fmt_f64_fixed_ties_even(p, 1)
+                "${if t.starts_with("-") { "" } else { "+" }}$t% Blood time"
+            },
+            .None => status,
+        }
+        out.push("$name  $change  $a_side -> $b_side\n")
+    }
+    if json { return pretty(json_list(rows)) }
+    out.push("Equal case counts do not guarantee identical inputs or machines.\n")
+    out
+}

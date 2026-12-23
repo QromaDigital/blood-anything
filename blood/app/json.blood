@@ -1,0 +1,130 @@
+// JSON as serde_json writes it. Values are built as compact text and laid out by `pretty`.
+namespace blood_anything
+
+/// A number serde_json reads and writes back unchanged; Rust answers for any other spelling.
+fn plain_number(text: str) -> str fails { NotPorted } {
+    let whole = !text.contains(".") && !text.contains("e") && !text.contains("E")
+    if whole {
+        if text == "-0" || text.len() > 18 { fail NotPorted {} }
+        return text.clone()
+    }
+    let v = try { std.json.decode<f64>(text)? } catch { std.json.Bad { .. } => fail NotPorted {} }
+    json_f64(v)?
+}
+
+fn json_f64(v: f64) -> str fails { NotPorted } {
+    if !std.f64.is_finite(v) { fail NotPorted {} }
+    let out = ""
+    out.push_f64_shortest(v)
+    if out.contains("e-") { out } else { out.replace("e", "e+") }
+}
+
+/// `v` without white space.
+fn compact(v: std.json.Value) -> str fails { NotPorted } {
+    let out = ""
+    push_compact(mut out, v)?
+    out
+}
+
+fn push_compact(mut out: str, v: std.json.Value) fails { NotPorted } {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Number { value } => out.push(plain_number(value.text)?),
+        .Str { value } => out.push(json_string(value)),
+        .List { items } => {
+            out.push("[")
+            let first = true
+            for i in std.buf.view_of(items) {
+                if !first { out.push(",") }
+                first = false
+                push_compact(mut out, i)?
+            }
+            out.push("]")
+        },
+        .Object { keys, values } => {
+            out.push("{")
+            let vs = std.buf.view_of(values)
+            let at: u64 = 0
+            for k in std.buf.view_of(keys) {
+                if at > 0 { out.push(",") }
+                out.push(json_string(k))
+                out.push(":")
+                push_compact(mut out, vs[at])?
+                at = at + 1
+            }
+            out.push("}")
+        },
+    }
+}
+
+fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn json_strings(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in items { out.push(json_string(i)) }
+    json_list(out)
+}
+
+/// `"key":value`, the value already JSON.
+fn pair(key: str, value: str) -> str { "${json_string(key)}:$value" }
+
+fn json_object(pairs: Vec<str>) -> str { "{${std.text.join(pairs, ",")}}" }
+
+/// Compact JSON laid out with two spaces, as `to_string_pretty` does.
+fn pretty(text: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let quoted = false
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if quoted {
+            if b == 92 { at = at + 1 } else if b == 34 { quoted = false }
+        } else if b == 34 {
+            quoted = true
+        } else if b == 123 || b == 91 {
+            if text.byte(at + 1) == b + 2 {
+                at = at + 1
+            } else {
+                out.push(text[start..at + 1])
+                start = at + 1
+                depth = depth + 1
+                new_line(mut out, depth)
+            }
+        } else if b == 125 || b == 93 {
+            out.push(text[start..at])
+            start = at
+            depth = depth - 1
+            new_line(mut out, depth)
+        } else if b == 44 {
+            out.push(text[start..at + 1])
+            start = at + 1
+            new_line(mut out, depth)
+        } else if b == 58 {
+            out.push(text[start..at + 1])
+            out.push(" ")
+            start = at + 1
+        }
+        at = at + 1
+    }
+    out.push(text[start..text.len()])
+    out.push("\n")
+    out
+}
+
+fn new_line(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+test "numbers" {
+    assert plain_number("1e17")? == "1e+17"
+    assert plain_number("0.00000003")? == "3e-8"
+}
+
+test "pretty keeps strings and empty lists" {
+    assert pretty(r#"{"a":[1,{"b":"x,:{\"}"}],"c":[],"d":{}}"#)
+        == "{\n  \"a\": [\n    1,\n    {\n      \"b\": \"x,:{\\\"}\"\n    }\n  ],\n  \"c\": [],\n  \"d\": {}\n}\n"
+}

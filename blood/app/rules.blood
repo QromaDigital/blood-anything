@@ -6,7 +6,6 @@ pub const MANIFEST: str = "blood-anything.json"
 /// The one folder and the `--json` a read-only command takes.
 struct FolderArgs { root: str, json: bool }
 
-/// `--add` writes the file, so it stays with Rust, as every other option does.
 fn folder_args(args: Vec<str>) -> FolderArgs fails { NotPorted } {
     let root: Option<str> = .None
     let json = false
@@ -60,30 +59,124 @@ fn parse_rules(text: str) -> Vec<str> {
     out
 }
 
-pub fn rules(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
-    let given = folder_args(args)?
+const RULES_HEADER: str = "# Port rules\n\nBehavior the port must keep exactly, learned from corrections. Every agent prompt blood-anything writes includes these rules. Edit them by hand, or add one with `blood-anything rules --add`.\n\n"
+
+/// UTF-16 and a byte-order mark stay with Rust.
+fn rules_text(bytes: Vec<u8>) -> str fails { NotPorted } {
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { fail NotPorted {} }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail NotPorted {} }
+}
+
+struct Added { rules: Vec<str>, added: Vec<str>, skipped: Vec<str> }
+
+/// Appends the rules the open file does not have, under its lock, so two adds at once keep both.
+fn append_rules(fd: std.os.Fd, file: str, new: Vec<str>) -> Added needs { std.sys.Fs } fails { NotPorted, Refused } {
+    let bytes = std.bytes.Bytes.new()
+    let size = try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let size = std.sys.Fs.size(fd)?
+        while bytes.len() < size {
+            if std.sys.Fs.read_at(fd, bytes.len(), size - bytes.len(), mut bytes)? == 0 { break }
+        }
+        size
+    } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    if bytes.len() != size { fail NotPorted {} }
+    let text = rules_text(bytes.into_vec())?
+    let out = Added { rules: parse_rules(text), added: [], skipped: [] }
+    let tail = if text.is_empty() { RULES_HEADER.clone() } else if text.ends_with("\n") { "" } else { "\n" }
+    for r in new {
+        if out.rules.contains(r) { out.skipped.push(r.clone()); continue }
+        out.rules.push(r.clone())
+        out.added.push(r.clone())
+        tail.push("- $r\n")
+    }
+    if out.added.is_empty() { return out }
+    let new_bytes = std.bytes.of_str(tail)
+    let at: u64 = 0
+    // Part of the text may be in the file by now, so a failure is not handed to Rust to do again.
+    try {
+        while at < new_bytes.len() {
+            let n = std.sys.Fs.write_at(fd, size + at, new_bytes[at..new_bytes.len()])?
+            if n == 0 { fail Refused { message: "writing $file: nothing was written" } }
+            at = at + n
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Refused { message: "writing $file: the file could not be written" },
+        Refused { message } => fail Refused { message },
+    }
+    out
+}
+
+fn add_rules(root: str, given: Vec<str>) -> Added needs { std.sys.Fs } fails { NotPorted, Refused } {
+    let new: Vec<str> = []
+    for g in given {
+        let rule = std.text.join(words(g), " ")
+        if rule.is_empty() { fail NotPorted {} }
+        new.push(rule)
+    }
+    let file = join(root, "blood/RULES.md")
+    let fd = try {
+        std.sys.Fs.make_dir_all(join(root, "blood"))?
+        std.sys.Fs.open(file, .ReadWriteCreate)?
+    } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    // Closed on every way out: Rust would wait for the lock.
+    let refused: Option<str> = .None
+    let done: Option<Added> = try { .Some(append_rules(fd, file, new)?) } catch {
+        NotPorted { .. } => .None,
+        Refused { message } => { refused = .Some(message); .None },
+    }
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    if refused is .Some(message) { fail Refused { message } }
+    done ?? fail NotPorted {}
+}
+
+pub fn rules(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted, Refused } {
+    let new: Vec<str> = []
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--add" && i + 1 < args.len() && !args[i + 1].starts_with("-") {
+            new.push(args[i + 1].clone())
+            i = i + 1
+        } else if args[i].starts_with("--add=") {
+            new.push(args[i][6..args[i].len()].clone())
+        } else {
+            rest.push(args[i].clone())
+        }
+        i = i + 1
+    }
+    let given = folder_args(rest)?
     plain_folder(given.root)?
     // An app made by `new` keeps its rules with its spec.
     if exists(join(given.root, "spec/cases/$MANIFEST"))? { fail NotPorted {} }
     let file = join(given.root, "blood/RULES.md")
-    let bytes = read_or_empty(file)?
-    // UTF-16 and a byte-order mark stay with Rust.
-    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { fail NotPorted {} }
-    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail NotPorted {} }
-    let found = parse_rules(text)
-    if given.json {
-        let list: Vec<str> = []
-        for r in found { list.push("    ${json_string(r)}") }
-        let body = if list.is_empty() { "[]" } else { "[\n${std.text.join(list, ",\n")}\n  ]" }
-        return "{\n  \"file\": ${json_string(file)},\n  \"rules\": $body,\n  \"added\": []\n}\n"
+    let done = if new.is_empty() {
+        Added { rules: parse_rules(rules_text(read_or_empty(file)?)?), added: [], skipped: [] }
+    } else {
+        add_rules(given.root, new)?
     }
-    if found.is_empty() {
+    if given.json {
+        let out: Vec<str> = [
+            pair("file", json_string(file)), pair("rules", json_strings(done.rules)), pair("added", json_strings(done.added)),
+        ]
+        if !done.skipped.is_empty() { out.push(pair("skipped", json_strings(done.skipped))) }
+        return pretty(json_object(out))
+    }
+    let out = ""
+    if !new.is_empty() {
+        for r in done.added { out.push("Added: $r\n") }
+        for r in done.skipped { out.push("Already a rule: $r\n") }
+        let n = done.rules.len()
+        out.push("$file has $n ${if n == 1 { "rule" } else { "rules" }}.\n")
+        return out
+    }
+    if done.rules.is_empty() {
         // The hint quotes any other folder for the shell in use.
         if given.root != "." { fail NotPorted {} }
         return "No port rules yet in $file. Add one with `blood-anything rules --add \"...\"`.\n"
     }
-    let out = "$file:\n"
-    for r in found { out.push("- $r\n") }
+    out.push("$file:\n")
+    for r in done.rules { out.push("- $r\n") }
     out
 }
 

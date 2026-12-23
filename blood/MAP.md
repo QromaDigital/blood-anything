@@ -6,7 +6,7 @@ unchanged, to the Rust program (`BLOOD_ANYTHING_RUST`, else `blood-anything-rust
 ## Rules
 
 - A command, option or input the Blood code does not cover fails `NotPorted` before it prints or
-  writes anything. Never guess: Rust answers it.
+  writes anything (`clean` may have removed files: Rust removes the rest). Never guess.
 - Output, error text and exit codes match the Rust program byte for byte.
 - `src/` stays as it is until nothing falls back.
 - `docs.blood` is generated: run `scripts/blood-docs.py` after a change to the docs.
@@ -19,13 +19,16 @@ command and not by module.
 | Command | State | Left to Rust |
 | --- | --- | --- |
 | `explain` | done | `--help`, usage errors |
-| `rules` | reading | `--add`, UTF-16 or a byte-order mark, crates of `bridge`, apps of `new` |
-| `log` | reading | `--json`, logs with unreadable lines, crates of `bridge` |
+| `rules` | done | UTF-16 or a byte-order mark, crates of `bridge`, apps of `new`, the hint for another folder |
+| `log` | done | logs with unreadable lines, `--json` with held-out counts, crates of `bridge` |
+| `clean` | done | caches holding links, a relative `CARGO_TARGET_DIR` |
+| `result` | done | errors |
+| `bench` | `--compare` | measuring, reports it cannot read or that are empty |
 | every other command | open | all of it |
 
-Next, smallest first: `log --json`, `rules --add`, `clean`, `result`, `cases`, `contract`, `brief`
-(needs the manifest, `src/bridge.rs`), then `record`/`diff` (process and harness), the generators
-(`codegen_*`), the language readers (`src/lang`, `src/ts`, `src/obligations`), `gate`, `app`, `mcp`.
+Next, smallest first: `cases`, `contract`, `brief` (they need the manifest, `src/bridge.rs`), then
+`record`/`diff` (process and harness), the generators (`codegen_*`), the language readers
+(`src/lang`, `src/ts`, `src/obligations`), `gate`, `app`, `mcp`.
 
 Open question: the language readers use oxc, syn and tree-sitter. tree-sitter is C, which Blood can
 link. oxc and syn are Rust and have no Blood version.
@@ -39,4 +42,4 @@ the build of `blood/app`:
     BLOOD_ANYTHING_RUST=RUST RUST app replay . --build BLOOD
 
 With `BLOOD_ANYTHING_RUST` naming no file, the cases that fail are the ones that fall back.
-Last run, 2026-12-23, Windows, Blood 0.0.19 (5e0e1cdf): 174 of 174 match, 136 without Rust.
+Last run, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 340 of 340 match, 246 without Rust.

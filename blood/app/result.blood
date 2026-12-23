@@ -1,0 +1,251 @@
+// `result`: a part of a kept result, held to the delivery budget, from src/delivery.rs.
+// Every error is JSON on stdout too, so Rust words them all.
+namespace blood_anything
+
+const LAST: str = "18446744073709551615"
+
+struct Match { key: str, value: std.json.Value }
+struct Select { id: str, pointer: str, matches: Vec<Match>, offset: u64, limit: Option<u64> }
+
+fn whole_number(s: str) -> u64 fails { NotPorted } {
+    if s.is_empty() || s.len() > 18 { fail NotPorted {} }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { fail NotPorted {} }
+        n = n * 10 + (b - 48).to_u64()
+    }
+    n
+}
+
+/// `field=value`, the value read as JSON when it is a scalar.
+fn parse_match(text: str) -> Match fails { NotPorted } {
+    let at = text.find("=") ?? fail NotPorted {}
+    let raw = text[at + 1..text.len()].clone()
+    if raw.contains("\\") { fail NotPorted {} }
+    let value: std.json.Value = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 100)? } catch {
+        std.json.Bad { .. } => .Str { value: raw.clone() }
+    }
+    if value is .Number { value: n } { if plain_number(n.text)? != n.text { fail NotPorted {} } }
+    let scalar = !(value is .List { .. }) && !(value is .Object { .. })
+    Match { key: text[0..at].clone(), value: if scalar { value } else { .Str { value: raw } } }
+}
+
+fn select_args(args: Vec<str>) -> Select fails { NotPorted } {
+    let sel = Select { id: "", pointer: "", matches: [], offset: 0, limit: .None }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if !a.starts_with("--") {
+            if a.starts_with("-") || !sel.id.is_empty() { fail NotPorted {} }
+            sel.id = a
+            i = i + 1
+            continue
+        }
+        let value = ""
+        if a.contains("=") {
+            let eq = a.find("=") ?? fail NotPorted {}
+            value = a[eq + 1..a.len()].clone()
+            a = a[0..eq].clone()
+        } else {
+            i = i + 1
+            if i >= args.len() || args[i].starts_with("-") { fail NotPorted {} }
+            value = args[i].clone()
+        }
+        if a != "--match" && seen.contains(a) { fail NotPorted {} }
+        seen.push(a.clone())
+        if a == "--pointer" { sel.pointer = value }
+        else if a == "--match" {
+            let m = parse_match(value)?
+            for other in sel.matches { if other.key == m.key { fail NotPorted {} } }
+            sel.matches.push(m)
+        }
+        else if a == "--offset" { sel.offset = whole_number(value)? }
+        else if a == "--limit" {
+            let n = whole_number(value)?
+            if n == 0 { fail NotPorted {} }
+            sel.limit = .Some(n)
+        }
+        else { fail NotPorted {} }
+        i = i + 1
+    }
+    sel
+}
+
+/// Bytes an answer may take; `.None` when the budget is off.
+fn budget() -> Option<u64> needs { std.sys.Env } fails { NotPorted } {
+    let .Some(seed) = std.sys.Env.var("BLOOD_ANYTHING_RESULT_BUDGET_BYTES") else { return .Some(32768) }
+    let given = words(seed)
+    if given.is_empty() { return .Some(32768) }
+    if given.len() > 1 { fail NotPorted {} }
+    let n = whole_number(given[0])?
+    if n == 0 { .None } else { .Some(n) }
+}
+
+fn escape(key: str) -> str { key.replace("~", "~0").replace("/", "~1") }
+
+/// The part of `whole` at a JSON pointer.
+fn at_pointer(whole: std.json.Value, pointer: str) -> std.json.Value fails { NotPorted } {
+    if pointer.is_empty() { return whole.clone() }
+    if !pointer.starts_with("/") { fail NotPorted {} }
+    let here = whole.clone()
+    let tail = pointer[1..pointer.len()].clone()
+    for token in tail.split("/") {
+        let key = token.replace("~1", "/").replace("~0", "~")
+        let next: Option<std.json.Value> = match here {
+            .Object { .. } => field(here, key),
+            .List { .. } => {
+                if key.len() > 1 && key.starts_with("0") { fail NotPorted {} }
+                let n = whole_number(key)?
+                try { .Some(here.at(n)?) } catch { std.NotFound { .. } => .None }
+            },
+            _ => .None,
+        }
+        here = next ?? fail NotPorted {}
+    }
+    here
+}
+
+fn outline_entry(key: str, v: std.json.Value, at: str) -> str fails { NotPorted } {
+    let out: Vec<str> = [
+        pair("key", json_string(key)), pair("at", json_string("$at/${escape(key)}")), pair("bytes", "${compact(v)?.len()}"),
+    ]
+    if v is .List { items } { out.push(pair("items", "${std.buf.view_of(items).len}")) }
+    json_object(out)
+}
+
+fn outline(v: std.json.Value, at: str) -> str fails { NotPorted } {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<str> = []
+            let vs = std.buf.view_of(values)
+            let i: u64 = 0
+            for k in std.buf.view_of(keys) {
+                out.push(outline_entry(k, vs[i], at)?)
+                i = i + 1
+            }
+            json_list(out)
+        },
+        .List { items } => "{\"items\":${std.buf.view_of(items).len},\"bytes\":${compact(v)?.len()}}",
+        _ => "{\"bytes\":${compact(v)?.len()}}",
+    }
+}
+
+fn page_answer(fixed: Vec<str>, listed: u64, next: str, rows: str) -> str {
+    let all = fixed.clone()
+    all.push(pair("listed", "$listed"))
+    all.push(pair("next_offset", next))
+    all.push(pair("items", rows))
+    json_object(all)
+}
+
+fn page(sel: Select, head: Vec<str>, items: [std.json.Value], cap: Option<u64>) -> str fails { NotPorted } {
+    let chosen: Vec<u64> = []
+    for i in 0..items.len {
+        let fits = true
+        for m in sel.matches {
+            let same = match field(items[i], m.key) { .Some(x) => x == m.value, .None => false }
+            if !same { fits = false }
+        }
+        if fits { chosen.push(i) }
+    }
+    let total = chosen.len()
+    if sel.offset > total { fail NotPorted {} }
+    let most = std.num.min(sel.limit ?? total, total - sel.offset)
+    let fixed = head.clone()
+    if !sel.matches.is_empty() {
+        let given: Vec<str> = []
+        for m in sel.matches { given.push(pair(m.key, compact(m.value)?)) }
+        fixed.push(pair("match", json_object(given)))
+    }
+    fixed.push(pair("total", "$total"))
+    fixed.push(pair("offset", "${sel.offset}"))
+    let used = std.num.max(1024, page_answer(fixed, most, LAST, "[]").len())
+    let rows: Vec<str> = []
+    for n in sel.offset..sel.offset + most {
+        let i = chosen[n]
+        let at = "${sel.pointer}/$i"
+        let row = json_object([pair("at", json_string(at)), pair("value", compact(items[i])?)])
+        if cap is .Some(bytes) {
+            used = used + row.len() + (if rows.is_empty() { 0 } else { 1 })
+            if used > bytes {
+                if !rows.is_empty() { break }
+                // One item alone is over: whole when it still fits, else its outline when that is smaller.
+                let next = if sel.offset + 1 < total { "${sel.offset + 1}" } else { "null" }
+                let small = json_object([pair("at", json_string(at)), pair("outline", outline(items[i], at)?)])
+                let whole = page_answer(fixed, 1, next, "[]").len() + row.len() <= bytes || small.len() >= row.len()
+                rows.push(if whole { row } else { small })
+                break
+            }
+        }
+        rows.push(row)
+    }
+    let next = sel.offset + rows.len()
+    page_answer(fixed, rows.len(), if next < total { "$next" } else { "null" }, json_list(rows))
+}
+
+fn object_part(sel: Select, head: Vec<str>, part: std.json.Value, cap: Option<u64>) -> str fails { NotPorted } {
+    let text = compact(part)?
+    let over = match cap { .Some(bytes) => json_object(head).len() + 9 + text.len() > bytes, .None => false }
+    let fixed = head.clone()
+    if sel.offset == 0 && sel.limit.is_none() && !over {
+        fixed.push(pair("value", text))
+        return json_object(fixed)
+    }
+    let .Object { keys, values } = part else { fail NotPorted {} }
+    let ks = std.buf.view_of(keys)
+    let vs = std.buf.view_of(values)
+    if sel.offset > ks.len { fail NotPorted {} }
+    fixed.push(pair("bytes", "${text.len()}"))
+    fixed.push(pair("note", "\"Select a key with pointer or continue with next_offset.\""))
+    let used = json_object(fixed).len() + ",\"outline\":[],\"next_offset\":$LAST".len()
+    let rows: Vec<str> = []
+    for i in sel.offset..sel.offset + std.num.min(sel.limit ?? ks.len, ks.len - sel.offset) {
+        let row = outline_entry(ks[i], vs[i], sel.pointer)?
+        used = used + row.len() + (if rows.is_empty() { 0 } else { 1 })
+        if cap is .Some(bytes) && used > bytes {
+            if rows.is_empty() { fail NotPorted {} }
+            break
+        }
+        rows.push(row)
+    }
+    let next = sel.offset + rows.len()
+    fixed.push(pair("outline", json_list(rows)))
+    fixed.push(pair("next_offset", if next < ks.len { "$next" } else { "null" }))
+    json_object(fixed)
+}
+
+/// The kept file's bytes, checked against its name.
+fn kept(id: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { NotPorted } {
+    if id.len() != 64 || !std.enc.is_lower_hex(id) { fail NotPorted {} }
+    let dir = join(join(user_cache()?, "blood-anything"), "results")
+    let path = join(dir, "$id.json")
+    if !exists(path)? { fail NotPorted {} }
+    let bytes = try {
+        let folder = std.sys.Fs.stat(dir)?
+        // Rust refuses a link there, and makes the folder private.
+        if folder.kind != .Dir || (folder.mode != 0 && !(std.os.target() is .Windows) && folder.mode % 512 != 448) { fail NotPorted {} }
+        if std.sys.Fs.stat(path)?.kind != .File { fail NotPorted {} }
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => fail NotPorted {}, NotPorted { .. } => fail NotPorted {} }
+    if std.enc.hex_32(std.crypto.sha256(bytes)) != id { fail NotPorted {} }
+    // Used now, so it is kept another 7 days; as in Rust, no failure when that cannot be saved.
+    try { std.sys.Fs.set_times(path, .Omit, .Now)? } catch { std.sys.IoError { .. } => () }
+    bytes
+}
+
+pub fn result(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { NotPorted } {
+    let sel = select_args(args)?
+    let cap = budget()?
+    let bytes = kept(sel.id)?
+    let whole = try { std.json.decode_value_bytes(bytes, 100)? } catch { std.json.Bad { .. } => fail NotPorted {} }
+    let part = at_pointer(whole, sel.pointer)?
+    let head: Vec<str> = [pair("id", json_string(sel.id)), pair("pointer", json_string(sel.pointer))]
+    if part is .List { items } { return pretty(page(sel, head, std.buf.view_of(items), cap)?) }
+    if !sel.matches.is_empty() { fail NotPorted {} }
+    if part is .Object { .. } { return pretty(object_part(sel, head, part, cap)?) }
+    if sel.offset > 0 || sel.limit.is_some() { fail NotPorted {} }
+    head.push(pair("value", compact(part)?))
+    pretty(json_object(head))
+}

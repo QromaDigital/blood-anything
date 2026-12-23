@@ -180,22 +180,68 @@ fn entry_text(e: std.json.Value) -> str fails { NotPorted } {
     out
 }
 
+/// The entry with the fields Rust keeps, in its order.
+fn entry_json(e: std.json.Value) -> str fails { NotPorted } {
+    entry_text(e)?
+    // shortcut: its later counts have defaults Rust fills in, list them when `gate` moves.
+    if opt_object(e, "held_out")?.is_some() { fail NotPorted {} }
+    let out: Vec<str> = []
+    for key in ["time", "command", "change", "unit", "crate", "crate_dir"] {
+        if opt_str(e, key)? is .Some(s) { out.push(pair(key, json_string(s))) }
+    }
+    push_strings(mut out, e, "functions")?
+    push_strings(mut out, e, "files")?
+    if flag(e, "forced")? { out.push(pair("forced", "true")) }
+    if opt_str(e, "selection")? is .Some(s) { out.push(pair("selection", json_string(s))) }
+    if flag(e, "skipped_gate")? { out.push(pair("skipped_gate", "true")) }
+    if opt_object(e, "cases")? is .Some(c) {
+        out.push(pair("cases", "{\"matched\":${need_u64(c, "matched")?},\"total\":${need_u64(c, "total")?}}"))
+    }
+    if opt_object(e, "gate")? is .Some(g) {
+        let gate: Vec<str> = [
+            pair("passed", "${flag(g, "passed")?}"), pair("checks_passed", "${need_u64(g, "checks_passed")?}"),
+            pair("checks", "${need_u64(g, "checks")?}"),
+        ]
+        push_strings(mut gate, g, "failed")?
+        push_strings(mut gate, g, "not_run")?
+        out.push(pair("gate", json_object(gate)))
+    }
+    push_strings(mut out, e, "routes")?
+    push_strings(mut out, e, "units")?
+    out.push(pair("version", json_string(need_str(e, "version")?)))
+    if opt_str(e, "commit")? is .Some(s) { out.push(pair("commit", json_string(s))) }
+    if field(e, "dirty") is .Some(d) { if !(d is .Null) { out.push(pair("dirty", "${flag(e, "dirty")?}")) } }
+    for key in ["port", "inputs", "replay"] {
+        if opt_str(e, key)? is .Some(s) { out.push(pair(key, json_string(s))) }
+    }
+    push_strings(mut out, e, "notes")?
+    json_object(out)
+}
+
+fn push_strings(mut out: Vec<str>, e: std.json.Value, key: str) fails { NotPorted } {
+    let list = str_list(e, key)?
+    if !list.is_empty() { out.push(pair(key, json_strings(list))) }
+}
+
 pub fn log(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
     let given = folder_args(args)?
-    if given.json { fail NotPorted {} }
     plain_folder(given.root)?
     let root = try { std.sys.Fs.resolve(given.root)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
     let file = join(root, "blood/audit.jsonl")
     let bytes = read_or_empty(file)?
     let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail NotPorted {} }
     let out = ""
+    let entries: Vec<str> = []
     for line in lines(text) {
         if indent(line) == line.len() { continue }
         let e = try { std.json.decode_value_bytes(std.bytes.of_str(line), 100)? } catch {
             std.json.Bad { .. } => fail NotPorted {}
         }
         if !(e is .Object { .. }) { fail NotPorted {} }
-        out.push(entry_text(e)?)
+        if given.json { entries.push(entry_json(e)?) } else { out.push(entry_text(e)?) }
+    }
+    if given.json {
+        return pretty(json_object([pair("file", json_string(file)), pair("entries", json_list(entries)), pair("unreadable", "0")]))
     }
     if out.is_empty() { return "No changes logged yet in $file.\n" }
     out
