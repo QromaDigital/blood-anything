@@ -5,8 +5,6 @@
 //! Existing settings are kept: only the `blood-anything` entries are added or replaced, and a file
 //! that does not parse is left alone with an error. `--remove` takes the entries out again.
 
-#[cfg(unix)]
-use crate::walk::Canonical as _;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -960,6 +958,7 @@ mod tests {
         std::fs::write(&exe, "").unwrap();
         std::os::unix::fs::symlink(&exe, bin.join(NAME)).unwrap();
         std::fs::write(other.join(NAME), "").unwrap();
+        use crate::walk::Canonical as _;
         let real = exe.canonical().unwrap();
 
         let path = std::env::join_paths([&bin]).unwrap();

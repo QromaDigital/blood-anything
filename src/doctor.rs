@@ -2880,7 +2880,7 @@ mod tests {
         assert!(missing.detail.contains("not on PATH"));
         assert!(missing.detail.contains("plugin/.mcp.json"), "{missing:?}");
         let fix = missing.fix.unwrap();
-        assert!(fix.contains("cargo install --path ."), "{fix}");
+        assert!(fix.contains("cargo install --git "), "{fix}");
         assert!(fix.contains("/opt/ra"), "{fix}");
     }
 

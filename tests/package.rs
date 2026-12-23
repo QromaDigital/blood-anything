@@ -569,6 +569,7 @@ fn cli_package_runs_the_front_door_and_falls_back_to_the_pinned_original() {
 
     let launcher = out.join("bin/tool");
     let launcher = launcher.to_str().unwrap();
+    use blood_anything::walk::Canonical as _;
     let base = root.canonical().unwrap();
     assert_eq!(
         run(&root, "node", &[launcher, "a", "b"]),
