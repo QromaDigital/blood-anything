@@ -1,0 +1,92 @@
+// `rules`: the port rules in blood/RULES.md, from src/rules.rs.
+namespace blood_anything
+
+pub const MANIFEST: str = "blood-anything.json"
+
+/// The one folder and the `--json` a read-only command takes.
+struct FolderArgs { root: str, json: bool }
+
+/// `--add` writes the file, so it stays with Rust, as every other option does.
+fn folder_args(args: Vec<str>) -> FolderArgs fails { NotPorted } {
+    let root: Option<str> = .None
+    let json = false
+    for a in args {
+        if a == "--json" && !json { json = true }
+        else if a.starts_with("-") || a.is_empty() || a.ends_with(":") || root.is_some() { fail NotPorted {} }
+        else { root = .Some(a.clone()) }
+    }
+    FolderArgs { root: root ?? ".", json }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } fails { NotPorted } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+}
+
+/// Fails unless `root` is a plain folder that stands for itself: no link, and no crate of `bridge`.
+fn plain_folder(root: str) needs { std.sys.Fs } fails { NotPorted } {
+    let kind = try { std.sys.Fs.stat(root)?.kind } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    if kind != .Dir || exists(join(root, MANIFEST))? { fail NotPorted {} }
+}
+
+/// A file's bytes; none when it does not exist.
+fn read_or_empty(path: str) -> Vec<u8> needs { std.sys.Fs } fails { NotPorted } {
+    if !exists(path)? { return [] }
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+}
+
+/// One rule per `- ` or `* ` bullet, with the indented lines under it joined on.
+fn parse_rules(text: str) -> Vec<str> {
+    let raw: Vec<str> = []
+    let in_rule = false
+    for line in lines(text) {
+        let pad = indent(line)
+        let trimmed = line[pad..line.len()].clone()
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            raw.push(trimmed[2..trimmed.len()].clone())
+            in_rule = true
+        } else if in_rule && !trimmed.is_empty() && pad > 0 {
+            let last = raw.len() - 1
+            raw[last].push(" ")
+            raw[last].push(trimmed)
+        } else {
+            in_rule = false
+        }
+    }
+    let out: Vec<str> = []
+    for r in raw {
+        let rule = std.text.join(words(r), " ")
+        if !rule.is_empty() { out.push(rule) }
+    }
+    out
+}
+
+pub fn rules(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
+    let given = folder_args(args)?
+    plain_folder(given.root)?
+    // An app made by `new` keeps its rules with its spec.
+    if exists(join(given.root, "spec/cases/$MANIFEST"))? { fail NotPorted {} }
+    let file = join(given.root, "blood/RULES.md")
+    let bytes = read_or_empty(file)?
+    // UTF-16 and a byte-order mark stay with Rust.
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { fail NotPorted {} }
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail NotPorted {} }
+    let found = parse_rules(text)
+    if given.json {
+        let list: Vec<str> = []
+        for r in found { list.push("    ${json_string(r)}") }
+        let body = if list.is_empty() { "[]" } else { "[\n${std.text.join(list, ",\n")}\n  ]" }
+        return "{\n  \"file\": ${json_string(file)},\n  \"rules\": $body,\n  \"added\": []\n}\n"
+    }
+    if found.is_empty() {
+        // The hint quotes any other folder for the shell in use.
+        if given.root != "." { fail NotPorted {} }
+        return "No port rules yet in $file. Add one with `blood-anything rules --add \"...\"`.\n"
+    }
+    let out = "$file:\n"
+    for r in found { out.push("- $r\n") }
+    out
+}
+
+test "bullets, continuations and white space" {
+    assert parse_rules("# x\n- a  b\n  more\n\n  not\n* c\n-\n- \n-d\n") == ["a b more", "c"]
+}

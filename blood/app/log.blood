@@ -1,0 +1,202 @@
+// `log`: the audit log in blood/audit.jsonl, from src/audit.rs.
+namespace blood_anything
+
+// A field of the wrong type is `NotPorted`: Rust counts that line as unreadable, and words it.
+
+fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { std.NotFound { .. } => .None }
+}
+
+fn need_str(v: std.json.Value, key: str) -> str fails { NotPorted } {
+    let .Some(x) = field(v, key) else { fail NotPorted {} }
+    x.as_str() ?? fail NotPorted {}
+}
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> fails { NotPorted } {
+    let .Some(x) = field(v, key) else { return .None }
+    if x is .Null { return .None }
+    .Some(x.as_str() ?? fail NotPorted {})
+}
+
+fn need_u64(v: std.json.Value, key: str) -> u64 fails { NotPorted } {
+    let .Some(x) = field(v, key) else { fail NotPorted {} }
+    x.as_u64() ?? fail NotPorted {}
+}
+
+fn flag(v: std.json.Value, key: str) -> bool fails { NotPorted } {
+    match field(v, key) {
+        .None => false,
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => fail NotPorted {},
+        },
+    }
+}
+
+fn str_list(v: std.json.Value, key: str) -> Vec<str> fails { NotPorted } {
+    let out: Vec<str> = []
+    if field(v, key) is .Some(x) {
+        match x {
+            .List { items } => for i in std.buf.view_of(items) { out.push(i.as_str() ?? fail NotPorted {}) },
+            _ => fail NotPorted {},
+        }
+    }
+    out
+}
+
+/// An optional object: `null` and a missing field are the same.
+fn opt_object(v: std.json.Value, key: str) -> Option<std.json.Value> fails { NotPorted } {
+    let .Some(x) = field(v, key) else { return .None }
+    match x {
+        .Null => .None,
+        .Object { .. } => .Some(x.clone()),
+        _ => fail NotPorted {},
+    }
+}
+
+fn no_repeated_key(v: std.json.Value) fails { NotPorted } {
+    if v is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for k in std.buf.view_of(keys) { if !seen.insert(k.clone()) { fail NotPorted {} } }
+        for x in std.buf.view_of(values) { no_repeated_key(x)? }
+    }
+}
+
+fn ratio(matched: u64, total: u64, word: str) -> str {
+    let s = if total == 1 { "" } else { "s" }
+    "$matched/$total $word$s"
+}
+
+/// One line on what the entry changed.
+fn summary(e: std.json.Value) -> str fails { NotPorted } {
+    let change = need_str(e, "change")?
+    let files = str_list(e, "files")?
+    let notes = str_list(e, "notes")?
+    let routes = str_list(e, "routes")?
+    let units = str_list(e, "units")?
+    let selection = opt_str(e, "selection")?
+    let forced = flag(e, "forced")?
+    let skipped_gate = flag(e, "skipped_gate")?
+    let has_cases = false
+    let matched: u64 = 0
+    let total: u64 = 0
+    if opt_object(e, "cases")? is .Some(c) {
+        has_cases = true
+        matched = need_u64(c, "matched")?
+        total = need_u64(c, "total")?
+    }
+    let has_gate = false
+    let passed = false
+    let checks = ""
+    let failed: Vec<str> = []
+    let not_run: Vec<str> = []
+    if opt_object(e, "gate")? is .Some(g) {
+        if field(g, "passed").is_none() { fail NotPorted {} }
+        has_gate = true
+        passed = flag(g, "passed")?
+        checks = ratio(need_u64(g, "checks_passed")?, need_u64(g, "checks")?, "check")
+        failed = str_list(g, "failed")?
+        not_run = str_list(g, "not_run")?
+    }
+
+    if change == "on" {
+        if files.is_empty() { return "switched on (it was already on)" }
+        let out = "switched on"
+        if selection is .Some(s) { out.push(" (--$s)") }
+        if forced {
+            out.push(", FORCED")
+            out.push(if has_cases { ", last diff $matched/$total" } else { ", never diffed" })
+        } else if has_cases {
+            out.push(", ${ratio(matched, total, "case")} ${if total == 1 { "matches" } else { "match" }}")
+        }
+        return out
+    }
+    if change == "off" {
+        return match (files.is_empty(), notes.is_empty()) {
+            (true, false) => "disable incomplete (no files changed)",
+            (false, false) => "disable changed files (see warnings)",
+            (true, true) => "switched off (it was not on)",
+            (false, true) => "switched off",
+        }
+    }
+    if change == "gate" {
+        let out = if !has_gate { "gate" }
+            else if passed { "gate passed, $checks" }
+            else { "gate FAILED (${std.text.join(failed, ", ")}), $checks" }
+        if has_cases { out.push(", ${ratio(matched, total, "case")}") }
+        if !not_run.is_empty() { out.push(", not run: ${std.text.join(not_run, ", ")}") }
+        return out
+    }
+    let out = change.clone()
+    if change == "wire" {
+        out = "wired to ${std.text.join(routes, ", ")}"
+        if skipped_gate { out.push(", gate SKIPPED") }
+    } else if change == "lift" {
+        let n = units.len()
+        out = "lifted to pure Blood ($n ${if n == 1 { "unit" } else { "units" }})"
+    } else {
+        return out
+    }
+    if has_cases { out.push(", replay $matched/$total") }
+    out
+}
+
+fn entry_text(e: std.json.Value) -> str fails { NotPorted } {
+    no_repeated_key(e)?
+    for key in ["unit", "crate", "inputs", "replay"] { opt_str(e, key)? }
+    if opt_object(e, "held_out")?.is_some() {
+        // Rust words a line whose counts it cannot read; the known shape is the only one taken here.
+        let .Some(h) = field(e, "held_out") else { fail NotPorted {} }
+        for key in ["requested", "seed", "fresh", "explored", "perturbed", "accepted", "failed", "ill_typed"] {
+            need_u64(h, key)?
+        }
+        if h is .Object { values, .. } {
+            for x in std.buf.view_of(values) { if x.as_u64().is_none() { fail NotPorted {} } }
+        }
+    }
+    let change = need_str(e, "change")?
+    let where = opt_str(e, "crate_dir")? ?? "blood/app"
+    let out = "${need_str(e, "time")?}  ${need_str(e, "command")?}  $where  ${summary(e)?}\n"
+    let functions = str_list(e, "functions")?
+    if !functions.is_empty() {
+        let label = if change == "off" { "back in the original" } else { "in Blood" }
+        out.push("    $label: ${std.text.join(functions, ", ")}\n")
+    }
+    let units = str_list(e, "units")?
+    if !units.is_empty() { out.push("    units: ${std.text.join(units, ", ")}\n") }
+    for note in str_list(e, "notes")? { out.push("    note: $note\n") }
+    out.push("    blood-anything ${need_str(e, "version")?}")
+    let dirty = match field(e, "dirty") {
+        .None => false,
+        .Some(x) => if x is .Null { false } else { flag(e, "dirty")? },
+    }
+    if opt_str(e, "commit")? is .Some(c) {
+        if !std.bytes.is_ascii(c) { fail NotPorted {} }
+        out.push(", commit ${c[0..std.num.min(c.len(), 12)]}")
+        if dirty { out.push(" with changes it does not hold") }
+    }
+    if opt_str(e, "port")? is .Some(p) { out.push(", port $p") }
+    out.push("\n")
+    out
+}
+
+pub fn log(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
+    let given = folder_args(args)?
+    if given.json { fail NotPorted {} }
+    plain_folder(given.root)?
+    let root = try { std.sys.Fs.resolve(given.root)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    let file = join(root, "blood/audit.jsonl")
+    let bytes = read_or_empty(file)?
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail NotPorted {} }
+    let out = ""
+    for line in lines(text) {
+        if indent(line) == line.len() { continue }
+        let e = try { std.json.decode_value_bytes(std.bytes.of_str(line), 100)? } catch {
+            std.json.Bad { .. } => fail NotPorted {}
+        }
+        if !(e is .Object { .. }) { fail NotPorted {} }
+        out.push(entry_text(e)?)
+    }
+    if out.is_empty() { return "No changes logged yet in $file.\n" }
+    out
+}

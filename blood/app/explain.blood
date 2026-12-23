@@ -1,0 +1,215 @@
+// `explain`: answers from the docs, from src/explain.rs.
+namespace blood_anything
+
+struct Language { id: str, name: str, words: Vec<str> }
+
+fn languages() -> Vec<Language> {
+    [
+        Language { id: "ts", name: "TypeScript/JavaScript", words: ["TS/JS", "TS", "JS", "TypeScript", "JavaScript", "TypeScript/JavaScript", "Node"] },
+        Language { id: "python", name: "Python", words: ["Python", "PyO3"] },
+        Language { id: "c", name: "C", words: ["C"] },
+        Language { id: "go", name: "Go", words: ["Go"] },
+        Language { id: "ruby", name: "Ruby", words: ["Ruby"] },
+        Language { id: "java", name: "Java", words: ["Java"] },
+        Language { id: "kotlin", name: "Kotlin", words: ["Kotlin", "Android", "android"] },
+        Language { id: "php", name: "PHP", words: ["PHP"] },
+        Language { id: "csharp", name: "C#", words: ["C#"] },
+        Language { id: "powershell", name: "PowerShell", words: ["PowerShell"] },
+        Language { id: "swift", name: "Swift", words: ["Swift"] },
+    ]
+}
+
+fn language(id: str) -> Language fails { Refused } {
+    for l in move languages() { if l.id == id { return l } }
+    fail Refused { message: "unknown language `$id`. Run `blood-anything explain` for the list" }
+}
+
+fn topic_list() -> str {
+    let ids: Vec<str> = []
+    for l in languages() { ids.push(l.id.clone()) }
+    let out = "Topics (blood-anything explain <topic>):\n"
+    out.push("  inputs    How `record`, `fuzz` and `gate`'s held-out step draw inputs from the declared types\n")
+    out.push("  messages  What `record --messages` makes the port match, and when to use it\n")
+    out.push(r#"  values    How values are written in a recording: `$undefined`, `$num`, `$utf16` and the rest"#)
+    out.push("\n  types     The source types of one language and the port types they become\n")
+    out.push("  status    What works, verified or tested, for one language (all languages without one)\n")
+    out.push("  dev       The fast loop for changing blood-anything itself: debug build, test areas, environments\n")
+    out.push("  blood     Look up a Blood compiler diagnostic or topic: what to check on the original\n")
+    out.push("Languages for `types` and `status`: ${std.text.join(ids, ", ")}\n")
+    out
+}
+
+/// The text from `heading` to the next heading of the same or a higher level.
+fn section(doc: str, heading: str) -> str fails { Refused } {
+    let level = hashes(heading)
+    let out = ""
+    let found = false
+    let fenced = false
+    for line in lines(doc) {
+        if !found {
+            if line.trim() != heading { continue }
+            found = true
+        } else {
+            let n = hashes(line)
+            if line.trim().starts_with("```") { fenced = !fenced }
+            if !fenced && n > 0 && n <= level && line[n..line.len()].starts_with(" ") { break }
+        }
+        out.push("$line\n")
+    }
+    if !found { fail Refused { message: "the docs have no section `$heading`" } }
+    "${trim_end(out)}\n"
+}
+
+fn hashes(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == 35 { n = n + 1 }
+    n
+}
+
+fn trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && is_space(s.byte(end - 1).to_u32()) && s.byte(end - 1) < 128 { end = end - 1 }
+    s[0..end].clone()
+}
+
+fn types(lang: Language) -> str fails { Refused } {
+    let end = TYPES.find("\n## ") ?? TYPES.len()
+    let out = "${trim_end(TYPES[0..end])}\n\n"
+    let headings: Vec<str> = if lang.id == "ts" { ["## TypeScript", "## JavaScript"] } else { ["## ${lang.name}"] }
+    for h in headings { out.push("${section(TYPES, h)?}\n") }
+    "${trim_end(out)}\n"
+}
+
+/// Whether a table cell names the language.
+fn names(cell: str, lang: Language) -> bool {
+    let word = ""
+    for i in 0..cell.len() + 1 {
+        let splits = i == cell.len() || cell.byte(i) <= 32 || ",;:()`".contains(cell[i..i + 1])
+        if !splits { word.push(cell[i..i + 1]); continue }
+        for w in lang.words { if w == word { return true } }
+        word = ""
+    }
+    false
+}
+
+fn names_any(cell: str) -> bool {
+    for l in languages() { if names(cell, l) { return true } }
+    false
+}
+
+/// The cells of a Markdown table row; `\|` inside a cell does not split it.
+fn cells(row: str) -> Vec<str> {
+    let r = row.trim()
+    let at: u64 = 0
+    while at < r.len() && r.byte(at) == 124 { at = at + 1 }
+    let out: Vec<str> = []
+    let cell = ""
+    while at < r.len() {
+        if r.byte(at) == 92 && at + 1 < r.len() && r.byte(at + 1) == 124 {
+            cell.push("|")
+            at = at + 2
+            continue
+        }
+        let n = std.text.decode_char(r, at).len
+        if r.byte(at) == 124 {
+            out.push(cell.trim())
+            cell = ""
+        } else {
+            cell.push(r[at..at + n])
+        }
+        at = at + n
+    }
+    if !cell.trim().is_empty() { out.push(cell.trim()) }
+    out
+}
+
+/// A section's table with the language's rows (every row without one), after the text above it.
+fn table(heading: str, lang: Option<Language>) -> str fails { Refused } {
+    let out = ""
+    let header: u64 = 0
+    for line in lines(section(STATUS, heading)?) {
+        if !line.starts_with("|") {
+            if header == 0 && !line.trim().is_empty() { out.push("$line\n") }
+            continue
+        }
+        if header < 2 {
+            if header == 0 { out.push("\n") }
+            header = header + 1
+        } else if lang is .Some(l) {
+            let row = cells(line)
+            if row.is_empty() || !names(row[0], l) { continue }
+        }
+        out.push("$line\n")
+    }
+    out
+}
+
+fn status(lang: Option<Language>) -> str fails { Refused } {
+    let out = "${section(STATUS, "## Summary")?}\n"
+    if lang is .Some(l) {
+        out.push("${table("## Porting units", .Some(l.clone()))?}\n")
+        out.push("${table("## Which command covers which language", .Some(l.clone()))?}\n")
+        out.push("## Commands that apply to ${l.name} (status only; the notes are in docs/STATUS.md)\n\n")
+        out.push("| Command | Status |\n| --- | --- |\n")
+        let seen: u64 = 0
+        for line in lines(section(STATUS, "## Commands")?) {
+            if seen == 0 && !line.starts_with("|") { continue }
+            seen = seen + 1
+            if seen <= 2 { continue }
+            let row = cells(line)
+            if row.len() < 2 { continue }
+            if names(row[1], l) || names(row[0], l) || row[1].contains("languages marked Verified above")
+                || !(names_any(row[1]) || names_any(row[0])) {
+                out.push("| ${row[0]} | ${row[1]} |\n")
+            }
+        }
+        return out
+    }
+    out.push(table("## Which command covers which language", .None)?)
+    out
+}
+
+pub fn explain(args: Vec<str>) -> str fails { Refused, NotPorted } {
+    let given: Vec<str> = []
+    let domain: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--domain" && i + 1 < args.len() && domain.is_none() && !args[i + 1].starts_with("-") {
+            domain = .Some(args[i + 1].clone())
+            i = i + 1
+        } else if arg.starts_with("--domain=") && arg.len() > 9 && domain.is_none() {
+            domain = .Some(arg[9..arg.len()].clone())
+        } else if arg.starts_with("-") {
+            fail NotPorted {}
+        } else {
+            given.push(arg)
+        }
+        i = i + 1
+    }
+    if given.len() > 2 { fail NotPorted {} }
+    let known: Vec<str> = ["inputs", "messages", "values", "types", "status", "dev", "blood"]
+    if !given.is_empty() && !known.contains(given[0]) { fail NotPorted {} }
+    if domain.is_some() && (given.is_empty() || given[0] != "blood") {
+        fail Refused { message: "--domain applies only to `explain blood`" }
+    }
+    if given.is_empty() { return topic_list() }
+    let topic = given[0].clone()
+    let subject = given.get_cloned(1)
+    if topic == "blood" { return guide(subject, domain)? }
+    if topic == "types" {
+        let .Some(id) = subject else {
+            fail Refused { message: "name a language: blood-anything explain types <lang> (ts, python, go, ...)" }
+        }
+        return types(language(id)?)?
+    }
+    if topic == "status" {
+        let .Some(id) = subject else { return status(.None)? }
+        return status(.Some(language(id)?))?
+    }
+    if subject.is_some() { fail Refused { message: "only `types`, `status` and `rust` take another argument" } }
+    if topic == "inputs" { return section(INPUTS, "## How inputs are generated")? }
+    if topic == "messages" { return section(INPUTS, "## What `record --messages` costs")? }
+    if topic == "values" { return section(INPUTS, "## How values are encoded")? }
+    section(CONTRIBUTING, "## A fast loop")?
+}

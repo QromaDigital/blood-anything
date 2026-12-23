@@ -1,0 +1,170 @@
+// `explain blood`, from src/blood_guide.rs.
+namespace blood_anything
+
+struct Route { topic: str, codes: Vec<str>, page: str, probe: str }
+struct Domain { name: str, probe: str }
+
+fn routes() -> Vec<Route> {
+    [
+        Route {
+            topic: "ownership",
+            codes: ["use_after_move", "convention_mismatch", "moved_read_param", "not_copyable", "call_aliases", "loop_move_capture"],
+            page: "ownership",
+            probe: "Should two handles share writes or hold snapshots? Before adding .clone(), write through one handle and read through the other. Repeat in reverse and keep an independent equal value as a control. Check intermediate reads even when the final values match.",
+        },
+        Route {
+            topic: "lifetime",
+            codes: ["region_escape_return", "region_escape_assign", "view_escapes", "live_view"],
+            page: "ownership",
+            probe: "Who owns the result after the call? Keep a result, reuse or drop the input buffer, then read the result again where the original API allows it. Check whether the caller expects a view or an owned snapshot.",
+        },
+        Route {
+            topic: "mutability",
+            codes: ["cannot_mutate_immutable_borrow", "invalid_inout_argument", "aliased_call_arguments", "mut_place_empty"],
+            page: "ownership",
+            probe: "Which writes escape the call? Pass `mut` only where the caller sees the change. Check returned values and caller-visible arguments after success, an early error and a second call on the same object.",
+        },
+        Route {
+            topic: "traits",
+            codes: ["trait_impl", "dot_call", "type_argument"],
+            page: "language",
+            probe: "Read the required bound and the concrete receiver. Before substituting a type, compare the same calls through the public interface, including a rejected input.",
+        },
+        Route {
+            topic: "types",
+            codes: ["type_mismatch", "untyped_literal", "literal_out_of_range", "invalid_index_type"],
+            page: "language",
+            probe: "Which distinctions survive the conversion? Test the smallest and largest valid values and one invalid value. Compare missing, null and zero separately when callers can distinguish them.",
+        },
+        Route {
+            topic: "errors",
+            codes: ["unhandled_failure", "undeclared_failure", "unreachable_catch_arm", "non_exhaustive_match"],
+            page: "language",
+            probe: "Which failures do callers distinguish? Trigger each one and compare error type, observable message and side effects. Test recovery with a valid call on the same instance. Avoid silent defaults.",
+        },
+        Route {
+            topic: "concurrency",
+            codes: ["worker_violation"],
+            page: "concurrency",
+            probe: "Which operation wins? Pause the first call, finish a second, then release the first. Repeat with cancellation and check intermediate events, final state and duplicate effects.",
+        },
+        Route {
+            topic: "performance",
+            codes: [],
+            page: "perf",
+            probe: "Confirm which backend ran. Compare the same outputs first, then time the caller and the Blood work separately with bench --explain. Include small and batched inputs and report fallback.",
+        },
+        Route {
+            topic: "effects",
+            codes: ["missing_provider", "service_wiring", "ambiguous_provider"],
+            page: "effects",
+            probe: "Does the original really do I/O here? A computing port needs no `needs` clause. Keep the file, clock, network or process call on the caller's side and pass its result in; then compare what the original does when that call fails.",
+        },
+        Route {
+            topic: "dependencies",
+            codes: ["unbound_name", "manifest_refused"],
+            page: "packages",
+            probe: "Check the imported path, package version in package.blood and target. Compare one success and one failure on each supported target, including a clean checkout.",
+        },
+        Route {
+            topic: "lifecycle",
+            codes: ["linear_not_consumed", "linear_copy"],
+            page: "ownership",
+            probe: "Who closes the resource? Trace open, failed use, retry and close. Check that the next caller can acquire it and that cleanup ran exactly once on each exit path.",
+        },
+        Route {
+            topic: "ffi",
+            codes: ["extern_signature", "invalid_repr"],
+            page: "ffi",
+            probe: "Document ownership, length, encoding and release at the boundary. Prefer a safe wrapper. Test empty and non-ASCII data and repeated calls with valid buffers. Passing examples cannot establish memory safety.",
+        },
+    ]
+}
+
+fn domains() -> Vec<Domain> {
+    [
+        Domain { name: "cli", probe: "Compare exit status, stdout and stderr separately, including empty input and a malformed flag." },
+        Domain { name: "web", probe: "Compare status, headers and body for a successful request, a redirect and a rejected request." },
+        Domain { name: "fintech", probe: "Compare exact totals, currency units and rounding at ties. Replay a repeated operation and count durable entries." },
+        Domain { name: "cloud-native", probe: "Interrupt a request after commit but before acknowledgment. Retry it and count downstream effects." },
+        Domain { name: "embedded", probe: "Check target limits with an empty buffer, a full buffer and a rejected over-capacity write." },
+        Domain { name: "iot", probe: "Replay duplicate and out-of-order messages across a simulated reconnect. Compare device state and emitted events." },
+        Domain { name: "ml", probe: "Keep the fixture, preprocessing and seed fixed. Compare output shape, ordering and values within an agreed tolerance." },
+    ]
+}
+
+fn same(a: str, b: str) -> bool {
+    a.len() == b.len() && std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b)
+}
+
+fn domain_names() -> str {
+    let names: Vec<str> = []
+    for d in domains() { names.push(d.name.clone()) }
+    std.text.join(names, ", ")
+}
+
+fn topics() -> str {
+    let names: Vec<str> = []
+    for r in routes() { names.push(r.topic.clone()) }
+    std.text.join(names, ", ")
+}
+
+fn guide_index() -> str {
+    let text = "blood-anything explain blood <code-or-topic> [--domain <domain>]\n\n"
+    for r in routes() {
+        text.push(r.topic)
+        for _ in r.topic.len()..14 { text.push(" ") }
+        text.push(std.text.join(r.codes, " "))
+        text.push("\n")
+    }
+    text.push("\nDomains: ${domain_names()}\nExample: blood-anything explain blood use_after_move --domain web\n")
+    text
+}
+
+fn route_matches(r: Route, issue: str) -> bool {
+    if same(r.topic, issue) { return true }
+    for code in r.codes {
+        if same(code, issue) { return true }
+    }
+    false
+}
+
+pub fn guide(issue: Option<str>, domain: Option<str>) -> str fails { Refused } {
+    let .Some(wanted) = issue else {
+        if domain.is_some() {
+            fail Refused { message: "choose an issue before specifying a domain" }
+        }
+        return guide_index()
+    }
+    for r in routes() {
+        if !route_matches(r, wanted) { continue }
+        let text = "Blood migration check (${r.topic})\n${r.probe}\n"
+        if domain is .Some(name) {
+            text.push(caller_check(name)?)
+        }
+        text.push("\nHow Blood sees it: run `blood guide ${r.page}`.\n\n")
+        text.push("Capture the behavior on the original first. Keep any checks the bridge cannot express in a caller test. Rebuild the port and rerun diff and gate. A clean build alone cannot verify behavior.\n")
+        return text
+    }
+    fail Refused { message: "unknown Blood issue. Run `blood-anything explain blood` for supported codes or choose ${topics()}" }
+}
+
+fn caller_check(name: str) -> str fails { Refused } {
+    for d in domains() {
+        if d.name == name { return "\nFor ${d.name}, also check the caller. ${d.probe}\n" }
+    }
+    fail Refused { message: "choose a domain from ${domain_names()}" }
+}
+
+test "every topic and code has one answer" {
+    let seen = Set.new<str>()
+    for r in routes() {
+        let text = guide(.Some(r.topic.clone()), .None)?
+        assert seen.insert(r.topic.clone())
+        assert text.contains(r.probe)
+        for code in r.codes {
+            assert seen.insert(code.clone())
+            assert guide(.Some(code.clone()), .None)? == text
+        }
+    }
+}

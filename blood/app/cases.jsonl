@@ -1,0 +1,174 @@
+{"name": "explain-topics", "args": ["explain"]}
+{"name": "explain-inputs", "args": ["explain", "inputs"]}
+{"name": "explain-inputs-nope", "args": ["explain", "inputs", "nope"]}
+{"name": "explain-inputs-domain", "args": ["explain", "inputs", "--domain", "web"]}
+{"name": "explain-messages", "args": ["explain", "messages"]}
+{"name": "explain-messages-nope", "args": ["explain", "messages", "nope"]}
+{"name": "explain-messages-domain", "args": ["explain", "messages", "--domain", "web"]}
+{"name": "explain-values", "args": ["explain", "values"]}
+{"name": "explain-values-nope", "args": ["explain", "values", "nope"]}
+{"name": "explain-values-domain", "args": ["explain", "values", "--domain", "web"]}
+{"name": "explain-types", "args": ["explain", "types"]}
+{"name": "explain-types-nope", "args": ["explain", "types", "nope"]}
+{"name": "explain-types-domain", "args": ["explain", "types", "--domain", "web"]}
+{"name": "explain-status", "args": ["explain", "status"]}
+{"name": "explain-status-nope", "args": ["explain", "status", "nope"]}
+{"name": "explain-status-domain", "args": ["explain", "status", "--domain", "web"]}
+{"name": "explain-dev", "args": ["explain", "dev"]}
+{"name": "explain-dev-nope", "args": ["explain", "dev", "nope"]}
+{"name": "explain-dev-domain", "args": ["explain", "dev", "--domain", "web"]}
+{"name": "explain-blood", "args": ["explain", "blood"]}
+{"name": "explain-blood-nope", "args": ["explain", "blood", "nope"]}
+{"name": "explain-blood-domain", "args": ["explain", "blood", "--domain", "web"]}
+{"name": "types-ts", "args": ["explain", "types", "ts"]}
+{"name": "status-ts", "args": ["explain", "status", "ts"]}
+{"name": "types-python", "args": ["explain", "types", "python"]}
+{"name": "status-python", "args": ["explain", "status", "python"]}
+{"name": "types-c", "args": ["explain", "types", "c"]}
+{"name": "status-c", "args": ["explain", "status", "c"]}
+{"name": "types-go", "args": ["explain", "types", "go"]}
+{"name": "status-go", "args": ["explain", "status", "go"]}
+{"name": "types-ruby", "args": ["explain", "types", "ruby"]}
+{"name": "status-ruby", "args": ["explain", "status", "ruby"]}
+{"name": "types-java", "args": ["explain", "types", "java"]}
+{"name": "status-java", "args": ["explain", "status", "java"]}
+{"name": "types-kotlin", "args": ["explain", "types", "kotlin"]}
+{"name": "status-kotlin", "args": ["explain", "status", "kotlin"]}
+{"name": "types-php", "args": ["explain", "types", "php"]}
+{"name": "status-php", "args": ["explain", "status", "php"]}
+{"name": "types-csharp", "args": ["explain", "types", "csharp"]}
+{"name": "status-csharp", "args": ["explain", "status", "csharp"]}
+{"name": "types-powershell", "args": ["explain", "types", "powershell"]}
+{"name": "status-powershell", "args": ["explain", "status", "powershell"]}
+{"name": "types-swift", "args": ["explain", "types", "swift"]}
+{"name": "status-swift", "args": ["explain", "status", "swift"]}
+{"name": "types-case", "args": ["explain", "types", "TS"]}
+{"name": "types-empty", "args": ["explain", "types", ""]}
+{"name": "blood-46", "args": ["explain", "blood", "ownership"]}
+{"name": "blood-47", "args": ["explain", "blood", "ownership", "--domain", "cli"]}
+{"name": "blood-48", "args": ["explain", "blood", "ownership", "--domain", "iot"]}
+{"name": "blood-49", "args": ["explain", "blood", "ownership", "--domain", "nope"]}
+{"name": "blood-50", "args": ["explain", "blood", "use_after_move"]}
+{"name": "blood-51", "args": ["explain", "blood", "use_after_move", "--domain", "cli"]}
+{"name": "blood-52", "args": ["explain", "blood", "use_after_move", "--domain", "iot"]}
+{"name": "blood-53", "args": ["explain", "blood", "use_after_move", "--domain", "nope"]}
+{"name": "blood-54", "args": ["explain", "blood", "USE_AFTER_MOVE"]}
+{"name": "blood-55", "args": ["explain", "blood", "USE_AFTER_MOVE", "--domain", "cli"]}
+{"name": "blood-56", "args": ["explain", "blood", "USE_AFTER_MOVE", "--domain", "iot"]}
+{"name": "blood-57", "args": ["explain", "blood", "USE_AFTER_MOVE", "--domain", "nope"]}
+{"name": "blood-58", "args": ["explain", "blood", "performance"]}
+{"name": "blood-59", "args": ["explain", "blood", "performance", "--domain", "cli"]}
+{"name": "blood-60", "args": ["explain", "blood", "performance", "--domain", "iot"]}
+{"name": "blood-61", "args": ["explain", "blood", "performance", "--domain", "nope"]}
+{"name": "blood-62", "args": ["explain", "blood", "ffi"]}
+{"name": "blood-63", "args": ["explain", "blood", "ffi", "--domain", "cli"]}
+{"name": "blood-64", "args": ["explain", "blood", "ffi", "--domain", "iot"]}
+{"name": "blood-65", "args": ["explain", "blood", "ffi", "--domain", "nope"]}
+{"name": "blood-66", "args": ["explain", "blood", "linear_copy"]}
+{"name": "blood-67", "args": ["explain", "blood", "linear_copy", "--domain", "cli"]}
+{"name": "blood-68", "args": ["explain", "blood", "linear_copy", "--domain", "iot"]}
+{"name": "blood-69", "args": ["explain", "blood", "linear_copy", "--domain", "nope"]}
+{"name": "blood-70", "args": ["explain", "blood", ""]}
+{"name": "blood-71", "args": ["explain", "blood", "", "--domain", "cli"]}
+{"name": "blood-72", "args": ["explain", "blood", "", "--domain", "iot"]}
+{"name": "blood-73", "args": ["explain", "blood", "", "--domain", "nope"]}
+{"name": "blood-74", "args": ["explain", "blood", "İ"]}
+{"name": "blood-75", "args": ["explain", "blood", "İ", "--domain", "cli"]}
+{"name": "blood-76", "args": ["explain", "blood", "İ", "--domain", "iot"]}
+{"name": "blood-77", "args": ["explain", "blood", "İ", "--domain", "nope"]}
+{"name": "blood-78", "args": ["explain", "blood", "unknown thing"]}
+{"name": "blood-79", "args": ["explain", "blood", "unknown thing", "--domain", "cli"]}
+{"name": "blood-80", "args": ["explain", "blood", "unknown thing", "--domain", "iot"]}
+{"name": "blood-81", "args": ["explain", "blood", "unknown thing", "--domain", "nope"]}
+{"name": "blood-eq", "args": ["explain", "blood", "types", "--domain=ml"]}
+{"name": "blood-first", "args": ["explain", "--domain", "ml", "blood", "types"]}
+{"name": "domain-alone", "args": ["explain", "--domain", "web"]}
+{"name": "explain-bad-topic", "args": ["explain", "nope"]}
+{"name": "explain-bad-flag", "args": ["explain", "blood", "--nope"]}
+{"name": "explain-help", "args": ["explain", "--help"]}
+{"name": "explain-three", "args": ["explain", "types", "ts", "go"]}
+{"name": "explain-json", "args": ["explain", "blood", "--json"]}
+{"name": "explain-domain-empty", "args": ["explain", "blood", "types", "--domain="]}
+{"name": "rules-none", "args": ["rules"]}
+{"name": "rules-none-json", "args": ["rules", "--json"]}
+{"name": "rules-header", "args": ["rules"], "files": {"blood/RULES.md": "# Port rules\n\nText.\n"}}
+{"name": "rules-header-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "# Port rules\n\nText.\n"}}
+{"name": "rules-one", "args": ["rules"], "files": {"blood/RULES.md": "# R\n\n- keep  the\torder\n"}}
+{"name": "rules-one-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "# R\n\n- keep  the\torder\n"}}
+{"name": "rules-many", "args": ["rules"], "files": {"blood/RULES.md": "- a\n* b\n  more\n\tand more\n\n  not this\n-c\n- \n-\n- d e 　 f\r\n  g\r\n"}}
+{"name": "rules-many-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "- a\n* b\n  more\n\tand more\n\n  not this\n-c\n- \n-\n- d e 　 f\r\n  g\r\n"}}
+{"name": "rules-quote", "args": ["rules"], "files": {"blood/RULES.md": "- say \"hi\" \\ back \u0001 \u001f  é 😀\n"}}
+{"name": "rules-quote-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "- say \"hi\" \\ back \u0001 \u001f  é 😀\n"}}
+{"name": "rules-indented", "args": ["rules"], "files": {"blood/RULES.md": "  - nested\n    more\n- last"}}
+{"name": "rules-indented-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "  - nested\n    more\n- last"}}
+{"name": "rules-empty", "args": ["rules"], "files": {"blood/RULES.md": ""}}
+{"name": "rules-empty-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": ""}}
+{"name": "rules-bom", "args": ["rules"], "files": {"blood/RULES.md": "﻿- first\n- second\n"}}
+{"name": "rules-bom-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "﻿- first\n- second\n"}}
+{"name": "rules-nonl", "args": ["rules"], "files": {"blood/RULES.md": "- x"}}
+{"name": "rules-nonl-json", "args": ["rules", "--json"], "files": {"blood/RULES.md": "- x"}}
+{"name": "rules-dir-109", "args": ["rules", "my repo"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-110", "args": ["rules", "--json", "my repo"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-111", "args": ["rules", "sub"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-112", "args": ["rules", "--json", "sub"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-113", "args": ["rules", "sub/"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-114", "args": ["rules", "--json", "sub/"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-115", "args": ["rules", "sub\\"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-116", "args": ["rules", "--json", "sub\\"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-117", "args": ["rules", "./sub"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-118", "args": ["rules", "--json", "./sub"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-119", "args": ["rules", "nope"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-120", "args": ["rules", "--json", "nope"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-121", "args": ["rules", "sub/blood/RULES.md"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-122", "args": ["rules", "--json", "sub/blood/RULES.md"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-123", "args": ["rules", ".\\sub"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-json-124", "args": ["rules", "--json", ".\\sub"], "files": {"my repo/blood/RULES.md": "- in a folder\n", "sub/blood/RULES.md": "- in sub\n"}}
+{"name": "rules-dir-empty", "args": ["rules", "sub"], "files": {"sub/x": "1"}}
+{"name": "rules-add", "args": ["rules", "--add", "keep  it"]}
+{"name": "rules-add-more", "args": ["rules", "--add", "a", "--add", "b", "--add", "a"], "files": {"blood/RULES.md": "- a\n"}}
+{"name": "rules-add-blank", "args": ["rules", "--add", " "]}
+{"name": "rules-new-app", "args": ["rules"], "files": {"spec/cases/blood-anything.json": "{}", "spec/RULES.md": "- spec rule\n"}}
+{"name": "rules-manifest", "args": ["rules"], "files": {"blood-anything.json": "{}", "blood/RULES.md": "- m\n"}}
+{"name": "log-none", "args": ["log"]}
+{"name": "log-dir", "args": ["log", "sub"], "files": {"sub/blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"unit\": \"a.ts\", \"crate\": \"a-blood\", \"crate_dir\": \"blood/a-blood\", \"functions\": [\"f\", \"g\"], \"files\": [\"a.ts\"], \"cases\": {\"matched\": 12, \"total\": 12}, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"dirty\": true, \"port\": \"p1\"}\n"}}
+{"name": "log-nodir", "args": ["log", "nope"]}
+{"name": "log-json", "args": ["log", "--json"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"unit\": \"a.ts\", \"crate\": \"a-blood\", \"crate_dir\": \"blood/a-blood\", \"functions\": [\"f\", \"g\"], \"files\": [\"a.ts\"], \"cases\": {\"matched\": 12, \"total\": 12}, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"dirty\": true, \"port\": \"p1\"}\n"}}
+{"name": "log-on", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"unit\": \"a.ts\", \"crate\": \"a-blood\", \"crate_dir\": \"blood/a-blood\", \"functions\": [\"f\", \"g\"], \"files\": [\"a.ts\"], \"cases\": {\"matched\": 12, \"total\": 12}, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"dirty\": true, \"port\": \"p1\"}\n"}}
+{"name": "log-on-one", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"files\": [\"a\"], \"cases\": {\"matched\": 1, \"total\": 1}, \"selection\": \"only\"}\n"}}
+{"name": "log-on-forced", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"go\", \"change\": \"on\", \"files\": [\"a\"], \"forced\": true, \"selection\": \"partial\"}\n"}}
+{"name": "log-on-forced-cases", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"go\", \"change\": \"on\", \"files\": [\"a\"], \"forced\": true, \"cases\": {\"matched\": 3, \"total\": 9}, \"notes\": [\"forced\", \"two\\nlines\"]}\n"}}
+{"name": "log-on-already", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\"}\n"}}
+{"name": "log-off", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"functions\": [\"f\"]}\n"}}
+{"name": "log-off-not", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\"}\n"}}
+{"name": "log-off-notes", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"notes\": [\"n\"]}\n"}}
+{"name": "log-off-notes-files", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"notes\": [\"n\"]}\n"}}
+{"name": "log-gate-pass", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": true, \"checks_passed\": 14, \"checks\": 14}, \"cases\": {\"matched\": 5, \"total\": 5}, \"dirty\": false, \"commit\": \"abc\"}\n"}}
+{"name": "log-gate-one", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": true, \"checks_passed\": 1, \"checks\": 1, \"not_run\": [\"bench\", \"fuzz\"]}}\n"}}
+{"name": "log-gate-fail", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": false, \"checks_passed\": 12, \"checks\": 14, \"failed\": [\"diff\", \"tests\"]}, \"cases\": {\"matched\": 0, \"total\": 0}, \"held_out\": {\"requested\": 1, \"seed\": 2, \"fresh\": 3, \"explored\": 0, \"perturbed\": 0, \"accepted\": 0, \"failed\": 0, \"ill_typed\": 0}}\n"}}
+{"name": "log-gate-none", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\"}\n"}}
+{"name": "log-wire", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app wire\", \"change\": \"wire\", \"routes\": [\"GET /a\", \"POST /b\"], \"skipped_gate\": true, \"cases\": {\"matched\": 2, \"total\": 3}}\n"}}
+{"name": "log-wire-none", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app wire\", \"change\": \"wire\"}\n"}}
+{"name": "log-lift", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app lift\", \"change\": \"lift\", \"units\": [\"a\"], \"cases\": {\"matched\": 2, \"total\": 2}}\n"}}
+{"name": "log-lift-two", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app lift\", \"change\": \"lift\", \"units\": [\"a\", \"b\"]}\n"}}
+{"name": "log-other", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"something é\", \"change\": \"something é\", \"unknown\": [1, {\"x\": null}]}\n"}}
+{"name": "log-nulls", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"unit\": null, \"commit\": null, \"dirty\": null, \"gate\": null, \"cases\": null, \"port\": null}\n"}}
+{"name": "log-all", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"unit\": \"a.ts\", \"crate\": \"a-blood\", \"crate_dir\": \"blood/a-blood\", \"functions\": [\"f\", \"g\"], \"files\": [\"a.ts\"], \"cases\": {\"matched\": 12, \"total\": 12}, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"dirty\": true, \"port\": \"p1\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"files\": [\"a\"], \"cases\": {\"matched\": 1, \"total\": 1}, \"selection\": \"only\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"go\", \"change\": \"on\", \"files\": [\"a\"], \"forced\": true, \"selection\": \"partial\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"go\", \"change\": \"on\", \"files\": [\"a\"], \"forced\": true, \"cases\": {\"matched\": 3, \"total\": 9}, \"notes\": [\"forced\", \"two\\nlines\"]}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"functions\": [\"f\"]}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"notes\": [\"n\"]}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"notes\": [\"n\"]}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": true, \"checks_passed\": 14, \"checks\": 14}, \"cases\": {\"matched\": 5, \"total\": 5}, \"dirty\": false, \"commit\": \"abc\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": true, \"checks_passed\": 1, \"checks\": 1, \"not_run\": [\"bench\", \"fuzz\"]}}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": false, \"checks_passed\": 12, \"checks\": 14, \"failed\": [\"diff\", \"tests\"]}, \"cases\": {\"matched\": 0, \"total\": 0}, \"held_out\": {\"requested\": 1, \"seed\": 2, \"fresh\": 3, \"explored\": 0, \"perturbed\": 0, \"accepted\": 0, \"failed\": 0, \"ill_typed\": 0}}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app wire\", \"change\": \"wire\", \"routes\": [\"GET /a\", \"POST /b\"], \"skipped_gate\": true, \"cases\": {\"matched\": 2, \"total\": 3}}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app wire\", \"change\": \"wire\"}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app lift\", \"change\": \"lift\", \"units\": [\"a\"], \"cases\": {\"matched\": 2, \"total\": 2}}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app lift\", \"change\": \"lift\", \"units\": [\"a\", \"b\"]}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"something é\", \"change\": \"something é\", \"unknown\": [1, {\"x\": null}]}\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"unit\": null, \"commit\": null, \"dirty\": null, \"gate\": null, \"cases\": null, \"port\": null}"}}
+{"name": "log-crlf", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"unit\": \"a.ts\", \"crate\": \"a-blood\", \"crate_dir\": \"blood/a-blood\", \"functions\": [\"f\", \"g\"], \"files\": [\"a.ts\"], \"cases\": {\"matched\": 12, \"total\": 12}, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"dirty\": true, \"port\": \"p1\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"files\": [\"a\"], \"cases\": {\"matched\": 1, \"total\": 1}, \"selection\": \"only\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"go\", \"change\": \"on\", \"files\": [\"a\"], \"forced\": true, \"selection\": \"partial\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"go\", \"change\": \"on\", \"files\": [\"a\"], \"forced\": true, \"cases\": {\"matched\": 3, \"total\": 9}, \"notes\": [\"forced\", \"two\\nlines\"]}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"functions\": [\"f\"]}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"notes\": [\"n\"]}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"notes\": [\"n\"]}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": true, \"checks_passed\": 14, \"checks\": 14}, \"cases\": {\"matched\": 5, \"total\": 5}, \"dirty\": false, \"commit\": \"abc\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": true, \"checks_passed\": 1, \"checks\": 1, \"not_run\": [\"bench\", \"fuzz\"]}}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"passed\": false, \"checks_passed\": 12, \"checks\": 14, \"failed\": [\"diff\", \"tests\"]}, \"cases\": {\"matched\": 0, \"total\": 0}, \"held_out\": {\"requested\": 1, \"seed\": 2, \"fresh\": 3, \"explored\": 0, \"perturbed\": 0, \"accepted\": 0, \"failed\": 0, \"ill_typed\": 0}}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app wire\", \"change\": \"wire\", \"routes\": [\"GET /a\", \"POST /b\"], \"skipped_gate\": true, \"cases\": {\"matched\": 2, \"total\": 3}}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app wire\", \"change\": \"wire\"}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app lift\", \"change\": \"lift\", \"units\": [\"a\"], \"cases\": {\"matched\": 2, \"total\": 2}}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"app lift\", \"change\": \"lift\", \"units\": [\"a\", \"b\"]}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"something é\", \"change\": \"something é\", \"unknown\": [1, {\"x\": null}]}\r\n{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"unit\": null, \"commit\": null, \"dirty\": null, \"gate\": null, \"cases\": null, \"port\": null}\r\n\r\n  \n"}}
+{"name": "log-bad-torn", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"enable\", \"change\": \"on\", \"unit\": \"a.ts\", \"crate\": \"a-blood\", \"crate_dir\": \"blood/a-blood\", \"functions\": [\"f\", \"g\"], \"files\": [\"a.ts\"], \"cases\": {\"matched\": 12, \"total\": 12}, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"dirty\": true, \"port\": \"p1\"}\n{\"time\":\n"}}
+{"name": "log-bad-badtype", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"files\": \"a\"}\n"}}
+{"name": "log-bad-missing", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\":\"x\"}\n"}}
+{"name": "log-bad-array", "args": ["log"], "files": {"blood/audit.jsonl": "[]\n"}}
+{"name": "log-bad-floatcount", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"files\": [\"a\"], \"cases\": {\"matched\": 1.5, \"total\": 2}}\n"}}
+{"name": "log-bad-dupkey", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\":\"a\",\"time\":\"b\",\"command\":\"c\",\"change\":\"d\",\"version\":\"e\"}\n"}}
+{"name": "log-bad-heldbad", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"held_out\": {}}\n"}}
+{"name": "log-bad-nullvec", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"files\": null}\n"}}
+{"name": "log-bad-bom", "args": ["log"], "files": {"blood/audit.jsonl": "﻿{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"functions\": [\"f\"]}\n"}}
+{"name": "log-bad-gatebad", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"gate\", \"change\": \"gate\", \"gate\": {\"checks\": 1}}\n"}}
+{"name": "log-bad-trailing", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"disable\", \"change\": \"off\", \"files\": [\"a\"], \"functions\": [\"f\"]} x\n"}}
+{"name": "log-bad-bignum", "args": ["log"], "files": {"blood/audit.jsonl": "{\"time\": \"2026-11-28T10:15:03Z\", \"version\": \"0.1.0\", \"command\": \"on\", \"change\": \"on\", \"files\": [\"a\"], \"cases\": {\"matched\": 18446744073709551616, \"total\": 2}}\n"}}
+{"name": "no-args", "args": []}
+{"name": "version", "args": ["--version"]}
+{"name": "help", "args": ["--help"]}
+{"name": "unknown", "args": ["nope"]}
+{"name": "version-json", "args": ["--version", "--json"]}
+{"name": "clean-dry", "args": ["clean", "--dry-run", "--nope"]}

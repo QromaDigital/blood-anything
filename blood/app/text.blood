@@ -1,0 +1,96 @@
+// What Rust's `str` and `Path` do and Blood's std does not do the same way.
+namespace blood_anything
+
+/// Unicode's White_Space, which Rust's `trim` and `split_whitespace` use.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// The words between white space.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if is_space(d.c) {
+            if at > start { out.push(s[start..at].clone()) }
+            start = at + d.len
+        }
+        at = at + d.len
+    }
+    if at > start { out.push(s[start..at].clone()) }
+    out
+}
+
+/// How many bytes of white space `s` starts with.
+pub fn indent(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !is_space(d.c) { break }
+        at = at + d.len
+    }
+    at
+}
+
+/// Lines without their `\n` or `\r\n`; a final newline starts no line.
+pub fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for at in 0..s.len() {
+        if s.byte(at) != 10 { continue }
+        let end = if at > start && s.byte(at - 1) == 13 { at - 1 } else { at }
+        out.push(s[start..end].clone())
+        start = at + 1
+    }
+    if start < s.len() { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+pub fn is_separator(b: u8) -> bool {
+    b == 47 || (b == 92 && std.os.target() is .Windows)
+}
+
+/// `Path::join`: `name` after `dir`, with the separator of this system.
+pub fn join(dir: str, name: str) -> str {
+    if dir.is_empty() || is_separator(dir.byte(dir.len() - 1)) { return "$dir$name" }
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    "$dir$sep$name"
+}
+
+/// A JSON string as serde_json writes it.
+pub fn json_string(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = "\""
+    let start: u64 = 0
+    for at in 0..s.len() {
+        let b = s.byte(at)
+        if b >= 32 && b != 34 && b != 92 { continue }
+        out.push(s[start..at])
+        start = at + 1
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 8 { out.push("\\b") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 12 { out.push("\\f") }
+        else if b == 13 { out.push("\\r") }
+        else {
+            let low = (b % 16).to_u64()
+            out.push(if b >= 16 { "\\u001" } else { "\\u000" })
+            out.push(hex[low..low + 1])
+        }
+    }
+    out.push(s[start..s.len()])
+    out.push("\"")
+    out
+}
+
+test "text matches Rust" {
+    assert words(" a\u{3000}b\t c ") == ["a", "b", "c"]
+    assert lines("a\r\nb\n\nc") == ["a", "b", "", "c"]
+    assert lines("a\n") == ["a"]
+    assert json_string("a\"\\\n\u{1f}é") == "\"a\\\"\\\\\\n\\u001fé\""
+}

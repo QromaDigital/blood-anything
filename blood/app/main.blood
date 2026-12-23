@@ -1,0 +1,65 @@
+// The entry point of blood-anything in Blood. A command that is not ported yet, and any use of a
+// ported one it does not cover, goes to the Rust program unchanged.
+namespace blood_anything
+
+/// The command failed: `error: <message>` and exit code 2, as in the Rust program.
+pub struct Refused { message: str }
+
+/// Nothing was done or printed: the Rust program must answer.
+@derive(Copy)
+pub struct NotPorted {}
+
+fn answer(args: Vec<str>) -> str needs { std.sys.Fs } fails { Refused, NotPorted } {
+    if args.is_empty() { fail NotPorted {} }
+    let rest = args.slice(1, args.len())
+    if args[0] == "explain" { return explain(rest)? }
+    if args[0] == "rules" { return rules(rest)? }
+    if args[0] == "log" { return log(rest)? }
+    fail NotPorted {}
+}
+
+/// `BLOOD_ANYTHING_RUST`, else `blood-anything-rust` beside this program.
+fn rust_program() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var("BLOOD_ANYTHING_RUST") is .Some(path) { return path }
+    let own = std.sys.Process.self_path()?
+    let end = own.len()
+    while end > 0 && !is_separator(own.byte(end - 1)) { end = end - 1 }
+    let name = if own.ends_with(".exe") { "blood-anything-rust.exe" } else { "blood-anything-rust" }
+    "${own[0..end]}$name"
+}
+
+fn run_rust() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let program = rust_program()?
+    let argv: Vec<std.bytes.Bytes> = []
+    let first = std.bytes.Bytes.new()
+    first.push_str(program)
+    argv.push(first)
+    for a in move std.os.args_bytes() { argv.push(a) }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+    }
+    let exit = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), opts)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_err_bytes("error: this command is not in Blood yet, and the Rust program did not start: $program\n")?
+            return 2
+        }
+    }
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 2,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let text = try { answer(std.os.args())? } catch {
+        Refused { message } => {
+            std.sys.Stdio.write_err_bytes("error: ${message}\n")?
+            return 2
+        },
+        NotPorted { .. } => return run_rust()?,
+    }
+    // A closed pipe (`| head`) is no failure, as in the Rust program.
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => () }
+    0
+}
