@@ -37,6 +37,8 @@ jobs:
     timeout-minutes: 120
     env:
       BLOOD_VERSION: 0.0.20
+      # A test skips itself when one of these is missing; here that is a failure.
+      BLOOD_ANYTHING_REQUIRE: blood,node,python3,cargo
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -61,6 +63,7 @@ jobs:
           bin=$(dirname "$(find "$PWD" -type f -path '*/bin/blood' | head -1)")
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/blood" --version
+      - run: echo "$PATH" && command -v blood && blood --version
       - run: cargo test --locked --no-fail-fast
 
   # Blood has no Windows release to install here, so this only shows that the tool builds.
