@@ -1599,7 +1599,12 @@ pub fn compiler() -> Option<PathBuf> {
 /// The oldest compiler the generated code was tested with.
 pub const OLDEST: crate::doctor::Version = crate::doctor::Version(0, 0, 19);
 
-pub const INSTALL: &str = "https://github.com/anomalyco/blood/releases";
+pub const INSTALL: &str = if cfg!(windows) {
+    // The releases hold no Windows build; this page says where Blood keeps one.
+    "https://github.com/QromaDigital/blood-anything/blob/main/docs/install.md#windows"
+} else {
+    "https://github.com/anomalyco/blood/releases"
+};
 
 /// A `blood` command that runs in `dir`, with the libraries the linker needs.
 pub fn command(dir: &Path) -> Result<Command> {
