@@ -1,12 +1,12 @@
-// `coverage`: how varied the recorded inputs are, from src/coverage.rs. `--interval` and C bridges,
-// whose sizes the recorder derives, are Rust's.
+// `coverage`: how varied the recorded inputs are, from src/coverage.rs. C bridges, whose
+// sizes the recorder derives, are Rust's.
 namespace blood_anything
 
 const LIMITATIONS: str = "Recorded inputs only. Distinct inputs include positional and keyword arguments in wire order. Numeric intervals use binary64 and strict interiors. Marginal and pair counts cannot establish joint coverage, branch execution or parity."
 
 struct Finding { severity: str, code: str, name: str, argument: Option<u64>, message: str }
 struct ArgumentUse { index: u64, param: Param, omitted: u64, seen: Set<str>, shapes: std.BTreeMap<str, u64> }
-struct FunctionUse { name: str, cases: u64, threw: u64, inputs: Set<str>, arguments: Vec<ArgumentUse> }
+struct FunctionUse { name: str, cases: u64, threw: u64, inputs: Set<str>, arguments: Vec<ArgumentUse>, ranges: Vec<Range>, pairs: Vec<Pair> }
 struct ClassUse { name: str, cases: u64, constructor_errors: u64, methods: std.BTreeMap<str, u64>, unrecognized: u64 }
 
 fn is_list(v: std.json.Value, key: str) -> bool { match field(v, key) { .Some(x) => x is .List { .. }, .None => false } }
@@ -58,17 +58,7 @@ fn shape(v: std.json.Value, language: str) -> str fails { NotPorted } {
             let ks = std.buf.view_of(keys)
             if ks.len == 0 { return "empty_object" }
             if ks.len > 1 { return "object" }
-            if field(v, "$$num") is .Some(x) {
-                match x.as_str() ?? "" {
-                    "-0" => return "negative_zero",
-                    "NaN" => return "non_finite",
-                    "Infinity" => return "non_finite",
-                    "-Infinity" => return "non_finite",
-                    _ => (),
-                }
-            }
-            // How far binary64 holds these is Rust's to say.
-            if language == "python" && (field(v, "$$float").is_some() || field(v, "$$int").is_some()) { fail NotPorted {} }
+            if number_of(v, language)? is .Some(n) { return number_shape(n) }
             if field(v, "$$undefined") is .Some(x) { if x is .Bool { value } { if value { return "undefined" } } }
             if ks[0].starts_with("$$") { "marker" } else { "object" }
         },
@@ -82,7 +72,8 @@ fn observe(mut f: FunctionUse, row: std.json.Value, language: str) fails { NotPo
     let texts: Vec<str> = []
     for a in args { texts.push(compact(a)?) }
     let kwargs = match field(row, "kwargs") { .Some(k) => compact(k)?, .None => "{}" }
-    f.inputs.insert("${json_list(texts)}$kwargs")
+    let input = "${json_list(texts)}$kwargs"
+    f.inputs.insert(input.clone())
     for i in 0..f.arguments.len() {
         let index = f.arguments[i].index
         let param = f.arguments[i].param.clone()
@@ -94,9 +85,7 @@ fn observe(mut f: FunctionUse, row: std.json.Value, language: str) fails { NotPo
             key = json_list(tail)
             kind = list_shape(tail.len())
         } else {
-            let named: Option<std.json.Value> = match field(row, "kwargs") { .Some(k) => field(k, param.name), .None => .None }
-            let given: Option<std.json.Value> = if !param.keyword_only && index < args.len() { .Some(args[index].clone()) } else { named }
-            match given {
+            match argument_of(row, args, index, param) {
                 .None => { f.arguments[i].omitted = f.arguments[i].omitted + 1; continue },
                 .Some(v) => { key = compact(v)?; kind = shape(v, language)? },
             }
@@ -104,9 +93,18 @@ fn observe(mut f: FunctionUse, row: std.json.Value, language: str) fails { NotPo
         f.arguments[i].seen.insert(key)
         add_one(mut f.arguments[i].shapes, kind)
     }
+    if f.ranges.is_empty() { return () }
+    let given: Vec<Option<std.json.Value>> = []
+    for x in f.ranges { given.push(argument_of(row, args, x.argument, f.arguments[x.argument].param)) }
+    observe_ranges(mut f.ranges, mut f.pairs, given, row, input, language)?
 }
 
-fn function_findings(f: FunctionUse) -> Vec<Finding> {
+fn argument_of(row: std.json.Value, args: Vec<std.json.Value>, index: u64, param: Param) -> Option<std.json.Value> {
+    if !param.keyword_only && index < args.len() { return .Some(args[index].clone()) }
+    match field(row, "kwargs") { .Some(k) => field(k, param.name), .None => .None }
+}
+
+fn input_findings(f: FunctionUse) -> Vec<Finding> {
     let out: Vec<Finding> = []
     if f.cases == 0 {
         out.push(Finding { severity: "warning", code: "missing_export", name: f.name.clone(), argument: .None, message: "No recorded calls. Record an ordinary input for this function." })
@@ -135,6 +133,12 @@ fn function_findings(f: FunctionUse) -> Vec<Finding> {
             out.push(Finding { severity: "info", code: "uniform_shape", name: f.name.clone(), argument: .Some(a.index), message: "Only one nonempty shape. Include empty or different-sized inputs if supported." })
         }
     }
+    out
+}
+
+fn function_findings(f: FunctionUse) -> Vec<Finding> fails { NotPorted } {
+    let out = input_findings(f)
+    if f.cases > 0 { for x in move range_findings(f)? { out.push(x) } }
     out
 }
 
@@ -172,7 +176,21 @@ fn locked_cases(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { No
 }
 
 pub fn coverage(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
-    let given = folder_args(args)?
+    let intervals: Vec<Interval> = []
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--interval" && i + 1 < args.len() && !args[i + 1].starts_with("-") {
+            intervals.push(parse_interval(args[i + 1])?)
+            i = i + 1
+        } else if args[i].starts_with("--interval=") {
+            intervals.push(parse_interval(args[i][11..args[i].len()].clone())?)
+        } else {
+            rest.push(args[i].clone())
+        }
+        i = i + 1
+    }
+    let given = folder_args(rest)?
     let m = load_manifest(given.root)?
     if m.kind == "c-abi" || (m.functions.is_empty() && m.classes.is_empty()) { fail NotPorted {} }
     let ids = std.BTreeMap.new<str, u64>()
@@ -186,7 +204,27 @@ pub fn coverage(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } 
             arguments.push(ArgumentUse { index: arguments.len(), param: p.clone(), omitted: 0, seen: Set.new<str>(), shapes: std.BTreeMap.new<str, u64>() })
         }
         metrics = metrics + 1 + arguments.len()
-        functions.push(FunctionUse { name: f.name.clone(), cases: 0, threw: 0, inputs: Set.new<str>(), arguments })
+        functions.push(FunctionUse { name: f.name.clone(), cases: 0, threw: 0, inputs: Set.new<str>(), arguments, ranges: [], pairs: [] })
+    }
+    for x in intervals {
+        let id = ids.get_cloned(x.name) ?? fail NotPorted {}
+        if x.index >= functions[id].arguments.len() || functions[id].arguments[x.index].param.rest || functions[id].ranges.len() == 16 { fail NotPorted {} }
+        let at: u64 = 0
+        for y in functions[id].ranges {
+            if y.argument == x.index { fail NotPorted {} }
+            if y.argument < x.index { at = at + 1 }
+        }
+        functions[id].ranges.push(new_range(x))
+        let end = functions[id].ranges.len() - 1
+        while end > at { functions[id].ranges.swap(end, end - 1); end = end - 1 }
+        metrics = metrics + 2
+    }
+    for id in 0..functions.len() {
+        for a in 0..functions[id].ranges.len() {
+            for b in a + 1..functions[id].ranges.len() {
+                functions[id].pairs.push(Pair { left: functions[id].ranges[a].argument, right: functions[id].ranges[b].argument, less: 0, equal: 0, greater: 0 })
+            }
+        }
     }
     let class_ids = std.BTreeMap.new<str, u64>()
     let classes: Vec<ClassUse> = []
@@ -229,7 +267,7 @@ pub fn coverage(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } 
     if unrecognized > 0 {
         findings.push(Finding { severity: "warning", code: "unrecognized_cases", name: "", argument: .None, message: "$unrecognized cases name exports outside this manifest. Check that the recording belongs to this bridge." })
     }
-    for f in functions { for x in move function_findings(f) { findings.push(x) } }
+    for f in functions { for x in move function_findings(f)? { findings.push(x) } }
     for c in classes { for x in move class_findings(c) { findings.push(x) } }
 
     if given.json {
@@ -242,9 +280,13 @@ pub fn coverage(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } 
                     pair("distinct", "${a.seen.len()}"), pair("shapes", count_json(a.shapes)),
                 ]))
             }
+            let ranges: Vec<str> = []
+            for x in f.ranges { ranges.push(range_json(x)?) }
+            let pairs: Vec<str> = []
+            for x in f.pairs { pairs.push(pair_json(x)) }
             fs.push(json_object([
                 pair("name", json_string(f.name)), pair("cases", "${f.cases}"), pair("threw", "${f.threw}"), pair("not_rerun", "0"),
-                pair("distinct_inputs", "${f.inputs.len()}"), pair("parameters", json_list(ps)), pair("intervals", "[]"), pair("pairs", "[]"),
+                pair("distinct_inputs", "${f.inputs.len()}"), pair("parameters", json_list(ps)), pair("intervals", json_list(ranges)), pair("pairs", json_list(pairs)),
             ]))
         }
         let cs: Vec<str> = []
@@ -270,7 +312,10 @@ pub fn coverage(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } 
         ]))
     }
     let out = "${rows.len()} cases, ${functions.len()} functions, ${classes.len()} classes\n$LIMITATIONS\n"
-    for f in functions { out.push("${f.name}: ${f.cases} calls, ${f.inputs.len()} distinct inputs, ${f.threw} threw\n") }
+    for f in functions {
+        out.push("${f.name}: ${f.cases} calls, ${f.inputs.len()} distinct inputs, ${f.threw} threw\n")
+        for x in f.ranges { out.push(range_text(x, f.ranges.len() > 1)?) }
+    }
     for c in classes {
         let reached: u64 = 0
         let names = c.methods.keys_cloned()
