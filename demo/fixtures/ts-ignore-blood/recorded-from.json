@@ -1,0 +1,65 @@
+{
+  "unit": "src/ignores.ts",
+  "files": 1,
+  "fingerprint": "395fed1de538f0e6",
+  "file_sha256": {
+    "src/ignores.ts": "973ad9a80935fd7b64ccc4e49434f1b469982cf66b999ee508b5ad9fb9c3fe81"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": false,
+    "no_messages": false
+  },
+  "time_zone": {
+    "TZ": "UTC"
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 265,
+  "cases_hash": "f263436812912241",
+  "coverage": {
+    "lines": 4,
+    "reached": 4,
+    "files": [
+      {
+        "file": "src/ignores.ts",
+        "lines": 4,
+        "reached": 4,
+        "missed": ""
+      }
+    ]
+  },
+  "generated": 265,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "ran": [
+    "src/ignores.ts"
+  ],
+  "runtime": {
+    "program": "node",
+    "version": "v24.15.0",
+    "v8": "13.6.233.17-node.48",
+    "icu": "78.2",
+    "unicode": "17.0",
+    "tz": "2026a",
+    "cldr": "48.0",
+    "intl_locale": "en-US"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      ".",
+      "--inputs",
+      "inputs.jsonl"
+    ],
+    "cwd": "."
+  }
+}

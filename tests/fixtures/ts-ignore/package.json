@@ -1,0 +1,9 @@
+{
+  "name": "ts-ignore-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "ignore": "5.3.2"
+  }
+}

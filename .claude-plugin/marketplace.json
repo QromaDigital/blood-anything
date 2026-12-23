@@ -1,0 +1,12 @@
+{
+  "name": "blood-anything",
+  "owner": { "name": "Qroma Digital" },
+  "description": "blood-anything: port your app to Blood one piece at a time, and check that it still behaves the same.",
+  "plugins": [
+    {
+      "name": "blood-anything",
+      "source": "./plugin",
+      "description": "Port your app to Blood, one piece at a time, checked against the original's recorded behavior at every step. Needs the blood-anything CLI on PATH (cargo install --git https://github.com/QromaDigital/blood-anything --locked)."
+    }
+  ]
+}

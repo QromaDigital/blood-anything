@@ -1,0 +1,265 @@
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["abc"],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé"],"﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[["key_name-1","straße{name} has {count} items"],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a..b","ünïcödé","./x/**/*.json"],"﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],":HELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"ünïcödé"],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mixline1\nline2"],"  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[["src/a/b.ts","日本語のテキスト"],":"],"ok":false,"post":true}
+{"fn":"ignores","args":[["HELLO:"],"ünïcödé"],"ok":false,"post":true}
+{"fn":"ignores","args":[["./x/**/*.json"],""],"error":"path must not be empty","error_type":"TypeError","post":true}
+{"fn":"ignores","args":[["tab\tseparated","ns:key.path","a"],"a"],"ok":true,"post":true}
+{"fn":"ignores","args":[["İstanbul./x/**/*.json","straße"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ"],"ünïcödé"],"ok":false,"post":true}
+{"fn":"ignores","args":[["./x/**/*.json"],"ünïcödéé"],"ok":false,"post":true}
+{"fn":"ignores","args":[["tab\tseparateda..b"],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c",":﻿bom","ünïcödé"],"ΣΊΣΥΦΟΣ"],"ok":false,"post":true}
+{"fn":"ignores","args":[[".leading","src/a/b.ts","a.b.c"],".leading"],"ok":true,"post":true}
+{"fn":"ignores","args":[["src/a/b.ts","{name} has {count} items","emoji 👍🏽 mix"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ"],"{name} has {count} items"],"ok":false,"post":true}
+{"fn":"ignores","args":[["é","a😀b😀c"],"a"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"a.b.c"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"﻿bomHELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[["","trailing.","abhello world"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["straße"],"  padded  hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"a"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a","{name} has {count} items","abc"],"﻿bom﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[["trailing.","tab\tseparatedhello world","İstanbul"],""],"error":"path must not be empty","error_type":"TypeError","post":true}
+{"fn":"ignores","args":[[],"hello"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c","src/a/b.ts"],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"ab"],"ok":false,"post":true}
+{"fn":"ignores","args":[["İstanbul"],"line1\nline2"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["line1\nline2",":hello world"],"hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a","ΣΊΣΥΦΟΣ"],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello","﻿bom"],".leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[["﻿bom","key_name-1","a😀b😀c"],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c{name} has {count} items"],"emoji 👍🏽 mix"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a","日本語のテキスト😀","{name} has {count} items"],"ns:key.path"],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mixa😀b😀c","İstanbul"],"trailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a..b{name} has {count} items","hello worldHello World"],"a..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[[".leading"],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","HELLO"],"a"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"a.b.c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["helloa:b:c"],"trailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],""],"error":"path must not be empty","error_type":"TypeError","post":true}
+{"fn":"ignores","args":[[],"a.b.ckey_name-1"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c","İstanbul","{name} has {count} itemsa.b.c"],"key_name-1"],"ok":false,"post":true}
+{"fn":"ignores","args":[["src/a/b.ts","trailing.","./x/**/*.jsonns:key.path"],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["trailing.a.b.c"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["İstanbul"],"a😀b😀cab"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"straße日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["﻿bom",".leading","line1\nline2"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],":"],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mixemoji 👍🏽 mix","  padded  src/a/b.ts","tab\tseparated"],"  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mix","emoji 👍🏽 mix日本語のテキスト"],"hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[["","﻿bomünïcödé","line1\nline2"],"./x/**/*.json"],"error":"path should be a `path.relative()`d string, but got \"./x/**/*.json\"","error_type":"RangeError","post":true}
+{"fn":"ignores","args":[["line1\nline2a:b:c","😀"],"a:b:c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["key_name-1","a.b.c"],"a:b:c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["{name} has {count} items","","hello world"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[[":","😀","key_name-1😀"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé","a😀b😀c"],"emoji 👍🏽 mix"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c","a"],"İstanbulünïcödé"],"ok":false,"post":true}
+{"fn":"ignores","args":[["  padded  ","./x/**/*.json","abc"],"HELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[["é"],"ΣΊΣΥΦΟΣab"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c","ns:key.path","HELLO"],":"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[["  padded  ","abc"],"a..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ns:key.path","Hello World"],".leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[["line1\nline2","a..b","hello"],"a😀b😀c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["İstanbul","ünïcödé","HELLO"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mix","straßea..b","a😀b😀c"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["line1\nline2hello world","  padded  ","abc"],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a:b:c",":"],"Hello WorldΣΊΣΥΦΟΣ"],"ok":false,"post":true}
+{"fn":"ignores","args":[["é","trailing.","emoji 👍🏽 mix:"],".leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a..b.leading"],"HELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["İstanbul","ünïcödé","straße"],"ns:key.path"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello","trailing."],"line1\nline2"],"ok":false,"post":true}
+{"fn":"ignores","args":[["tab\tseparatedHello World","é","a.b.c"],"hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c"],"a😀b😀c"],"ok":true,"post":true}
+{"fn":"ignores","args":[["a"],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé"],"ab"],"ok":false,"post":true}
+{"fn":"ignores","args":[["src/a/b.ts",":",".leading"],"{name} has {count} items"],"ok":false,"post":true}
+{"fn":"ignores","args":[["","ns:key.path","key_name-1"],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mix","straße","line1\nline2İstanbul"],"Hello Worldtab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["trailing.","日本語のテキストΣΊΣΥΦΟΣ"],"src/a/b.ts"],"ok":false,"post":true}
+{"fn":"ignores","args":[["abstraße","日本語のテキスト  padded  ","straße"],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a","a..btab\tseparated","HELLO"],"a"],"ok":true,"post":true}
+{"fn":"ignores","args":[["é","HELLO"],"a.b.c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["src/a/b.tstab\tseparated"],"a.b.ctrailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[["tab\tseparated"],"﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ns:key.path","./x/**/*.json","line1\nline2./x/**/*.json"],"a.b.ctrailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[[".leadingsrc/a/b.ts"],"a😀b😀ctab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["./x/**/*.json",":"],"a.b.cabc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["  padded  "],"hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello"],"src/a/b.ts"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"a😀b😀c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mix"],"﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a:b:c",".leading",":"],"  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[["😀","Hello Worldline1\nline2"],"ns:key.patha..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"src/a/b.ts"],"ok":false,"post":true}
+{"fn":"ignores","args":[["src/a/b.ts","ns:key.path","﻿bom"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"line1\nline2"],"ok":false,"post":true}
+{"fn":"ignores","args":[["tab\tseparatedstraße","{name} has {count} items"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello","ünïcödé","ns:key.path{name} has {count} items"],"﻿bomhello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"./x/**/*.json"],"error":"path should be a `path.relative()`d string, but got \"./x/**/*.json\"","error_type":"RangeError","post":true}
+{"fn":"ignores","args":[["﻿bom"],"aa:b:c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","😀","Hello World./x/**/*.json"],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello"],"hello"],"ok":true,"post":true}
+{"fn":"ignores","args":[[".leading",".leading"],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[["","HELLO{name} has {count} items","src/a/b.ts"],"a..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"tab\tseparateda..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[["日本語のテキスト","  padded  src/a/b.ts"],"trailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[["Hello World"],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"emoji 👍🏽 mix"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],".leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a:b:c","  padded  Hello World","hello"],"src/a/b.ts"],"ok":false,"post":true}
+{"fn":"ignores","args":[["日本語のテキスト","a","😀"],"src/a/b.ts"],"ok":true,"post":true}
+{"fn":"ignores","args":[["a","ünïcödé","a😀b😀c"],"{name} has {count} items"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello world"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["HELLO","line1\nline2"],"﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a..b"],"a..b"],"ok":true,"post":true}
+{"fn":"ignores","args":[["hello","﻿bom"],"a😀b😀cHello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["{name} has {count} items","./x/**/*.json","tab\tseparated日本語のテキスト"],"a..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[[".leadingtrailing.","  padded  ","日本語のテキスト"],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["key_name-1","a😀b😀cabc","﻿bom"],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c","ns:key.patha.b.c"],"emoji 👍🏽 mix"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"aabc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c","a😀b😀c"],":"],"ok":false,"post":true}
+{"fn":"ignores","args":[["{name} has {count} items"],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["HELLO","﻿bomab"],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[["é","{name} has {count} items"],"a"],"ok":false,"post":true}
+{"fn":"ignores","args":[["﻿bom","日本語のテキスト"],"line1\nline2"],"ok":false,"post":true}
+{"fn":"ignores","args":[["straße","a..b"],"key_name-1"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ab","a:b:c"],"abHELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀ctab\tseparated","  padded  "],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[["line1\nline2","日本語のテキスト",":"],"ab"],"ok":false,"post":true}
+{"fn":"ignores","args":[["straßea😀b😀c","trailing.","ab"],"é"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello","","a.b.c"],"ΣΊΣΥΦΟΣtab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a..b","src/a/b.ts","a.b.c"],"a:b:c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello","a"],"line1\nline2"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","  padded  ","src/a/b.ts"],""],"error":"path must not be empty","error_type":"TypeError","post":true}
+{"fn":"ignores","args":[["line1\nline2:","emoji 👍🏽 mix"],".leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[["日本語のテキスト","a"],"a😀b😀cstraße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["key_name-1","key_name-1","hello"],"./x/**/*.json日本語のテキスト"],"error":"path should be a `path.relative()`d string, but got \"./x/**/*.json日本語のテキスト\"","error_type":"RangeError","post":true}
+{"fn":"ignores","args":[["src/a/b.tsstraße","a..b"],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"a.b.c./x/**/*.json"],"ok":false,"post":true}
+{"fn":"ignores","args":[["日本語のテキスト"],"日本語のテキストhello"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"ns:key.path"],"ok":false,"post":true}
+{"fn":"ignores","args":[["Hello World"],"a😀b😀c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["./x/**/*.json"],".leading  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[["İstanbul"],"HELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödéa😀b😀c","abc","ΣΊΣΥΦΟΣkey_name-1"],"é"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"a:b:c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["{name} has {count} itemsHello World"],"HELLOtrailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[["./x/**/*.json","Hello World"],"  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[["  padded  ","Hello World"],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a"],"trailing../x/**/*.json"],"ok":false,"post":true}
+{"fn":"ignores","args":[["HELLO","  padded  "],"😀"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"éns:key.path"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c","hello world"],".leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c"],"abc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ns:key.pathtab\tseparated","abc"],"hello world"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé"],"ünïcödé"],"ok":true,"post":true}
+{"fn":"ignores","args":[["emoji 👍🏽 mix"],"tab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello world"],"a😀b😀c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé"],":"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a😀b😀c",":","src/a/b.ts"],"key_name-1"],"ok":false,"post":true}
+{"fn":"ignores","args":[["{name} has {count} items",":"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["line1\nline2"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a","abc","  padded  "],":"],"ok":false,"post":true}
+{"fn":"ignores","args":[["line1\nline2","Hello World"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello"],"./x/**/*.jsonstraße"],"error":"path should be a `path.relative()`d string, but got \"./x/**/*.jsonstraße\"","error_type":"RangeError","post":true}
+{"fn":"ignores","args":[["hello","a.b.c","İstanbul"],"Hello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["😀","ΣΊΣΥΦΟΣ","abc"],"a:b:c"],"ok":false,"post":true}
+{"fn":"ignores","args":[["﻿bom",":"],"trailing."],"ok":false,"post":true}
+{"fn":"ignores","args":[["  padded  "],"tab\tseparatedHello World"],"ok":false,"post":true}
+{"fn":"ignores","args":[["  padded  trailing.","ab"],"ns:key.path"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a:b:c","é"],"HELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[[""],"HELLO"],"ok":false,"post":true}
+{"fn":"ignores","args":[["hello world",".leading","line1\nline2"],"ab"],"ok":false,"post":true}
+{"fn":"ignores","args":[["éns:key.path","key_name-1"],"line1\nline2"],"ok":false,"post":true}
+{"fn":"ignores","args":[["aabc","  padded  "],"ünïcödé"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ns:key.path"],"😀a..b"],"ok":false,"post":true}
+{"fn":"ignores","args":[["","日本語のテキスト"],".leadingtab\tseparated"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a..b"],"é"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c"],"{name} has {count} items.leading"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé","ünïcödé"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ünïcödé",""],"  padded  "],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"{name} has {count} items"],"ok":false,"post":true}
+{"fn":"ignores","args":[["a.b.c","a.b.c","hello"],"./x/**/*.json"],"error":"path should be a `path.relative()`d string, but got \"./x/**/*.json\"","error_type":"RangeError","post":true}
+{"fn":"ignores","args":[["ab﻿bom","ünïcödé","ns:key.path"],"{name} has {count} itemsstraße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["tab\tseparated","ünïcödéemoji 👍🏽 mix","ΣΊΣΥΦΟΣ"],"{name} has {count} itemsstraße"],"ok":false,"post":true}
+{"fn":"ignores","args":[[],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["b","a","B","é","10","9","a"],"日本語のテキスト"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"héllo wörld"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"👍🏽 thumbs"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"日本語"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],""],"error":"path must not be empty","error_type":"TypeError","post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"é"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"İstanbul"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"straße"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"ılık ırmak"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"👨‍👩‍👧 family"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"a b"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"ΣΊΣΥΦΟΣ"],"ok":true,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"a😀b"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"﻿bom"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"a²b x½ y①"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"aⅠb Ⅻ"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"a𐐀b 𝐀bc"],"ok":false,"post":true}
+{"fn":"ignores","args":[["ΣΊΣΥΦΟΣ","a"],"कि ٣٤"],"ok":false,"post":true}
+{"fn":"ignores","args":[["Foo.TXT"],"foo.txt"],"ok":true,"post":true,"from":{"source":"inputs","line":1,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["foo.txt"],"src/FOO.TXT"],"ok":true,"post":true,"from":{"source":"inputs","line":2,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["Build/"],"build/out.js"],"ok":true,"post":true,"from":{"source":"inputs","line":3,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["*.LOG","!keep.log"],"keep.log"],"ok":false,"post":true,"from":{"source":"inputs","line":4,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["*.LOG","!KEEP.log"],"debug.log"],"ok":true,"post":true,"from":{"source":"inputs","line":5,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["[A-C].md"],"b.md"],"ok":true,"post":true,"from":{"source":"inputs","line":6,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["node_modules/"],"node_modules/a.js"],"ok":true,"post":true,"from":{"source":"inputs","line":7,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["node_modules/"],"node_modules"],"ok":false,"post":true,"from":{"source":"inputs","line":8,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["node_modules/"],"packages/a/node_modules/b/c.js"],"ok":true,"post":true,"from":{"source":"inputs","line":9,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["dir/","!dir/a"],"dir/a"],"ok":true,"post":true,"from":{"source":"inputs","line":10,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["dir/*","!dir/a"],"dir/a"],"ok":false,"post":true,"from":{"source":"inputs","line":11,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["/root.txt"],"root.txt"],"ok":true,"post":true,"from":{"source":"inputs","line":12,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["/root.txt"],"sub/root.txt"],"ok":false,"post":true,"from":{"source":"inputs","line":13,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["docs/*.md"],"docs/a/b.md"],"ok":false,"post":true,"from":{"source":"inputs","line":14,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["docs/**/*.md"],"docs/a/b.md"],"ok":true,"post":true,"from":{"source":"inputs","line":15,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a/**"],"a"],"ok":false,"post":true,"from":{"source":"inputs","line":16,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a/**"],"a/b/c"],"ok":true,"post":true,"from":{"source":"inputs","line":17,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["**/tmp"],"x/y/tmp"],"ok":true,"post":true,"from":{"source":"inputs","line":18,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["*.js"],".hidden.js"],"ok":true,"post":true,"from":{"source":"inputs","line":19,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["?.js"],"ab.js"],"ok":false,"post":true,"from":{"source":"inputs","line":20,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["# a comment","a"],"a"],"ok":true,"post":true,"from":{"source":"inputs","line":21,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["\\#a"],"#a"],"ok":true,"post":true,"from":{"source":"inputs","line":22,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["\\!a"],"!a"],"ok":true,"post":true,"from":{"source":"inputs","line":23,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a "],"a"],"ok":true,"post":true,"from":{"source":"inputs","line":24,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a\\ "],"a "],"ok":true,"post":true,"from":{"source":"inputs","line":25,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["","  "],"a"],"ok":false,"post":true,"from":{"source":"inputs","line":26,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["*.js","!*.js","A.js"],"a.js"],"ok":true,"post":true,"from":{"source":"inputs","line":27,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["dist"],"dist/"],"ok":true,"post":true,"from":{"source":"inputs","line":28,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["*"],"a/b"],"ok":true,"post":true,"from":{"source":"inputs","line":29,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[[],"a"],"ok":false,"post":true,"from":{"source":"inputs","line":30,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a"],""],"error":"path must not be empty","error_type":"TypeError","post":true,"from":{"source":"inputs","line":31,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a"],"/a"],"error":"path should be a `path.relative()`d string, but got \"/a\"","error_type":"RangeError","post":true,"from":{"source":"inputs","line":32,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a"],"./a"],"error":"path should be a `path.relative()`d string, but got \"./a\"","error_type":"RangeError","post":true,"from":{"source":"inputs","line":33,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a"],"../a"],"error":"path should be a `path.relative()`d string, but got \"../a\"","error_type":"RangeError","post":true,"from":{"source":"inputs","line":34,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a"],".."],"error":"path should be a `path.relative()`d string, but got \"..\"","error_type":"RangeError","post":true,"from":{"source":"inputs","line":35,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["{a,b}.js"],"a.js"],"ok":false,"post":true,"from":{"source":"inputs","line":36,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["{a,b}.js"],"{a,b}.js"],"ok":true,"post":true,"from":{"source":"inputs","line":37,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["[a.md"],"[a.md"],"ok":false,"post":true,"from":{"source":"inputs","line":38,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["[z-a].md"],"a.md"],"ok":false,"post":true,"from":{"source":"inputs","line":39,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["a\\"],"a"],"ok":false,"post":true,"from":{"source":"inputs","line":40,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["[!a].md"],"a.md"],"ok":true,"post":true,"from":{"source":"inputs","line":41,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["[!a].md"],"b.md"],"ok":false,"post":true,"from":{"source":"inputs","line":42,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["*.log\r"],"x.log"],"ok":true,"post":true,"from":{"source":"inputs","line":43,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["﻿a"],"a"],"ok":true,"post":true,"from":{"source":"inputs","line":44,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["[/"],"a"],"error":"Invalid regular expression: /(?:^|\\/)[\\/$/i: Unterminated character class","error_type":"SyntaxError","post":true,"from":{"source":"inputs","line":45,"file":"inputs.jsonl"}}
+{"fn":"ignores","args":[["# [/"],"a"],"ok":false,"post":true,"from":{"source":"inputs","line":46,"file":"inputs.jsonl"}}

@@ -1,0 +1,1577 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::app::{self, Failure, ReplayOptions};
+use crate::gate::Check;
+use crate::recording::Trend;
+
+pub const CASES: &str = "spec/cases";
+pub const SPEC: &str = "spec/SPEC.md";
+pub const RULES: &str = "spec/RULES.md";
+pub const APPROVED: &str = "spec/approved.json";
+const HISTORY: &str = "target/blood-anything/spec-history.jsonl";
+const CASE_FILES: [&str; 6] = ["toml", "stdin", "stdout", "stderr", "removed", "effects"];
+
+pub fn is_new_app(root: &Path) -> bool {
+    root.join(CASES).join(app::CONFIG_FILE).is_file() && !root.join(app::CASES_DIR).is_dir()
+}
+
+fn ensure_new_app(dir: &Path) -> Result<PathBuf> {
+    let dir = crate::walk::resolve_root(dir)?;
+    ensure!(
+        is_new_app(&dir),
+        "{} has no {CASES}/{}: start the app with `blood-anything new`",
+        dir.display(),
+        app::CONFIG_FILE
+    );
+    Ok(dir)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NewOutcome {
+    pub dir: PathBuf,
+    pub name: String,
+    pub files: Vec<String>,
+}
+
+fn app_name(name: &str, from_flag: bool) -> Result<String> {
+    let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ensure!(
+        ok,
+        "{} is not an app name: use letters, digits, `-` and `_`, starting with a letter{}",
+        if from_flag {
+            format!("`--name {name}`")
+        } else {
+            format!("`{name}`")
+        },
+        if from_flag { "" } else { " (pass --name)" }
+    );
+    Ok(name.to_string())
+}
+
+/// The Blood package and namespace of the app: package names have no `-`.
+fn package_name(name: &str) -> String {
+    name.replace('-', "_").to_ascii_lowercase()
+}
+
+/// Builds the app with the Blood compiler and returns the binary.
+fn build(dir: &Path) -> Result<PathBuf> {
+    let text = std::fs::read_to_string(dir.join(crate::blood::PACKAGE))
+        .with_context(|| format!("reading {}", dir.join(crate::blood::PACKAGE).display()))?;
+    let entry = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("entry:"))
+        .map(|v| v.trim().trim_end_matches(',').trim_matches('"').to_string())
+        .with_context(|| format!("{} names no `entry`", crate::blood::PACKAGE))?;
+    let name = entry.split('.').next().unwrap_or("app");
+    let made = Path::new("target").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(dir.join("target"))?;
+    let (ok, out) = crate::blood::run(dir, &["build", &entry, "-o", &made.to_string_lossy()])?;
+    ensure!(ok, "blood build failed:\n{out}");
+    Ok(dir.join(made))
+}
+
+/// The name a folder gives by default: its own name, read from the absolute path as the
+/// CLI reads it, so `.` and `./` name the folder they stand for.
+fn folder_name(dir: &Path) -> Result<String> {
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    app_name(
+        &dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        false,
+    )
+}
+
+pub fn new_app(dir: &Path, name: Option<&str>) -> Result<NewOutcome> {
+    if dir.exists() {
+        ensure!(dir.is_dir(), "{} is a file", dir.display());
+        let has_files = std::fs::read_dir(dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .next()
+            .is_some();
+        ensure!(
+            !has_files,
+            "{} has files; `blood-anything new` only starts an app in an empty or new folder",
+            dir.display()
+        );
+    }
+    let name = match name {
+        Some(n) => app_name(n, true)?,
+        None => folder_name(dir)?,
+    };
+    let config = serde_json::to_string_pretty(&app::Config::new(&name))? + "\n";
+    let package = package_name(&name);
+    let files: Vec<(String, String)> = vec![
+        (
+            crate::blood::PACKAGE.into(),
+            format!(
+                "Package {{\n    name: \"{package}\"\n    version: \"0.1.0\"\n    src: \"src\"\n    entry: \"{package}.main\"\n}}\n"
+            ),
+        ),
+        (
+            "src/main.blood".into(),
+            format!(
+                "namespace {package}\n\npub fn main() -> u8 needs {{ std.sys.Host }} {{\n    \
+                 std.sys.Stdio.eprintln(\"{name}: not written yet, see spec/SPEC.md\")\n    1\n}}\n"
+            ),
+        ),
+        (".gitignore".into(), "/target\n/.blood\n".into()),
+        (SPEC.into(), spec_template(&name)),
+        (
+            RULES.into(),
+            "# Rules\n\nBehavior the app must keep, learned from corrections. Add one with \
+             `blood-anything rules --add`.\n\n"
+                .into(),
+        ),
+        (format!("{CASES}/{}", app::CONFIG_FILE), config),
+        (
+            format!("{CASES}/hello.toml"),
+            format!(
+                "bin.name = \"{name}\"\nargs = [\"world\"]\nstatus.code = 0\nfs.sandbox = true\n"
+            ),
+        ),
+        (format!("{CASES}/hello.stdout"), "Hello, world!\n".into()),
+    ];
+    for (path, text) in &files {
+        let path = dir.join(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(NewOutcome {
+        dir: dir.to_path_buf(),
+        name,
+        files: files.into_iter().map(|(p, _)| p).collect(),
+    })
+}
+
+fn spec_template(name: &str) -> String {
+    format!(
+        "# {name}\n\n\
+         What {name} does, in a few sentences: who runs it, what goes in, what comes out.\n\n\
+         ## Inputs\n\n\
+         Arguments, standard input and files it reads.\n\n\
+         ## Outputs\n\n\
+         What it prints, the files it writes and its exit codes.\n\n\
+         ## Errors\n\n\
+         What it does with bad input: the message, where it goes and the exit code.\n\n\
+         ## Out of scope\n\n\
+         What it does not do.\n\n\
+         ## Open questions\n\n\
+         One line per question the spec does not answer yet, as `- [ ] the question`. Once the user \
+         answers, write it as `- [x] the question: the answer`. `blood-anything spec check` does not \
+         call the app done while a question is open.\n"
+    )
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Approvals {
+    schema: String,
+    cases: BTreeMap<String, Approval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Approval {
+    hash: String,
+    at: String,
+}
+
+/// `path` read as text, `None` when there is no such file.
+///
+/// A file that is there but cannot be read is an error naming it, not an empty file: a spec file
+/// saved as UTF-16 (PowerShell's `>` on Windows), or one whose mode a restore dropped, is not a
+/// file the user removed, and reading it as empty makes the command that reads it act on a
+/// decision the user never made. `known-failures.txt` and `known-diffs.jsonl` are read the same way.
+fn read_optional_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "{} is not UTF-8 (UTF-16 from PowerShell?): save it as UTF-8",
+            path.display()
+        ),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// The approvals the user made, none when they approved nothing yet.
+///
+/// A `spec/approved.json` that cannot be read is an error, not "no approvals": reading it as none
+/// made `spec check` say no case was approved (and named `spec approve` as the next step, which
+/// approves them again from scratch), and made `spec approve --case <one>` write the file without
+/// every other approval it could not see — the one record of what the user decided.
+fn load_approvals(dir: &Path) -> Result<Approvals> {
+    let path = dir.join(APPROVED);
+    let Some(text) = read_optional_text(&path)? else {
+        return Ok(Approvals::default());
+    };
+    serde_json::from_str(crate::lang::without_bom(&text))
+        .with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Whether `path` is a symlink whose target is a directory. Symlinks to files remain
+/// ordinary inputs; directory symlinks are skipped so recursive scans cannot loop.
+fn is_directory_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|link| {
+        link.file_type().is_symlink() && std::fs::metadata(path).is_ok_and(|target| target.is_dir())
+    })
+}
+
+fn files_in(dir: &Path, out: &mut Vec<PathBuf>) {
+    // Best-effort walk for `source_version` and `placeholders_check`: an unreadable folder or
+    // entry skips only that subtree, never the readable files that sort after it.
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        // Directory symlinks can point to this folder or one of its ancestors. Do not
+        // follow them: case hashing must terminate even when inputs contain a symlink cycle.
+        if is_directory_symlink(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            files_in(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The files under `dir`, in order; a folder that is not there holds none, and one that is there
+/// but cannot be listed is an error naming it. The case hash reads every file a folder holds, so
+/// an unreadable folder must not read as an empty one: the hash it made left the inputs out, and
+/// the case then read as changed once the folder's mode was restored.
+fn files_in_checked(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    files_in_checked_below(dir, &mut Vec::new(), out)
+}
+
+fn files_in_checked_below(
+    dir: &Path,
+    parents: &mut Vec<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // A regular file in an optional folder slot (a stray `<case>.out`, an `fs.base` that names
+        // a file) holds no files; replay does not read it as a folder either.
+        Err(_) if std::fs::metadata(dir).is_ok_and(|meta| !meta.is_dir()) => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut entries: Vec<_> = entries
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("reading {}", dir.display()))?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    let real =
+        crate::walk::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    if parents.contains(&real) {
+        return Ok(());
+    }
+    parents.push(real);
+    for path in entries {
+        if path.is_dir() {
+            files_in_checked_below(&path, parents, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    parents.pop();
+    Ok(())
+}
+
+/// The hash `spec approve` records and `spec check` compares: whole, or an error.
+///
+/// Every byte this reads is a decision the user made, so a file that is there but cannot be read
+/// stops it, as [`read_optional_text`] stops `spec/approved.json`: reading one as empty recorded
+/// an approval the user never gave (`spec approve` saved the hash of "no config" or of an empty
+/// input file over the approval it had), and the file's own contents then read as changed on the
+/// next `spec check`. The config decides how a case replays, so its bytes are part of the hash.
+fn case_hash(cases: &Path, name: &str) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(
+        read_optional_text(&cases.join(app::CONFIG_FILE))?
+            .map_or_else(Vec::new, String::into_bytes),
+    );
+    let mut files: Vec<PathBuf> = CASE_FILES
+        .iter()
+        .map(|ext| cases.join(format!("{name}.{ext}")))
+        .filter(|p| p.is_file())
+        .collect();
+    for side in ["in", "out"] {
+        files_in_checked(&cases.join(format!("{name}.{side}")), &mut files)?;
+    }
+    let base = std::fs::read_to_string(cases.join(format!("{name}.toml")))
+        .ok()
+        .and_then(|text| {
+            crate::lang::without_bom(&text)
+                .parse::<toml_edit::DocumentMut>()
+                .ok()
+        })
+        .and_then(|doc| {
+            doc.get("fs")
+                .and_then(|f| f.get("base"))
+                .and_then(toml_edit::Item::as_str)
+                .map(str::to_string)
+        });
+    if let Some(base) = base {
+        let mut inputs = Vec::new();
+        files_in_checked(&cases.join(base), &mut inputs)?;
+        for file in inputs {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    for file in files {
+        let rel = file.strip_prefix(cases).unwrap_or(&file);
+        h.update([0]);
+        h.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+        h.update([0]);
+        h.update(std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Debug, Serialize)]
+pub struct Shown {
+    pub name: String,
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApproveOutcome {
+    pub schema: String,
+    pub file: PathBuf,
+    pub approved: Vec<Shown>,
+    pub unchanged: Vec<String>,
+    pub forgotten: Vec<String>,
+}
+
+fn pick(names: &[String], wanted: &[String]) -> Result<Vec<String>> {
+    if wanted.is_empty() {
+        return Ok(names.to_vec());
+    }
+    for w in wanted {
+        ensure!(
+            names.contains(w),
+            "no case named {w}; the cases are: {}",
+            names.join(", ")
+        );
+    }
+    Ok(wanted.to_vec())
+}
+
+pub fn approve(dir: &Path, cases: &[String]) -> Result<ApproveOutcome> {
+    let dir = ensure_new_app(dir)?;
+    let cases_dir = dir.join(CASES);
+    let previews = app::case_previews(&cases_dir)?;
+    let names: Vec<String> = previews.iter().map(|p| p.name.clone()).collect();
+    if names.is_empty() {
+        bail!("no cases in {CASES} to approve");
+    }
+    let picked = pick(&names, cases)?;
+    let mut approvals = load_approvals(&dir)?;
+    approvals.schema = crate::state::schema("spec-approved");
+    let forgotten: Vec<String> = if cases.is_empty() {
+        let gone: Vec<String> = approvals
+            .cases
+            .keys()
+            .filter(|k| !names.contains(k))
+            .cloned()
+            .collect();
+        for k in &gone {
+            approvals.cases.remove(k);
+        }
+        gone
+    } else {
+        Vec::new()
+    };
+    let at = crate::state::now();
+    let mut approved = Vec::new();
+    let mut unchanged = Vec::new();
+    for app::CasePreview { name, args, stdout } in previews {
+        if !picked.contains(&name) {
+            continue;
+        }
+        let hash = case_hash(&cases_dir, &name)?;
+        if approvals.cases.get(&name).is_some_and(|a| a.hash == hash) {
+            unchanged.push(name);
+            continue;
+        }
+        approvals.cases.insert(
+            name.clone(),
+            Approval {
+                hash,
+                at: at.clone(),
+            },
+        );
+        approved.push(Shown {
+            name,
+            args,
+            stdout: stdout.map(|s| String::from_utf8_lossy(&s).into_owned()),
+        });
+    }
+    let file = dir.join(APPROVED);
+    write_whole(&file, &(serde_json::to_string_pretty(&approvals)? + "\n"))
+        .with_context(|| format!("writing {}", file.display()))?;
+    Ok(ApproveOutcome {
+        schema: crate::state::schema("spec-approve"),
+        file,
+        approved,
+        unchanged,
+        forgotten,
+    })
+}
+
+/// `path` holding all of `text`, or still holding what it had.
+///
+/// Writing in place empties the file first: an approve stopped between that and the write (Ctrl-C,
+/// a CI timeout, a full disk) leaves `spec/approved.json` empty, [`load_approvals`] reads an empty
+/// file as a parse error rather than as no approvals, and every later `spec approve` and `spec
+/// check` fails on `parsing …: EOF while parsing a value at line 1 column 0` — the approvals the
+/// user made are gone and nothing says so. The copy is renamed over `path` instead, as `state`
+/// writes `last-gate.json` and `gate` writes `tests.json`.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Standing {
+    Approved,
+    Changed,
+    Draft,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaseResult {
+    pub name: String,
+    pub standing: Standing,
+    pub passed: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Count {
+    pub passed: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckOutcome {
+    pub schema: String,
+    pub at: String,
+    pub app: String,
+    pub done: bool,
+    pub approved: Count,
+    pub cases: Vec<CaseResult>,
+    pub removed: Vec<String>,
+    pub failures: Vec<Failure>,
+    pub open_questions: Vec<String>,
+    pub checks: Vec<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trend: Option<Trend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// The open questions `spec check` counts: none when `SPEC.md` is missing, and an error naming it
+/// when it cannot be read, as `known-diffs.jsonl` is read.
+fn read_open_questions(dir: &Path) -> Result<Vec<String>> {
+    let path = dir.join(SPEC);
+    Ok(read_optional_text(&path)?.map_or_else(Vec::new, |text| questions_in(&text)))
+}
+
+fn questions_in(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            // Markdown writes an unchecked task item with `-`, `*` or `+` (#1764).
+            let l = l.trim_start();
+            ["- [ ]", "* [ ]", "+ [ ]"]
+                .iter()
+                .find_map(|marker| l.strip_prefix(marker))
+        })
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty())
+        .collect()
+}
+
+fn source_version(dir: &Path) -> String {
+    let mut files = vec![dir.join(crate::blood::PACKAGE)];
+    files_in(&dir.join("src"), &mut files);
+    let mut h = Sha256::new();
+    for f in files {
+        h.update(
+            f.strip_prefix(dir)
+                .unwrap_or(&f)
+                .to_string_lossy()
+                .as_bytes(),
+        );
+        h.update([0]);
+        h.update(std::fs::read(&f).unwrap_or_default());
+    }
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum RustLiteral {
+    Normal,
+    Raw(usize),
+}
+
+#[derive(Default)]
+struct RustScanner {
+    block_comment_depth: usize,
+    in_string: Option<RustLiteral>,
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+fn raw_string_start(chars: &[char], k: usize) -> Option<(usize, usize)> {
+    if k > 0 && is_ident_continue(chars[k - 1]) {
+        return None;
+    }
+    let after = if chars[k] == 'r' {
+        k + 1
+    } else if matches!(chars[k], 'b' | 'c') && chars.get(k + 1) == Some(&'r') {
+        k + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0;
+    while chars.get(after + hashes) == Some(&'#') {
+        hashes += 1;
+    }
+    (chars.get(after + hashes) == Some(&'"')).then_some((after + hashes, hashes))
+}
+
+fn char_literal_end(chars: &[char], k: usize) -> Option<usize> {
+    let tick = if chars[k] == '\'' {
+        k
+    } else if chars[k] == 'b'
+        && chars.get(k + 1) == Some(&'\'')
+        && (k == 0 || !is_ident_continue(chars[k - 1]))
+    {
+        k + 1
+    } else {
+        return None;
+    };
+    if chars.get(tick + 1) == Some(&'\\') {
+        let mut q = tick + 3;
+        let limit = chars.len().min(tick + 13);
+        while q < limit {
+            if chars[q] == '\'' {
+                return Some(q);
+            }
+            q += 1;
+        }
+        None
+    } else if chars.get(tick + 1).is_some_and(|&c| c != '\\' && c != '\'')
+        && chars.get(tick + 2) == Some(&'\'')
+    {
+        Some(tick + 2)
+    } else {
+        None
+    }
+}
+
+impl RustScanner {
+    fn line(&mut self, line: &str) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::with_capacity(line.len());
+        let mut k = 0;
+        while k < chars.len() {
+            if self.block_comment_depth > 0 {
+                if chars[k] == '/' && chars.get(k + 1) == Some(&'*') {
+                    self.block_comment_depth += 1;
+                    k += 2;
+                } else if chars[k] == '*' && chars.get(k + 1) == Some(&'/') {
+                    self.block_comment_depth -= 1;
+                    k += 2;
+                    if self.block_comment_depth == 0 {
+                        out.push(' ');
+                    }
+                } else {
+                    k += 1;
+                }
+                continue;
+            }
+            if let Some(lit) = self.in_string {
+                match lit {
+                    RustLiteral::Normal => {
+                        if chars[k] == '\\' {
+                            k += 2.min(chars.len() - k);
+                        } else if chars[k] == '"' {
+                            self.in_string = None;
+                            out.push('"');
+                            k += 1;
+                        } else {
+                            out.push(' ');
+                            k += 1;
+                        }
+                    }
+                    RustLiteral::Raw(hashes) => {
+                        if chars[k] == '"'
+                            && k + 1 + hashes <= chars.len()
+                            && chars[k + 1..k + 1 + hashes].iter().all(|&c| c == '#')
+                        {
+                            self.in_string = None;
+                            out.push('"');
+                            k += 1 + hashes;
+                        } else {
+                            out.push(' ');
+                            k += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if chars[k] == '/' && chars.get(k + 1) == Some(&'/') {
+                break;
+            }
+            if chars[k] == '/' && chars.get(k + 1) == Some(&'*') {
+                self.block_comment_depth = 1;
+                k += 2;
+                continue;
+            }
+            if let Some((quote_idx, hashes)) = raw_string_start(&chars, k) {
+                self.in_string = Some(RustLiteral::Raw(hashes));
+                out.push('"');
+                k = quote_idx + 1;
+                continue;
+            }
+            if chars[k] == '"' {
+                self.in_string = Some(RustLiteral::Normal);
+                out.push('"');
+                k += 1;
+                continue;
+            }
+            if let Some(end) = char_literal_end(&chars, k) {
+                out.push(' ');
+                k = end + 1;
+                continue;
+            }
+            out.push(chars[k]);
+            k += 1;
+        }
+        out
+    }
+}
+
+/// Whether `code` calls `unported(..)`, Blood's "not written yet".
+fn has_placeholder(code: &str) -> bool {
+    code.match_indices("unported").any(|(at, name)| {
+        !code[..at]
+            .chars()
+            .next_back()
+            .is_some_and(is_ident_continue)
+            && code[at + name.len()..].trim_start().starts_with('(')
+    })
+}
+
+fn placeholders_check(dir: &Path) -> Check {
+    let mut files = Vec::new();
+    files_in(&dir.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "blood"))
+    {
+        let text =
+            crate::blood::without_interpolation(&std::fs::read_to_string(file).unwrap_or_default());
+        let rel = file.strip_prefix(dir).unwrap_or(file).to_string_lossy();
+        let mut scanner = RustScanner::default();
+        for (i, line) in text.lines().enumerate() {
+            let code = scanner.line(line);
+            if has_placeholder(&code) {
+                found.push(format!("{}:{}", rel.replace('\\', "/"), i + 1));
+            }
+        }
+    }
+    Check::new(
+        "placeholders",
+        found.is_empty(),
+        if found.is_empty() {
+            "nothing left `unported(..)`".into()
+        } else {
+            format!("`unported(..)` at {}", found.join(", "))
+        },
+    )
+}
+
+fn approved_cases_fail(failed: usize, total: usize) -> String {
+    if total == 1 {
+        "the approved case fails".to_string()
+    } else if failed == 1 {
+        format!("1 of {total} approved cases fails")
+    } else {
+        format!("{failed} of {total} approved cases fail")
+    }
+}
+
+/// How many approved cases pass. `total` counts every case with an approval record, changed ones
+/// too, so `passed` counts the same cases: counting only the current approvals made the status
+/// line name a failure that no `failing` line shows, for a case that still passes.
+fn count(cases: &[CaseResult]) -> Count {
+    let approved = || cases.iter().filter(|c| c.standing != Standing::Draft);
+    Count {
+        passed: approved().filter(|c| c.passed).count(),
+        total: approved().count(),
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
+/// Why a problem fails: where the output first differs when it says, else the first line of the
+/// detail (a line diff starts with whatever comes first, which can be a line that matches). An
+/// `at` that names only a kind, such as a skipped case, says less than its detail.
+fn reason(p: &crate::app::Problem) -> String {
+    match &p.at {
+        Some(at) if at.line.is_some() || at.path.is_some() || at.context.is_some() => at.describe(),
+        _ => first_line(&p.detail).to_string(),
+    }
+}
+
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
+    let shown = dir.display().to_string();
+    let dir = ensure_new_app(dir)?;
+    let cases_dir = dir.join(CASES);
+    let names: Vec<String> = app::case_previews(&cases_dir)?
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let names = match case {
+        Some(c) => pick(&names, &[c.to_string()])?,
+        None => names,
+    };
+    let mut checks = Vec::new();
+    let mut failures = Vec::new();
+    // Set when the compiler itself could not start (not on PATH): the build line and `next` say so.
+    let mut build_fix = None;
+    let built = match build(&dir) {
+        Ok(_) if names.is_empty() => true,
+        Ok(exe) => {
+            let replay = app::replay_unwritten(&ReplayOptions {
+                repo: &dir,
+                build: Some(&app::shell_quote(&exe.to_string_lossy())),
+                timeout_secs: None,
+                port: None,
+                case,
+            })?;
+            failures = replay.failures;
+            true
+        }
+        Err(e) => {
+            build_fix = crate::gate::spawn_fix(&e);
+            checks.push(
+                Check::new("build", false, tail(&format!("{e:#}"), 15)).with_fix(build_fix.clone()),
+            );
+            false
+        }
+    };
+    let failing: BTreeSet<&str> = failures.iter().map(|f| f.case.as_str()).collect();
+    let approvals = load_approvals(&dir)?;
+    let cases: Vec<CaseResult> = names
+        .iter()
+        .map(|name| {
+            let standing = match approvals.cases.get(name) {
+                Some(a) if a.hash == case_hash(&cases_dir, name)? => Standing::Approved,
+                Some(_) => Standing::Changed,
+                None => Standing::Draft,
+            };
+            Ok(CaseResult {
+                name: name.clone(),
+                standing,
+                passed: built && !failing.contains(name.as_str()),
+            })
+        })
+        .collect::<Result<Vec<CaseResult>>>()?;
+    let removed: Vec<String> = if case.is_none() {
+        approvals
+            .cases
+            .keys()
+            .filter(|k| !names.contains(k))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let approved = count(&cases);
+    checks.extend(crate::gate::blood_tools(&dir));
+    checks.push(placeholders_check(&dir));
+    let trend = (built && case.is_none() && approved.total > 0).then(|| {
+        crate::recording::track_in(
+            &dir.join(HISTORY),
+            &source_version(&dir),
+            approved.passed,
+            approved.total,
+        )
+    });
+    let open = read_open_questions(&dir)?;
+    let names_of = |standing: Standing| -> Vec<&str> {
+        cases
+            .iter()
+            .filter(|c| c.standing == standing)
+            .map(|c| c.name.as_str())
+            .collect()
+    };
+    let changed = names_of(Standing::Changed);
+    let drafts = names_of(Standing::Draft);
+    let failed_approved: Vec<&Failure> = failures
+        .iter()
+        .filter(|f| {
+            cases
+                .iter()
+                .any(|c| c.name == f.case && c.standing == Standing::Approved)
+        })
+        .collect();
+    let approve_cmd = format!("blood-anything spec approve {}", app::shell_quote(&shown));
+    let next = if !built {
+        Some(build_fix.unwrap_or_else(|| "fix the build (see `build`)".to_string()))
+    } else if !removed.is_empty() && names.is_empty() {
+        // `spec approve` refuses a folder with no cases, so it is not advice here (issue #1490).
+        Some(if removed.len() == 1 {
+            format!(
+                "the approved case `{}` was removed. Put it back, or write new cases in {CASES}, then ask \
+                 the user to approve them",
+                removed[0]
+            )
+        } else {
+            format!(
+                "approved cases were removed: {}. Put them back, or write new cases in {CASES}, then ask \
+                 the user to approve them",
+                removed.join(", ")
+            )
+        })
+    } else if !removed.is_empty() {
+        Some(if removed.len() == 1 {
+            format!(
+                "the approved case `{}` was removed. Put it back, or ask the user to approve the spec without it (`{approve_cmd}`)",
+                removed[0]
+            )
+        } else {
+            format!(
+                "approved cases were removed: {}. Put them back, or ask the user to approve the spec without them (`{approve_cmd}`)",
+                removed.join(", ")
+            )
+        })
+    } else if !changed.is_empty() {
+        Some(if changed.len() == 1 {
+            format!(
+                "the approved case `{}` changed since the user approved it. Undo the edit, or show the user the change and ask them to approve it (`{approve_cmd} --case {}`)",
+                changed[0], changed[0]
+            )
+        } else {
+            format!(
+                "approved cases changed since the user approved them: {}. Undo the edit, or show the user the change and ask them to approve it (`{approve_cmd} --case {}`)",
+                changed.join(", "),
+                changed[0]
+            )
+        })
+    } else if names.is_empty() {
+        Some(format!(
+            "{CASES} has no cases: write the user's examples there as cases, then ask them to approve them"
+        ))
+    } else if approved.total == 0 {
+        Some(format!(
+            "no case is approved yet: show the user the cases in {CASES} and ask them to run `{approve_cmd}`"
+        ))
+    } else if let Some(f) = failed_approved.first() {
+        if trend.as_ref().is_some_and(|t| t.stalled) {
+            Some(format!(
+                "stalled: the last {} changes to src/ passed no more approved cases. Stop and show the user what still fails; they may know the rule you are missing",
+                crate::recording::STALL_AFTER
+            ))
+        } else {
+            let why = f
+                .problems
+                .first()
+                .map(|p| format!(" ({}: {})", p.field, reason(p)))
+                .unwrap_or_default();
+            Some(format!(
+                "make `{}` pass{why}; {}",
+                f.case,
+                approved_cases_fail(failed_approved.len(), approved.total)
+            ))
+        }
+    } else if let Some(q) = open.first() {
+        Some(format!(
+            "ask the user: {q} Then write the answer in {SPEC} as `- [x] the question: the answer`"
+        ))
+    } else if let Some(c) = checks.iter().find(|c| !c.passed) {
+        Some(
+            c.fix
+                .clone()
+                .unwrap_or_else(|| format!("{}: {}", c.name, first_line(&c.detail))),
+        )
+    } else if !drafts.is_empty() {
+        Some(if drafts.len() == 1 {
+            format!(
+                "`{}` is not approved: show the user and ask them to run `{approve_cmd}`, or delete it if they reject it",
+                drafts[0]
+            )
+        } else {
+            format!(
+                "{} not approved: show the user and ask them to run `{approve_cmd}`, or delete the ones they reject",
+                drafts.join(", ")
+            )
+        })
+    } else if case.is_some() {
+        Some(format!(
+            "run `blood-anything spec check {}` without --case for the verdict",
+            app::shell_quote(&shown)
+        ))
+    } else {
+        None
+    };
+    let app_name = app::Config::load(&dir)?.map_or_else(|| "app".to_string(), |c| c.name);
+    Ok(CheckOutcome {
+        schema: crate::state::schema("spec-check"),
+        at: crate::state::now(),
+        app: app_name,
+        done: next.is_none(),
+        approved,
+        cases,
+        removed,
+        failures,
+        open_questions: open,
+        checks,
+        trend,
+        next,
+    })
+}
+
+pub fn text(outcome: &CheckOutcome) -> String {
+    let mut out = format!(
+        "{}: {}\n",
+        outcome.app,
+        if outcome.done { "done" } else { "not done" }
+    );
+    // "0 of 0 pass" says nothing; say there is nothing approved yet (issue #1490).
+    if outcome.approved.total == 0 {
+        out.push_str("  approved cases: none yet\n");
+    } else {
+        out.push_str(&format!(
+            "  approved cases: {} of {} pass\n",
+            outcome.approved.passed, outcome.approved.total
+        ));
+    }
+    for (standing, label) in [
+        (Standing::Changed, "changed since approval"),
+        (Standing::Draft, "not approved"),
+    ] {
+        let names: Vec<String> = outcome
+            .cases
+            .iter()
+            .filter(|c| c.standing == standing)
+            .map(|c| format!("{} ({})", c.name, if c.passed { "passes" } else { "fails" }))
+            .collect();
+        if !names.is_empty() {
+            out.push_str(&format!("  {label}: {}\n", names.join(", ")));
+        }
+    }
+    if !outcome.removed.is_empty() {
+        out.push_str(&format!(
+            "  removed since approval: {}\n",
+            outcome.removed.join(", ")
+        ));
+    }
+    for f in &outcome.failures {
+        let why: Vec<String> = f
+            .problems
+            .iter()
+            .map(|p| format!("{}: {}", p.field, reason(p)))
+            .collect();
+        out.push_str(&format!("  failing {}: {}\n", f.case, why.join("; ")));
+    }
+    if !outcome.open_questions.is_empty() {
+        out.push_str(&format!(
+            "  open questions ({SPEC}): {}\n",
+            outcome.open_questions.len()
+        ));
+        for q in &outcome.open_questions {
+            out.push_str(&format!("    - {q}\n"));
+        }
+    }
+    for c in &outcome.checks {
+        let mark = if c.passed { "ok" } else { "FAIL" };
+        out.push_str(&format!("  {mark} {}: {}\n", c.name, first_line(&c.detail)));
+        if !c.passed {
+            for line in c.detail.lines().skip(1).take(14) {
+                out.push_str(&format!("      {line}\n"));
+            }
+        }
+    }
+    if let Some(next) = &outcome.next {
+        out.push_str(&format!("Next: {next}\n"));
+    }
+    out
+}
+
+pub fn approve_text(outcome: &ApproveOutcome) -> String {
+    let mut out = String::new();
+    for s in &outcome.approved {
+        let args = if s.args.is_empty() {
+            "(no arguments)".to_string()
+        } else {
+            s.args
+                .iter()
+                .map(|a| app::shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        out.push_str(&format!("Approved {}: {args}\n", s.name));
+        if let Some(stdout) = &s.stdout {
+            for line in stdout.lines().take(3) {
+                out.push_str(&format!("    {line}\n"));
+            }
+        }
+    }
+    if !outcome.unchanged.is_empty() {
+        out.push_str(&format!(
+            "Already approved: {}\n",
+            outcome.unchanged.join(", ")
+        ));
+    }
+    if !outcome.forgotten.is_empty() {
+        out.push_str(&format!(
+            "No longer in the spec: {}\n",
+            outcome.forgotten.join(", ")
+        ));
+    }
+    out.push_str(&format!("Saved in {}\n", outcome.file.display()));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_is_named_by_its_location_only_when_it_has_one() {
+        let skipped = crate::app::Problem::new(
+            "recording",
+            "the case says `status = \"skipped\"`, so it was not run: remove the case or its `skipped` status
+",
+        )
+        .at(crate::mismatch::At::new("skipped"));
+        assert_eq!(
+            reason(&skipped),
+            "the case says `status = \"skipped\"`, so it was not run: remove the case or its `skipped` status"
+        );
+        let missing = crate::app::Problem::new(
+            "stdout",
+            "  Hello, world!
+- Bye
+",
+        )
+        .at(crate::mismatch::At {
+            line: Some(2),
+            ..crate::mismatch::At::new("lines missing")
+        });
+        assert_eq!(reason(&missing), "at stdout (lines missing), line 2");
+    }
+
+    #[test]
+    fn a_changed_case_that_passes_counts_as_passing() {
+        let cases = vec![
+            CaseResult {
+                name: "hello".into(),
+                standing: Standing::Changed,
+                passed: true,
+            },
+            CaseResult {
+                name: "no-name".into(),
+                standing: Standing::Approved,
+                passed: true,
+            },
+            CaseResult {
+                name: "draft".into(),
+                standing: Standing::Draft,
+                passed: true,
+            },
+        ];
+        let counted = count(&cases);
+        assert_eq!(
+            (counted.passed, counted.total),
+            (2, 2),
+            "a changed case is not a draft, and it passes"
+        );
+    }
+
+    #[test]
+    fn an_edited_input_folder_named_by_fs_base_needs_a_new_approval() {
+        let root = crate::app::temp_dir("spec-fs-base").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        let cases = app.join(CASES);
+        std::fs::create_dir_all(cases.join("shared")).unwrap();
+        std::fs::write(cases.join("shared/input.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(
+            cases.join("count.toml"),
+            "bin.name = \"demo\"\nargs = [\"input.txt\"]\nfs.base = \"shared\"\nfs.sandbox = true\n",
+        )
+        .unwrap();
+        std::fs::write(cases.join("count.stdout"), "3\n").unwrap();
+        let first = approve(&app, &[]).unwrap();
+        let same = approve(&app, &["count".to_string()]).unwrap();
+        std::fs::write(cases.join("shared/input.txt"), "a different input\n").unwrap();
+        let again = approve(&app, &["count".to_string()]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(first.approved.iter().any(|s| s.name == "count"));
+        assert_eq!(same.unchanged, ["count"]);
+        assert!(
+            again.approved.iter().any(|s| s.name == "count"),
+            "the input changed, so the approval is new: {:?}",
+            again.unchanged
+        );
+    }
+
+    /// A run stopped between emptying `spec/approved.json` and writing it (Ctrl-C, a CI timeout, a
+    /// full disk) must keep the approvals the last run saved. Without them [`load_approvals`] reads
+    /// the empty file as a parse error, so every later `spec approve` and `spec check` stops on
+    /// `parsing …: EOF while parsing a value at line 1 column 0`. `ulimit -f 0` stops the write the
+    /// way a killed run does: the file is emptied first, then nothing can be written to it.
+    #[cfg(unix)]
+    #[test]
+    fn an_approve_stopped_mid_write_keeps_the_approvals_it_had() {
+        // The other half: this test, run by the shell below with the app's folder to write into.
+        if let Some(dir) = std::env::var_os("RA_SPEC_WRITE_INTO") {
+            let _ = approve(Path::new(&dir), &[]);
+            return;
+        }
+        let root = crate::app::temp_dir("spec-stopped").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            load_approvals(&app).is_ok(),
+            "the approval to start from reads"
+        );
+        let stopped = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -f 0; exec \"$0\" --exact \
+                 spec::tests::an_approve_stopped_mid_write_keeps_the_approvals_it_had",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("RA_SPEC_WRITE_INTO", &app)
+            .output();
+        let Ok(stopped) = stopped else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let still = load_approvals(&app);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !stopped.status.success(),
+            "the shell did not stop the run (ulimit -f 0): {stopped:?}"
+        );
+        assert_eq!(after, before, "the stopped run cut the approvals short");
+        assert!(
+            still.is_ok(),
+            "the approvals no longer read after a stopped run: {:?}",
+            still.err().map(|e| format!("{e:#}"))
+        );
+    }
+
+    fn approve_line(args: &[&str]) -> String {
+        approve_text(&ApproveOutcome {
+            schema: crate::state::schema("spec-approve"),
+            file: PathBuf::from("spec.json"),
+            approved: vec![Shown {
+                name: "case".into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                stdout: None,
+            }],
+            unchanged: vec![],
+            forgotten: vec![],
+        })
+        .lines()
+        .next()
+        .unwrap()
+        .to_string()
+    }
+
+    #[test]
+    fn approve_text_tells_one_argument_with_a_space_from_two() {
+        assert_eq!(approve_line(&["a b"]), "Approved case: 'a b'");
+        assert_eq!(approve_line(&["a", "b"]), "Approved case: a b");
+    }
+
+    #[test]
+    fn approve_text_shows_an_empty_argument() {
+        assert_eq!(approve_line(&[""]), "Approved case: ''");
+        assert_eq!(approve_line(&["a", "", "b"]), "Approved case: a '' b");
+    }
+
+    #[test]
+    fn approve_text_says_when_there_are_no_arguments() {
+        assert_eq!(approve_line(&[]), "Approved case: (no arguments)");
+    }
+
+    #[test]
+    fn placeholders_check_handles_urls_strings_raw_strings_and_block_comments() {
+        let root = crate::app::temp_dir("spec-placeholders").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        std::fs::write(
+            app.join("src/main.blood"),
+            r##"namespace demo
+fn decoy() {
+    let _msg = "avoid unported(1)"
+    let _raw = r#"unported("raw")"#
+    // unported("comment")
+    myunported("ok")
+}
+fn real() {
+    let _url = "https://example.com"; unported("real")
+}
+"##,
+        )
+        .unwrap();
+        let check = placeholders_check(&app);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.detail, "`unported(..)` at src/main.blood:9");
+    }
+
+    /// A `spec/approved.json` that is there but cannot be read is not "no approvals yet": reading
+    /// it as none made `spec check` say no case was approved, and made `spec approve --case
+    /// <one>` write the file with every other approval gone. The bytes are what the user decided,
+    /// so a run that cannot read them must say so and leave them alone.
+    #[test]
+    fn an_approved_file_that_cannot_be_read_is_an_error_that_leaves_it_alone() {
+        let root = crate::app::temp_dir("spec-unreadable-approvals").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Not UTF-8, as a file written by PowerShell's `>` on Windows: `read_to_string` fails with
+        // `InvalidData`, which is not the file being absent.
+        let mut misencoded = vec![0xff, 0xfe];
+        misencoded.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, &misencoded).unwrap();
+        let loaded = load_approvals(&app);
+        let approved_one = approve(&app, &["hello".to_string()]);
+        let after = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let load_err = loaded.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(load_err.contains("UTF-8"), "{load_err}");
+        let approve_err = approved_one
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(approve_err.contains("UTF-8"), "{approve_err}");
+        assert_eq!(
+            after, misencoded,
+            "approve wrote over the approvals it could not read"
+        );
+    }
+
+    /// A case's hash covers the config that says how it replays, so a config that is there but
+    /// cannot be read is an error naming it, not a hash of "no config": that hash is what an
+    /// approval was recorded against, and the config's own bytes then read as changed.
+    #[test]
+    fn a_case_hash_of_a_config_that_cannot_be_read_is_an_error() {
+        let root = crate::app::temp_dir("spec-unreadable-config").unwrap();
+        let cases = root.join(CASES);
+        std::fs::create_dir_all(&cases).unwrap();
+        let config = cases.join(app::CONFIG_FILE);
+        std::fs::write(&config, "{\"schema\":\"x\",\"name\":\"demo\"}\n").unwrap();
+        std::fs::write(cases.join("hello.stdout"), "Hello, world!\n").unwrap();
+        let readable = case_hash(&cases, "hello");
+        std::fs::remove_file(&config).unwrap();
+        // A folder where the file was: reading it as bytes fails on every platform, no mode bits.
+        std::fs::create_dir(&config).unwrap();
+        let unreadable = case_hash(&cases, "hello");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(readable.is_ok(), "{:?}", readable.err());
+        let err = unreadable
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "a hash came back for a config that cannot be read".to_string());
+        assert!(err.contains("blood-anything.json"), "{err}");
+    }
+
+    /// `spec approve` on a config it cannot read saved the hash of an empty config over the
+    /// approval the user had, with no error: `spec check` then said the case "changed since the
+    /// user approved it" although nothing in the case moved. Approve must stop and keep the file.
+    #[cfg(unix)]
+    #[test]
+    fn an_approve_that_cannot_read_the_config_keeps_the_approvals_it_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("spec-unreadable-config-approve").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let before = std::fs::read(&path).unwrap();
+        let config = app.join(CASES).join(app::CONFIG_FILE);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = std::fs::read(&config);
+        let again = approve(&app, &["hello".to_string()]);
+        let after = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if hidden.is_ok() {
+            return; // Running as root: the mode does not hide the file.
+        }
+        let err = again
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "approve recorded a hash it could not read".to_string());
+        assert!(err.contains("blood-anything.json"), "{err}");
+        assert_eq!(after, before, "approve wrote over the approval it had");
+    }
+
+    /// An input folder that is there but cannot be listed is not an empty folder: reading it as
+    /// none made `spec approve` save a hash without the inputs in it, and `spec check` then said
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_does_not_hide_its_readable_siblings_from_the_source_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("spec-unreadable-sibling").unwrap();
+        std::fs::create_dir_all(root.join("a-private")).unwrap();
+        std::fs::write(root.join("z.rs"), "fn main() {}\n").unwrap();
+        std::fs::set_permissions(
+            root.join("a-private"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let hidden = std::fs::read_dir(root.join("a-private"));
+        let mut files = Vec::new();
+        files_in(&root, &mut files);
+        std::fs::set_permissions(
+            root.join("a-private"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if hidden.is_ok() {
+            return; // Running as root: the mode does not hide the folder.
+        }
+        assert!(
+            files
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("z.rs")),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn a_regular_file_in_an_optional_case_folder_slot_holds_no_files() {
+        let root = crate::app::temp_dir("spec-file-slot").unwrap();
+        let file = root.join("count.out");
+        std::fs::write(&file, "x").unwrap();
+        let mut files = Vec::new();
+        files_in_checked(&file, &mut files).unwrap();
+        assert!(files.is_empty(), "{files:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// the case changed after the folder's mode was restored, although nothing in it moved.
+    #[cfg(unix)]
+    #[test]
+    fn an_approve_that_cannot_list_an_input_folder_keeps_the_approvals_it_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("spec-unreadable-input-folder-approve").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        let cases = app.join(CASES);
+        let folder = cases.join("shared");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("input.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(
+            cases.join("count.toml"),
+            "bin.name = \"demo\"\nargs = [\"input.txt\"]\nfs.base = \"shared\"\nfs.sandbox = true\n",
+        )
+        .unwrap();
+        std::fs::write(cases.join("count.stdout"), "2\n").unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = std::fs::read_dir(&folder);
+        let again = approve(&app, &["count".to_string()]);
+        let after = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if hidden.is_ok() {
+            return; // Running as root: the mode does not hide the folder.
+        }
+        let err = again
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "approve recorded a hash it could not list".to_string());
+        assert!(err.contains("shared"), "{err}");
+        assert_eq!(after, before, "approve wrote over the approval it had");
+    }
+
+    /// The same for a case's own input: an `fs.base` file that cannot be read was hashed as an
+    /// empty file, so the approval saved over the real one and the input then read as changed.
+    #[cfg(unix)]
+    #[test]
+    fn an_approve_that_cannot_read_a_case_input_keeps_the_approvals_it_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("spec-unreadable-input-approve").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        let cases = app.join(CASES);
+        std::fs::create_dir_all(cases.join("shared")).unwrap();
+        let input = cases.join("shared/input.txt");
+        std::fs::write(&input, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(
+            cases.join("count.toml"),
+            "bin.name = \"demo\"\nargs = [\"input.txt\"]\nfs.base = \"shared\"\nfs.sandbox = true\n",
+        )
+        .unwrap();
+        std::fs::write(cases.join("count.stdout"), "3\n").unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = std::fs::read(&input);
+        let again = approve(&app, &["count".to_string()]);
+        let after = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if hidden.is_ok() {
+            return; // Running as root: the mode does not hide the file.
+        }
+        let err = again
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "approve recorded a hash it could not read".to_string());
+        assert!(err.contains("input.txt"), "{err}");
+        assert_eq!(after, before, "approve wrote over the approval it had");
+    }
+    /// Case input hashing must not recurse forever through self-referential or ancestor
+    /// directory symlinks. Symlinks to regular files remain part of the input set.
+    #[cfg(unix)]
+    #[test]
+    fn case_hash_skips_directory_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::app::temp_dir("spec-symlink-cycle").unwrap();
+        let cases = root.join(CASES);
+        let input = cases.join("hello.in");
+        let nested = input.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("value.txt"), "value").unwrap();
+        symlink(".", input.join("self")).unwrap();
+        symlink("..", nested.join("ancestor")).unwrap();
+
+        let hash = case_hash(&cases, "hello");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(hash.is_ok(), "case hashing failed: {hash:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_hash_reads_inputs_behind_a_folder_symlink() {
+        let root = crate::app::temp_dir("spec-symlink-input").unwrap();
+        let cases = root.join(CASES);
+        let input = cases.join("hello.in");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(&shared, input.join("data")).unwrap();
+
+        std::fs::write(shared.join("value.txt"), "one").unwrap();
+        let first = case_hash(&cases, "hello").unwrap();
+        std::fs::write(shared.join("value.txt"), "two").unwrap();
+        let second = case_hash(&cases, "hello").unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn case_hash_reads_case_toml_with_utf8_bom() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("spec-toml-bom").unwrap());
+        let cases = scratch.path().join(CASES);
+        let shared = cases.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("data.txt"), "one").unwrap();
+        std::fs::write(
+            cases.join("hello.toml"),
+            "\u{feff}[fs]\nbase = \"shared\"\n",
+        )
+        .unwrap();
+        let first = case_hash(&cases, "hello").unwrap();
+        std::fs::write(shared.join("data.txt"), "two").unwrap();
+        let second = case_hash(&cases, "hello").unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn approvals_saved_with_a_utf8_bom_still_load() {
+        let root = crate::app::temp_dir("spec-approved-bom").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend(std::fs::read(&path).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = load_approvals(&app).unwrap();
+        let again = approve(&app, &["hello".to_string()]).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            loaded.cases.contains_key("hello"),
+            "{:?}",
+            loaded.cases.keys()
+        );
+        assert!(
+            again.unchanged.iter().any(|n| n == "hello"),
+            "the loaded approval's hash must still match, not be approved again: {again:?}"
+        );
+        assert!(
+            !again.approved.iter().any(|s| s.name == "hello"),
+            "{again:?}"
+        );
+    }
+}

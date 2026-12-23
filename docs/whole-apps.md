@@ -1,0 +1,721 @@
+# Port a whole app
+
+Port a whole CLI, server or library, unit by unit, until it is pure Blood. Back to the [README](../README.md).
+
+## Port a whole app
+
+The goal is a pure Blood app that behaves like the original, with the original kept as reference.
+Your agent writes the Blood; blood-anything orders the work, scaffolds it, and checks every step
+against the original.
+The [whole-app skill](../skills/blood-anything/whole-app.md) walks the agent through it, starting
+with the decisions only you can make:
+
+- **Grilling**: the agent asks in rounds, each question with its recommended answer, until every
+  decision the port depends on is settled, and writes each one as an ADR in `blood/DECISIONS.md`,
+  with `blood/GLOSSARY.md` mapping the original's terms to Blood names.
+- **Research**: background agents read each dependency's primary sources and write
+  `blood/research/<topic>.md`, with every semantic trap they found.
+- **Across sessions**: `blood/MAP.md` lists every unit with its state; a session claims one unit
+  before it starts, and each checkpoint leaves a `blood/HANDOFF.md` for the next session. Units in
+  one wave can be ported in parallel by subagents.
+- **Cutover**: the agent does what it can and writes `blood/cutover.sh`, an interactive script for
+  the steps only you can do (deploys, DNS, secrets), with a way back at each step.
+
+Grilling, research and these practices are adapted from
+[Matt Pocock's skills](https://github.com/mattpocock/skills).
+
+**Checking a rewrite in any language.** `app record` and `app replay` only run programs: the
+recording is what the original did from the outside (arguments, stdin, files, HTTP), and
+`app replay --build "<command>"` runs any build against it. A rewrite in Go, or by hand, is
+checked the same way as the Blood front door:
+
+```sh
+blood-anything app record . -- java -jar app.jar     # what the original does
+blood-anything app replay . --build "./app-go"       # does the rewrite do the same?
+```
+
+The unit tools (`bridge`, `record`, `diff`, `gate`) and `lift` are Blood-specific.
+
+**Gating a Blood port written by hand.** When the port is a crate at `blood/` (next to
+`blood/app-cases`, with no `blood-anything.json` from `bridge`), `gate` on `blood/` or on the
+repository is its definition of done: blood check, lint and test, lockfile, no stub in
+`src/` and no test removed since the last passing gate, then `app replay` of every recorded case
+against the port's build, then `obligations --check` when the repository keeps obligations under
+`blood/`. Give the build with `--build`, or let gate reuse the one the last full
+`app replay --build` that passed saved in `blood/.blood-anything/app-replay-build.json`:
+
+```sh
+blood-anything app replay . --build "blood/target/release/app"   # passes, and saves the build
+blood-anything gate .                                           # replays with the saved build
+```
+
+### Side effects: email, webhooks and databases
+
+A rewrite can answer with the same JSON and still send an email twice or write different rows.
+`app record` can record what leaves the process too, per case, and `app replay` compares it:
+
+```sh
+blood-anything app record . --effects http,smtp --effect-env WEBHOOK_URL=http-url \
+  --db-reset "sh scripts/reset-db.sh" --db-dump "sqlite3 app.db .dump" -- python3 app.py
+```
+
+- **`--effects http`** runs a local HTTP sink that answers every request with `200 {}`, set as
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and their lower-case forms) and
+  `BLOOD_ANYTHING_HTTP_SINK`, with `NO_PROXY` emptied. Each request is recorded as method,
+  URL, content type and body. HTTPS through the proxy is recorded as `CONNECT host:443` and refused,
+  since the sink cannot read it: point HTTPS settings at the sink with `--effect-env` instead. A
+  client that ignores the proxy variables is not caught by the sink. A `--db-dump` that fails makes
+  `app record` fail, and a replay in which it fails is a failing case, because a failed dump is no
+  database state to match.
+- **`--effects smtp`** runs a local mail server (`SMTP_HOST`, `SMTP_PORT`, `BLOOD_ANYTHING_SMTP_SINK`)
+  that accepts everything, and records sender, recipients and the message. **`--effects smtp-raw`**
+  runs the same server but records the raw, unparsed MIME `DATA` instead of decoded headers and
+  parts; pass both (`--effects smtp,smtp-raw`) to get each case stored both ways.
+- **`--effect-env VAR=KIND`** points one of the app's own settings at a sink: `http-url`,
+  `smtp-host`, `smtp-port` or `smtp-url`. Most apps read their webhook URL or mail host from a
+  setting like this.
+- **`--effect-response 'METHOD /path=STATUS [BODY|@FILE]'`** (repeatable) makes the HTTP sink
+  answer matching requests with that status and body instead of `200 {}`: the first rule that
+  matches wins, `*` is a wildcard in the method and path, and `@FILE` is read once and saved with
+  the cases, so replay gets the same replies. Giving the flag again replaces the saved rules.
+- **`--db-reset` and `--db-dump`** are shell commands: reset puts the database in a known state
+  before each case (each start, for servers), and dump prints its state after each case (each
+  request, for servers); the dump's `\r\n` line endings are recorded as `\n`, so a recording made
+  on Windows replays elsewhere. Cases then run one at a time. Both run in the folder the case runs in
+  (the server's, with `--fresh`), so `app.db` is the one the app opened; a script they name by a
+  relative path (`scripts/reset-db.sh`, `reset.py`, `< schema.sql`) is still the repository's. That
+  holds for files with a script extension (`.py`, `.sh`, `.bash`, `.js`, `.mjs`, `.cjs`, `.ts`,
+  `.rb`, `.php`, `.pl`, `.ps1`, `.bat`, `.cmd`, `.sql`); any other relative path, an
+  extensionless script or the target of `>` included, is the case folder's.
+- **`--dumped data/app.db`** (CLIs, repeatable, with `--db-dump`) compares a SQLite file the cases
+  write by what the dump prints instead of by its bytes. Two SQLite versions write another header
+  for the same rows, so without it a correct port with its own SQLite fails every case that writes.
+  Replay still checks that the build wrote the file in the cases where the original did, and in no
+  others; the `-wal`, `-shm` and `-journal` files next to it are not compared. `app record` tries
+  the dump on each file as it was before the case too, and refuses the setting when the command
+  never shows what changed (it prints something else, only a count, or only the time). A dump over
+  64 MiB counts as failed, and a case recorded without a dump is still compared byte for byte. Cases whose write it does
+  not show are named, since nothing compares what they wrote. A table the command leaves out is
+  not compared either: print them all. `app replay` names the files it did not compare byte for
+  byte, `--no-dumped` clears the setting, and the `cargo test` that `app lift` writes skips the
+  cases that write such a file. Over MCP only the user can set `dumped`, or change `db_dump` while
+  it is set.
+
+What reached the sinks is stored as `<case>.effects` next to the case and compared like stdout:
+the count and order of effects matter, values that differed between the original's two runs
+(dates, ids) become wildcards, and effects the original sends in varying order are compared in any
+order. The settings are saved with the cases, so replay starts the same sinks for every build.
+
+Plan first: `blood-anything analyze . --whole-app` adds the app's shape (CLI, server or library)
+and entry points, every external dependency (imported or declared) with its fit,
+the port order as pieces (units that import each other move together), and numbered decisions
+with a recommended answer: keep units, blocked units, dependencies with no or a partial crate.
+
+Then check the whole program from the outside. `record` and `diff` check one unit; `app record`
+and `app replay` check the app, for any program, in any language (the app is a
+black box):
+
+```sh
+blood-anything app record . -- python3 cli.py          # the command that runs the original
+blood-anything app replay .                            # the original must pass 100%
+blood-anything app replay . --build "target/release/mytool"
+```
+
+- `app record` runs the original on the app's own documented examples (`$ mytool ...` lines in
+  its Markdown and shell files, including `python3 mytool.py ...` or `node mytool.js ...` when
+  they match the configured interpreter, script path and fixed arguments, with the files those
+  examples name), an `--inputs` JSONL file
+  (`{"name", "args", "stdin", "env", "files", "remove"}`; `remove` deletes paths from the
+  `--fresh` copy before the case runs), and semantic traps derived from those cases
+  (non-ASCII and emoji strings, negative division and modulo, overflow, large and tiny floats,
+  map order, missing files). An input line that repeats an earlier case (the same arguments,
+  stdin, environment and files) is not recorded again: the summary counts it and names the case
+  it repeats. The original runs every case once, then every case a second time, starting more
+  than a second after the first pass ended, so a clock printed in whole seconds differs between
+  the two runs. A clock that shows only minutes or the date can still read the same twice: name it
+  with `--normalize`. Cases run side by side, or one at a time in order with `--db-reset` or
+  `--db-dump`, which is what cases that share state outside their own folder need. What differs
+  between the two runs becomes a
+  `[..]` wildcard (a line of another length, a `...` line), and `app record` fails when the original
+  prints `[..]` or a `...` line itself in a field where its two runs also differ. `--normalize timestamps|uuids|key-order` (`json` is another name for `key-order`) or `--normalize name=regex` adds
+  normalizers, saved with the cases. A normalizer applies to the names of written files
+  too: a file the app names by a time or an id (`run-20261128T101500Z.log`) is the same
+  file in every run when a normalizer matches that part of its name. The `cargo test` that
+  `app lift` writes compares written files by their exact names (trycmd), so it skips such
+  a case: keep `app replay` in CI for it.
+- Cases are [trycmd](https://docs.rs/trycmd) files in `blood/app-cases/`: `<case>.toml` (argv, env,
+  exit code), `.stdin`, `.stdout`, `.stderr`, `.in/` (files in), `.out/` (files written), `.removed`
+  (paths the case deleted, one per line) and `.effects` (what reached the `--effects` sinks). Read
+  them; a test can run them with `trycmd` once the port has a binary.
+- `blood/app-cases/blood-anything.cases.json` is what `app record` wrote for each case: a digest of
+  the case's files, the fields whose `[..]` and `...` lines are the recording's own wildcards
+  (everything else is compared as written, so an original that prints `[..]` or `...` is
+  compared as that text), and the version of the interpreter and of the npm package the original
+  ran as. `app replay` compares standard output, standard error and written files byte for byte,
+  the final newline, `\r` and blank lines included; a file or a removal the original did not
+  produce is a difference too. A case whose files changed after recording, a case marked
+  `status = "skipped"` and a recorded case whose files are gone each count as a case that did not
+  pass (so `app lift` refuses): record again, or delete the case's entry from the file to accept an
+  edit on purpose. Replay also checks the `recorded` list in `blood-anything.json` for missing
+  cases. To retire a case intentionally, update both lists or record again. Legacy recordings
+  without the digest file still read `[..]` and `...` as wildcards and warn on standard error.
+- The repository's own path, wherever the original prints it (a Python traceback, a Node stack),
+  is recorded as `[REPO]`, as the case's working folder is recorded as `[CWD]`, so a recording
+  still replays after the repository moves. An older recording that holds the path itself still
+  replays in the folder it was recorded in.
+- Error text is compared byte for byte too, by default: a port that rejects bad input with the
+  same exit code but other words fails that case. A failure says why in plain words. When only
+  standard error differs and the exit code (non-zero) and standard output match, the case reads
+  `stderr (text, error message; exit code 2 matches)`, the replay adds `1 case fails only on its
+  error text: the exit code, standard output and files match. If the wording is part of the
+  contract, print the original's text (see the report); if not, record with --stderr
+  status-only.`, and the report says under the case which exit code and outputs matched. If the
+  wording is not part of the contract, `app record --stderr status-only` saves that: a case that
+  fails with the original's exit code then only needs some error text where the original printed
+  some (and none where it printed none); `--stderr exact` goes back. Servers have the same opt-in
+  for answers with status 400 or above, `--error-bodies status-only` (see Servers). Other
+  differences are named too: `line endings: expected CRLF, got LF` (the diff shows a `\r` as
+  `␍`), `formatting` for JSON that holds the same value written differently (spacing, key order,
+  final newline; `--normalize key-order` if formatting is not part of the contract), and
+  `whitespace`, `letter case` or `unicode` for a changed line.
+- `app record` fails, keeping what was recorded before, when a case timed out or got no answer, or
+  when no case was recorded (`BLOOD_ANYTHING_ALLOW_DROPPED=1` accepts the smaller recording), and
+  when the value of an environment variable named like a secret (`TOKEN`, `PASSWORD`, `API_KEY`...)
+  is in anything it would write: record with `env -u NAME`. It warns when every case (two or
+  more) failed with the same exit code and the same error output, which is what a command that
+  never reaches the app records (a module it cannot import, a wrong path), and quotes the
+  error's last line. For a CLI recorded without `--fresh` it also warns when a failing case's error
+  names a path that exists in the repository, and prints the `--fresh` values to add
+  (`fresh_missing` in the JSON), and it lists the documented examples that failed
+  (`failed_examples`). An app that fails to open a file without naming it, or prints nothing and
+  exits 0, gets no warning: read a few recorded cases before you port against them.
+  It also warns when an `--inputs` case holds what looks like an email address, a
+  card number, a private key or an access key: which kinds and in how many cases, never the value,
+  and such a value is left out of the case's file name. It looks for those four only, so no warning
+  is no proof that there is nothing (see [privacy](privacy.md)).
+- A CLI that reads or writes files in the repository gets the same treatment as a server's state:
+  `--fresh data` (a file or folder, repeatable) is snapshotted into `files/` and copied into a new
+  working directory before every case, so a case that writes `data/x.json` starts from the snapshot,
+  not from the previous case's leftovers; the paths it removed are compared like the files it wrote.
+  Name the folder without a trailing slash: `--fresh data/` puts the folder's *contents* at the root
+  of the working directory (`x.json`, not `data/x.json`), so a CLI that opens `data/x.json` does not
+  find it. `--no-fresh` clears the list and removes the snapshot, unless a case that stays reads it
+  through an `fs.base` that is inside it or above it (`.` and the case folder included).
+- Recording again replaces what the last recording wrote: a case it no longer writes (its input
+  was removed or renamed, or the original timed out on it) is deleted, in `http/` too. The names
+  are kept in `blood-anything.json` as `recorded`, so a case you added by hand is left in place,
+  and `app record` names it, even when an input of its name timed out. A removed case's `.in/`
+  folder stays while the `fs.base` of a case that is kept is in it or goes through it.
+  The names count only in the folder they were recorded in: after switching between a CLI and
+  `--http`, nothing is removed.
+- `app replay` runs any build against the cases, prints `passed/total`, writes
+  `blood/app-cases/replay-report.md` with a diff per failing case, and exits non-zero on any
+  mismatch. A passing run only covers the comparisons it made.
+- `app replay --case <name>` selects one CLI case, an HTTP case (including the prefix for a
+  flow), or a wired library unit. The CLI and Markdown report show how much you selected.
+  The JSON adds `selection` with `kind` (`cases` or `units`), `selected` and `available`.
+  The available count includes recorded cases whose files went missing. A library unit can
+  contain many calls. Run again without `--case` before judging the whole recording.
+- To measure fallback, the front door creates the file named by `BLOOD_ANYTHING_FALLBACK_LOG`
+  even if it stays empty, and appends a line for each fallback. A rate of zero requires
+  a measurement for every case in the run. If the rate is unknown, `fallback` is `null`.
+  When only some cases reported, `partial_fallback` gives `reported` and `total` counts,
+  confirmed fallback case `names` and the `unreported` case names. Two matching outputs
+  with only one case reporting can pass replay, but cannot clear the front door check for `lift`.
+- Each failing field names where it first differs: the line and column of the text (where its
+  literal part stops matching), the JSON path inside a JSON body, or the status change
+  (`200→500`). The report starts with a "Distinct differences" table: failing cases that differ
+  the same way (same field, path and kind) are one row with a short stable id and a count.
+- `app replay --redact` writes the report and prints the failures as shapes only: where and how
+  they differ, lengths and hashes, with no outputs, arguments or request paths, for a report you
+  can share.
+- The report has no timings or temporary paths: two replays of the same build write the same
+  file. Commit it and run `app replay` then `git diff --exit-code blood/app-cases/replay-report.md`
+  in CI, and a half-ported app fails CI on any change in what passes, better or worse, until the
+  report is updated with it.
+
+Then move the entry point to Blood and hand it commands one unit at a time:
+
+```sh
+blood-anything app front-door .                            # blood/app: every command runs the original
+blood-anything app wire . textkit --command upper          # after textkit-blood passes gate
+# write the glue in blood/app/src/units/textkit.rs, then:
+blood-anything app wire . textkit                          # 100% again, lower fallback rate
+```
+
+- `app front-door` scaffolds `blood/app`, a small generated Rust host named after the app: a clap parser for the
+  commands and flags in the recorded cases, where every command runs the original with the same
+  argv, stdin and environment and passes its output and exit code through. Each fallback is
+  counted, so replaying the fresh front door gives 100% passed at 100% fallback (it builds and
+  replays to show it). It never overwrites `blood/app`: the code is yours from then on.
+- `app wire <repo> <unit> --command <name>` runs `gate` on the unit crate (`--skip-gate` if it just
+  passed), adds it to `blood/app` as a library, writes `src/units/<unit>.rs` once for you or your
+  agent to fill in (parse the arguments, call `<crate>::port`, print what the original prints),
+  routes the commands to it, then builds and replays. `BLOOD_ANYTHING_UNIT_<NAME>=original` sends a
+  wired unit back to the original until the lift.
+
+Wire the app's own name as a command (`--command mytool`) for argv that names no command: no
+arguments, unknown commands, usage errors.
+
+`app wire` routes whole commands, never single call sites. A unit can hold only helpers (an
+escaping function, a parser) that several commands call: wire those commands to it, and write each
+command in the unit's `port.blood` (declare `pub fn answer(..)` in its `src/port.rs`, run `refresh`), and let the glue only pass the arguments in and print the reply.
+Code that answers a command in `blood/app/src/main.rs` before `units::dispatch` never reaches
+a wired unit, so `app wire` refuses a `main.rs` that does not call `units::dispatch`, and `app
+lift` counts a helper as ported only through a wired command.
+
+When replay passes with fallback rate 0 and every unit passes gate, make it a pure Blood app:
+
+```sh
+blood-anything app lift .
+```
+
+- `app lift` refuses until both hold, and says what blocks it: the cases still falling back,
+  glue still a stub, units failing gate.
+- It does not take the front door's word that the original is gone. It scans `blood/app` and the
+  unit crates for a spawned process (`Command::new`, `tokio::process`, `exec`), an embedded
+  interpreter or process runner (`pyo3`, `rquickjs`, `deno_core`, `mlua`, `duct`...), a path into
+  the repository and the original's entry point. For standard Rust commands and Unix `exec`, lift
+  asks Clippy to resolve calls in each staged package's default library and binary targets.
+  It also checks staged libraries with the feature sets Cargo selected for the app, including
+  builds without default features. It does not check unrelated feature combinations or platforms.
+  Lift builds a temporary compiler wrapper to isolate the scan's lint settings from the
+  project's settings. It does not change the normal build. An incomplete scan, a rustc
+  response file (`@file`) in the probe, or a `cfg(clippy)` condition that can change the
+  code blocks lift.
+  A process that runs the original's interpreter or
+  program, or whose program is not a literal, blocks the lift, and any other program is listed. Then
+  the final replay runs with the files the recorded command names (their top-level folder) moved
+  out of the way and put back afterwards, so a front door that still shells out to the original
+  fails its cases. The checklist prints how many cases passed and which files were hidden; when the
+  recorded command names nothing in the repository, nothing can be hidden and it says so.
+- On a copy first, it removes the fallback path and the kill switches, turns each unit crate into
+  a plain library of `blood/app` (no `cdylib`, bindings or generated wrappers), and adds
+  `blood/app/tests/app_cases.rs`, which runs `blood/app-cases` with trycmd on `cargo test`, so CI
+  needs nothing but cargo. It skips the cases trycmd cannot check, which `app replay` still does;
+  recording again after the lift (`app record`) rewrites those skips for the new cases.
+- Then it runs the lift checklist: fmt, clippy `-D warnings` and tests on every unit and on
+  `blood/app`, every target named in `blood/DECISIONS.md` built or checked where it is installed,
+  files read at run time and asset folders not embedded, and replay on the pure binary. Only when
+  all of it passes are the changes written back. The original is never touched.
+- The checked crates are copied back through a journal, `blood/lift-commit.json`, which keeps the
+  checked copy until the lift is logged in `blood/audit.jsonl`. A lift that stops while copying
+  back or at its final build (Ctrl-C, a CI timeout) is finished by the next `app lift`, and a
+  repository whose top-level path is still named `*.blood-anything-hidden` (a final replay that
+  was stopped) is refused until that path is put back.
+
+### Servers
+
+The same commands check HTTP servers. `--http` says the command starts a server; it takes its
+port from `PORT` or `{port}` in the command (`--port` for one that always listens on the same
+port):
+
+```sh
+blood-anything app record . --http -- node server.js
+blood-anything app replay .
+blood-anything app front-door .                                    # axum: every route proxied
+blood-anything app wire . api --route 'GET /users/{id}' --route '*'
+blood-anything app lift .
+```
+
+- Requests come from `curl` lines in the app's docs (`curl -X POST -d ... http://localhost:8080/x`,
+  `--data-binary @file` sent as raw bytes, `-F`/`--form` as a `multipart/form-data` upload),
+  `--inputs` (`{"name", "method", "path", "headers", "body" | "body_base64" | "body_file"}`, a
+  `body_file` relative to the inputs file or the repository) and traps: path segments and query
+  values swapped for the same traps as CLI arguments, bodies for text and JSON traps, and an
+  unknown route. Each run starts the server fresh and sends the requests in name order, so state
+  between requests is kept, and an input that repeats an earlier request (a read after a write) is
+  a case of its own.
+- A server that keeps state in files gets a fresh copy for every start: `--fresh db.json` (a file
+  or folder, repeatable) is snapshotted into `http/files/` and copied into a new working
+  directory each time the original, the front door or a build starts. **Files a server writes are
+  not compared**: a build that keeps everything in memory and never saves passes. `--db-dump`
+  is the only comparison of them, for plain files too: `--db-dump "cat data/items.json"` records
+  the file after every request. `--arg db.json` is an
+  argument every start gets after its command, so the new binary is started as the original is.
+  `--pace 50` waits 50 ms after each response, for work a server does after answering (a file
+  watcher reloading what it just wrote). A server gets 60 seconds to accept connections;
+  `--ready-timeout 180` gives a slow start (a JVM, .NET) longer, and `--ready-timeout 5` makes a
+  build that never listens fail fast. A framework that opens its port before its routes work
+  gets `--ready "GET /health"`: after the port opens, that request is sent until it answers 2xx,
+  within the same wait, by record, replay and the front door.
+- Cases are `blood/app-cases/http/<case>.toml` (the request, the status and the headers that matter)
+  and `<case>.body` (the response body, with `[..]` where two runs differed). `Date`, `Server`,
+  `Connection`, the framing headers, `Server-Timing` and `X-Powered-By` are never compared. `ETag`
+  and `Last-Modified` must be there when the original sent them, with any value. Every other
+  header the original sent is compared, and one the build sends that the original did not is a
+  difference (`optional_headers` lists the ones only some runs of the original sent).
+  When the server consistently returns text like `[..]` or a line containing just `...`,
+  new recordings list those fields under `response.literal` in the case TOML. Replay
+  compares their normalized values literally. Older fixtures keep wildcard behavior.
+  Record again if your server returns such text.
+  `Content-Type` is compared as a media type: letter case, spaces around `;`, the order of the
+  parameters and `charset=utf-8` on JSON do not count. An error answer (status 400 or above)
+  whose status and headers match but whose body differs reads `body (..., error message; status
+  400 matches)`, and the replay says how many cases fail only on their error body; the
+  unknown-route trap, the original framework's 404 page, is named as such in the report.
+  `app record --error-bodies status-only` saves that the body of such an answer only has to be
+  there (or be empty) as the original's is; `--error-bodies exact` goes back. A case you
+  wrote by hand lists the headers it cares about and ignores the rest. `curl` examples the recorder
+  cannot read are named when recording (and in `--json` as `skipped_examples`). Mail in a charset
+  the parser does not know is compared by its bytes; the common charsets are decoded, and
+  `Reply-To`, `Sender`, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Id`, `X-Priority`
+  and `Importance` are part of the recorded message.
+- The front door is an axum server that starts the original on a port of its own and proxies
+  every route no unit answers. `wire --route` takes axum routes: `METHOD /path/{param}`, `/path`
+  for any method, `*` for everything else; the glue gets the route, its parameters and the
+  request. `lift` removes the proxy; HTTP cases then run in CI with `app replay`.
+
+#### Requests that depend on a previous response
+
+For a create/read/update workflow, the server may generate a different resource ID on every
+run. Add `flow` to an input to capture that ID and use it in later request paths:
+
+```jsonl
+{"name":"01-create","method":"POST","path":"/orders","headers":{"Content-Type":"application/json"},"body":"{\"quantity\":3,\"unit_price\":12}","flow":{"expect_status":201,"capture":{"order_id":"/id"}}}
+{"name":"02-read","path":"/orders/{{order_id}}","flow":{"expect_status":200,"response_refs":{"/id":"order_id"}}}
+{"name":"03-cancel","method":"POST","path":"/orders/{{order_id}}/cancel","flow":{"expect_status":200}}
+{"name":"04-confirm","path":"/orders/{{order_id}}","flow":{"expect_status":200,"response_refs":{"/id":"order_id"}}}
+```
+
+Use this JSONL file with `app record . --http --inputs flow.jsonl --no-traps -- <server command>`,
+then `app replay . --build "<rewrite command>"`. The existing comparison checks the final
+order state and all other response fields; the response ID must match the resource created
+in that same run.
+
+For file-backed state, use `--fresh db.json --arg db.json`. Put the database argument in
+`--arg`, not in the server command, whose file arguments resolve against the repository.
+If JSON key order and formatting are not part of the API contract, use the existing
+`--normalize key-order` option. This also accepts `--normalize json`. Objects with
+duplicate keys are ambiguous, even when one name uses a Unicode escape. The normalizer
+keeps such records as text. HTTP flows that capture or check response fields reject
+ambiguous JSON before resolving pointers.
+
+- Cases still execute in name order. Each run has its own bindings. `capture` maps a unique
+  binding name to a JSON pointer; names are ASCII identifiers such as `order_id`, and values
+  must be nonempty strings or integers.
+- `{{name}}` must occupy a complete path segment and refer to an earlier capture. Its value
+  is URL-encoded as one segment. Query, header and request-body substitution are not supported.
+- Every flow step requires `expect_status`. A failed request, unexpected status, missing value
+  or mismatched `response_refs` stops recording or replay. It cannot become a passing baseline,
+  even with `BLOOD_ANYTHING_ALLOW_DROPPED`. Other response differences are compared after
+  the sequence finishes; they do not prevent later writes.
+- Captured fields and explicit `response_refs` are compared by binding name and JSON type,
+  after checking their values within the run. With a stable baseline, a string ID changing
+  to an integer is a difference. Existing normalizers still apply: if the original itself
+  changes ID type between recording runs, the body is reported as noisy. Review that noise
+  before relying on the recording. Other fields, headers and side effects keep their existing
+  comparisons.
+- `app replay --case 04-confirm` executes and checks all cases through `04-confirm`, including
+  the cancellation. It does not replay just the steps that capture an ID.
+- Flow inputs are not mutated into traps. Other inputs and the unknown-route trap retain their
+  existing behavior. Without `flow`, paths and single-case replay behave as before.
+
+The saved case includes a `[flow]` table and `recorded_path`, the concrete path sent on the
+first recording run. Route evidence and front-door suggestions use that concrete path;
+replay resolves the template afresh. Existing tools that predate this recording format do
+not understand these bindings: use a version that supports flows to replay these cases.
+
+#### Capture HTTP traffic from one server
+
+You can start before you have a Blood build. Point `app capture` at a running local HTTP
+server you control. The proxy listens on IPv4 loopback and sends each request once to the
+original. A POST really writes, so use a disposable environment.
+
+```sh
+blood-anything app capture --upstream 127.0.0.1:3000 --listen 8080 --out trace-01
+```
+
+Send requests to `http://127.0.0.1:8080`. Stop with Ctrl-C or pass `--requests N` to end
+after N well-formed requests. Inspect `trace-01/trace.jsonl` as you go. It stores a sequence
+number, method category, status, request and response body sizes, elapsed milliseconds
+and outcome. It omits URLs, header values and payloads. An upstream failure returns 502 to
+the client and records a null upstream status. Use `--json` for a final machine-readable
+summary. The proxy prints its address on standard error.
+
+**Save replay cases only with synthetic data.** For example, start with a local server on
+port 3000, then run the first command in one terminal and the two curl commands in another.
+
+```sh
+blood-anything app capture --upstream 127.0.0.1:3000 --listen 8080 --out sample-01 --requests 2 --save-cases
+```
+
+```sh
+curl http://127.0.0.1:8080/items
+curl http://127.0.0.1:8080/missing
+```
+
+Inspect `sample-01/blood/app-cases/http/`. Each saved exchange has a TOML request and expected
+response status and headers, plus a `.body` file. The capture directory must be new. It gets a
+local `.gitignore` and owner-only directory permissions on Unix. It does not change your
+existing recordings. Replay starts the supplied build in the capture directory, so give it
+an absolute command path and make sure it listens on `PORT`.
+
+```sh
+blood-anything app replay sample-01 --build "node /absolute/path/to/server.js"
+```
+
+- `--save-cases` writes plaintext. Common credential markers in paths, headers and bodies,
+  encoded or non-UTF-8 payloads, protocol upgrades, unsupported methods and ambiguous header
+  wildcards cause the whole case to be omitted. These filters can miss personal data and
+  custom secrets. Use synthetic fixtures and review every file before sharing. The default
+  metadata trace is independent of these filters.
+- At a bounded stop, skipped cases or upstream failures give a nonzero exit. The client still
+  gets the original HTTP response for a skipped case. A recorded 404 or 500 is a valid exchange.
+  The replay denominator covers saved cases only. Compare it with the capture summary.
+- Capture takes one observation per request. It cannot detect nondeterminism or infer
+  dependencies on earlier responses. Replaying writes can repeat side effects. Use a scratch
+  database and `app record --http` with explicit flows when state needs to be reset or bound.
+- Use plain HTTP/1.x and a numeric loopback upstream. Messages are buffered, capped at 16 MiB
+  per direction including framing, and processed serially. TLS, upgrades and streaming are
+  outside this workflow. The default timeout is 30 seconds per read phase.
+
+#### Inspect a capture offline
+
+Stop the recorder and inspect the capture directory locally. Neither server needs to run.
+
+```sh
+blood-anything app inspect trace-01
+blood-anything app inspect trace-01 --method GET --status 404 --min-ms 10 --limit 5 --json
+blood-anything app inspect trace-01 --limit 0
+```
+
+Combine filters to narrow the selection. Counts by status and outcome and the slowest
+upstream time cover every selected exchange, even when only the first five rows are shown.
+Upstream failures have no HTTP status and appear under `upstream_error`. Use `--limit 0` for
+totals only. The default view reads just `trace.jsonl`.
+
+For synthetic data captured with `--save-cases`, inspect a single **plaintext** fixture with
+`blood-anything app inspect sample-01 --show-case 2 --json`. The number is the exchange index,
+including skipped requests. Only saved exchanges have payloads. The result contains the
+replay TOML and response body. Framing and volatile headers can differ from the wire.
+Keep plaintext out of shared logs and use only directories you trust.
+
+#### Shadow live traffic
+
+When a dependency can return different answers, [record its reply once](shadow-replay.md) and use `app shadow-replay` from source. The live HTTP proxy below does not replace downstream calls.
+
+Recorded cases cover what the docs, `--inputs` and traps thought of. `app shadow` checks a build
+against real requests too: a proxy sends each request to the original, relays its answer to the
+client byte for byte, then forwards selected requests to the build and compares the answers
+(status, headers other than the per-response ones a recording leaves out, body) with the saved
+normalizers. Headers follow the replay's rules: `Server-Timing` and the framing headers are not
+compared, `ETag` and `Last-Modified` only have to be there, and `Content-Type` is compared as a
+media type:
+
+```sh
+blood-anything app shadow . --build blood/app/target/release/app --listen 8080
+blood-anything app shadow . --build ./server-blood --upstream 127.0.0.1:3000 --keep
+```
+
+To compare a slice of a stateless endpoint, start with a small deterministic sample.
+
+```sh
+blood-anything app shadow . --build ./server-blood --path-prefix /catalog --sample-every 20 --requests 1000 --json
+```
+
+- Every valid request goes to the original. The build receives the 20th, 40th and subsequent
+  multiples of 20 among eligible requests. The count restarts with the proxy. Periodic
+  traffic can bias this sample. Choose a smaller interval to expand it.
+- Either sampling flag limits the build to GET, HEAD and OPTIONS. The path filter matches
+  `/catalog` and its descendants on the raw path, excluding the query. `/catalogue` stays
+  out. With neither flag all methods still reach the build, including writes.
+- `requests` counts parsed requests. `eligible` counts those in scope, `selected` counts the
+  sample, `compared` counts response pairs, and `matched` counts equal pairs. For instance,
+  200 eligible requests among 1,000 give at most 10 comparisons here. A completed run with
+  zero comparisons, any mismatch or a response failure exits 1.
+- The original answers the client before the build runs. Requests are serial, so a slow build
+  can delay later clients. The saved command starts the original, or `--upstream HOST:PORT`
+  points at one already running. Use disposable state. Even a GET can change data, and a
+  sample omits calls that may have affected later answers.
+- The build runs on a port of its own with the HTTP and mail sinks of `--effects` always on
+  (`HTTP_PROXY`, `SMTP_HOST`, `SMTP_PORT` and any saved `--effect-env`), and the `--fresh` paths
+  copied from the repository into a working directory of its own when it starts. Its effects are
+  dropped, not compared. `--db-reset` and `--db-dump` are not run, and a database the build
+  reaches over the network is not isolated: point the build at a copy.
+- Shadow compares literal response text after normalization, including `[..]` and `...`,
+  and reports unexpected headers. A header whose recorded value varied is checked for
+  presence only on the same method and request target, including the query. An optional
+  header on that request can be absent from either side.
+- Each mismatch is a line in `blood/app-cases/shadow/mismatches.jsonl` with the method, a hash of
+  the path and, for each field that differed (`body`, `status`, `header content-type`), its
+  shape as `app replay --redact` writes it: where it first differs, kind, line and column,
+  lengths, never the values. The terminal shows the same, and at the end the distinct
+  differences with how many requests each covers. `--keep` appends the request itself to
+  `blood/app-cases/shadow/inputs.jsonl`, which `app record --inputs` turns into a case, so a
+  mismatch seen live is replayed with the full diff from then on.
+- It runs until Ctrl-C. `--requests 100` stops after 100 parsed requests.
+  This proxy covers HTTP servers. It runs from the CLI.
+
+For a unit inside the app, `shadow <crate>` writes a drop-in that answers every caller from the
+original and compares the port's answer. For TS/JS and Python it takes the limits a mirror needs:
+
+```sh
+blood-anything shadow blood/slug-blood --sample 0.05 --until 2026-12-31 --side-effects send_mail,charge
+BLOOD_ANYTHING_SHADOW_JOURNAL=/var/tmp/slug-mismatches.jsonl node server.js
+blood-anything fuzz blood/slug-blood --journal /var/tmp/slug-mismatches.jsonl --keep
+```
+
+- `--sample` compares that share of calls (above 0, at most 1); the rest run the original alone.
+- `--until` stops comparing after that UTC day, so a forgotten shadow stops costing calls.
+- `--side-effects` names exports or classes that write, send or charge: the original runs alone
+  for them and the port is never called, so nothing happens twice.
+- With `BLOOD_ANYTHING_SHADOW_JOURNAL` set, each mismatching function call is appended to that file
+  in `record --inputs` format. It holds real inputs: keep it where such data may be kept. A
+  mismatch in a class method or constructor is printed but not journaled, so a unit that exports
+  only classes gets no journal.
+- `fuzz --journal` replays those calls: each runs twice through the original and is compared only
+  when both answers agree, and `--keep` appends the ones the port still gets wrong to
+  `cases.jsonl`, each with the journal file and line in its `from`.
+
+### Libraries
+
+A library has no process to replay: its public API is the front door, and each unit's recorded
+cases are the proof.
+
+```sh
+blood-anything app front-door .        # blood/app: a crate with the public API
+# each unit through the loop: bridge, record, port.blood, build, diff, gate; then:
+blood-anything app wire . textkit-blood   # re-exported from blood/app; the original imports its shadow
+blood-anything app replay .            # every wired unit's cases; fallback = exports still in the original
+blood-anything app lift .
+```
+
+- `app front-door` finds the public API (every unit's exports) when the repository has no `main`
+  and no server (`--library` otherwise), and scaffolds `blood/app` as a library crate. Each wired
+  unit becomes a module of it: `pub use textkit_blood::port as textkit;`.
+- `app wire` takes a crate made by `bridge`, runs `gate`, and writes the unit's shadow drop-in:
+  the original package imports it in place of the unit, so its callers keep the original API and
+  reach Blood. `BLOOD_ANYTHING_UNIT_<NAME>=original` sends the unit back (C: build without the
+  shadow's flags).
+  PHP, C#, PowerShell and Swift library units have no shadow module yet. For these units,
+  `app wire` stops and tells you how to switch to the generated wrapper.
+- `app replay` runs every wired unit's recorded cases through its bindings. The fallback rate is
+  the share of public exports Blood does not answer yet, including unwired units and exports
+  `bridge` keeps in the original language. The JSON sets `fallback.basis` to `library_exports`.
+  Even with `--case`, that share describes the whole API. The pass count covers the selected calls.
+- `app lift` needs fallback 0 and every unit through `gate`; it strips the bindings, wrappers and
+  shadows from the units and leaves `blood/app` as one pure Blood library. It does not touch any
+  `port.rs`, so the cases that matched through the bindings still describe it; the checklist
+  warns about files of the original that still import the shadows.
+
+### Saved settings (`blood/app-cases/blood-anything.json`)
+
+`app record` saves its configuration in `blood/app-cases/blood-anything.json`, and `app replay` and
+`app lift` read it on every run. Editing this file by hand is supported (for example to remove a
+sticky setting or clear `unordered`). `app front-door` reads it once, when it scaffolds `blood/app`,
+and copies `run` into `blood/app/src/original.rs`: after changing `run`, edit that file too and
+rebuild, since `app front-door` never overwrites an existing `blood/app`.
+
+| Field | Flag | On re-record |
+| --- | --- | --- |
+| `name` | `--name` | Replaces if passed; keeps saved otherwise |
+| `run` | `-- <cmd>` | Replaces if passed; keeps saved otherwise |
+| `timeout_secs` | `--timeout` | Replaces if passed; keeps saved (default `30`) otherwise |
+| `normalize` | `--normalize NAME` | Merges (appends new built-in normalizer names) |
+| `normalizers` | `--normalize NAME=REGEX` | Merges (inserts or updates by `NAME`) |
+| `http` | `--http`, `--port`, `--arg`, `--pace`, `--ready-timeout`, `--ready` | Sticky once set; `--no-http` drops it and records as a CLI again |
+| `http.port` | `--port` | Replaces if passed; `--port 0` removes it; keeps saved otherwise |
+| `http.args` | `--arg` | Replaces if passed; `--no-args` clears it; keeps saved otherwise |
+| `http.pace_ms` | `--pace` | Replaces if passed; `--pace 0` clears it |
+| `http.ready_secs` | `--ready-timeout` | Replaces if passed; `--ready-timeout 0` restores the default `60` |
+| `http.ready_request` | `--ready` | Replaces if passed; keeps saved (cannot be cleared via CLI) |
+| `http.fresh` / `fresh` | `--fresh` | Replaces if passed; `--no-fresh` clears it and removes the saved snapshot; keeps saved otherwise |
+| `effects` | `--effects`, `--effect-env`, `--effect-response`, `--db-reset`, `--db-dump` | Merges with saved sink and database settings; `--effect-response` replaces the saved rules |
+| `effects.dumped` | `--dumped` | Replaces if passed; `--no-dumped` clears it; keeps saved otherwise. Needs `effects.db_dump` |
+| `float_tolerance` | `--float-tolerance` | Replaces if passed; above `1e-6` needs `--allow-large-tolerance`; `--float-tolerance 0` clears it |
+| `float_files` | `--float-file` | Replaces if passed; keeps saved otherwise |
+| `stderr` | `--stderr exact\|status-only` | CLIs. Replaces if passed; keeps saved otherwise (absent means `exact`) |
+| `error_bodies` | `--error-bodies exact\|status-only` | Servers. Replaces if passed; keeps saved otherwise (absent means `exact`) |
+| `unordered` | *(written by `app record`)* | Recomputed from `order` noise; tells `replay` to compare those lines in any order |
+| `across_lines` | *(written by `app record`)* | Recomputed when a saved normalizer can match a line break: the cases and outputs where one did, which the lifted `cargo test` skips. Absent in an older recording, which skips every case with a `[..]` |
+| `recorded` | *(written by `app record`)* | Tracks generated case names so stale cases are cleaned up on the next `app record` |
+
+The MCP tools are `app_record`, `app_replay`, `app_front_door`, `app_wire`, `app_lift` and `app_drift`.
+`app capture` and `app shadow` run as CLI proxies until the session ends.
+
+### Check that both versions read each other's files
+
+Every case of `app replay` starts from the same files, so no case reads what another build wrote.
+`app handoff` does that, for a CLI whose data is in the folder the cases run in (`--fresh`):
+
+```sh
+blood-anything app handoff .                                  # the original against itself: no difference
+blood-anything app handoff . --build ./target/release/tcli    # both directions
+```
+
+- Each recorded case that writes runs in the original and in the build. The recorded cases then
+  read what is left, with the other program: the build reads the original's files (a rollout one
+  command at a time), and the original reads the build's files (a rollback). Exit code, standard
+  output, standard error and what reaches the sinks of `--effects` must be what the original
+  answers to its own files.
+- Only pairs where the original's answer shows the write count: it answers the same case another
+  way on the starting files. The output names the writes no
+  recorded case reads back: nothing was checked for those.
+- The original writes and reads twice, more than a second apart, so a clock is a wildcard here too,
+  and a difference is reported only when it comes back in a second run from the start. One that
+  does not come back is left out of the count and named.
+- It exits 1 on a difference and stops with an error when nothing was handed over. It uses at most
+  100 writes, 3,000 reads to find the pairs and 500 pairs, and says when it left some out.
+- It finds only what the recorded cases can show. A port that cannot read a negative number is
+  found when some case writes one: add it with `--inputs`. One write is followed by one read, so a
+  longer history, two programs running at once, servers and data outside the folder are not
+  covered. With `--db-reset` it refuses.
+
+It is a command only: there is no MCP tool for it.
+
+### Keep up with the original
+
+The original keeps changing after the port starts, and after the lift. `app drift` checks both
+sides at once:
+
+```sh
+blood-anything app drift .                                # the build is blood/app, built with cargo
+blood-anything app drift . --build ./target/release/tcli  # or any build
+```
+
+- It replays the original against `blood/app-cases`: a case the original no longer matches
+  changed upstream.
+- It lists the examples in the original's docs (shell lines for a CLI, curl lines for a server)
+  that no case records yet.
+- It replays the build: a case it no longer matches while the original still does is a port
+  regression; one the original changed while the build still passes is marked "original changed,
+  port still old".
+
+It writes `blood/app-cases/drift-report.md` (with a diff per case, and the same stable paths as
+`replay-report.md`, so CI can commit it), leaves `replay-report.md` as it was, and exits 1 on any
+change. After a change upstream: `app record` again (it adds the new examples; pass the same `--inputs` file if the recording used one, or the cases that came from it are removed), then port what
+changed until `app replay` passes. Libraries are not covered: for units, `blood-anything drift
+<crate>` asks the original its recorded inputs again, and `map --check` exits 1 while any recording
+is stale (see [How it works](how-it-works.md#keep-up-with-the-original)).
+
+To check every week and on demand, in GitHub Actions:
+
+```yaml
+name: drift
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --git <your copy of blood-anything> --locked
+      - run: blood-anything app drift .
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-report
+          path: blood/app-cases/drift-report.md
+```
+
+Set up the original's own runtime in place of `setup-node` (`actions/setup-python`,
+`actions/setup-go` and so on).

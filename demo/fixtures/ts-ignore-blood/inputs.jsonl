@@ -1,0 +1,46 @@
+{"fn": "ignores", "args": [["Foo.TXT"], "foo.txt"]}
+{"fn": "ignores", "args": [["foo.txt"], "src/FOO.TXT"]}
+{"fn": "ignores", "args": [["Build/"], "build/out.js"]}
+{"fn": "ignores", "args": [["*.LOG", "!keep.log"], "keep.log"]}
+{"fn": "ignores", "args": [["*.LOG", "!KEEP.log"], "debug.log"]}
+{"fn": "ignores", "args": [["[A-C].md"], "b.md"]}
+{"fn": "ignores", "args": [["node_modules/"], "node_modules/a.js"]}
+{"fn": "ignores", "args": [["node_modules/"], "node_modules"]}
+{"fn": "ignores", "args": [["node_modules/"], "packages/a/node_modules/b/c.js"]}
+{"fn": "ignores", "args": [["dir/", "!dir/a"], "dir/a"]}
+{"fn": "ignores", "args": [["dir/*", "!dir/a"], "dir/a"]}
+{"fn": "ignores", "args": [["/root.txt"], "root.txt"]}
+{"fn": "ignores", "args": [["/root.txt"], "sub/root.txt"]}
+{"fn": "ignores", "args": [["docs/*.md"], "docs/a/b.md"]}
+{"fn": "ignores", "args": [["docs/**/*.md"], "docs/a/b.md"]}
+{"fn": "ignores", "args": [["a/**"], "a"]}
+{"fn": "ignores", "args": [["a/**"], "a/b/c"]}
+{"fn": "ignores", "args": [["**/tmp"], "x/y/tmp"]}
+{"fn": "ignores", "args": [["*.js"], ".hidden.js"]}
+{"fn": "ignores", "args": [["?.js"], "ab.js"]}
+{"fn": "ignores", "args": [["# a comment", "a"], "a"]}
+{"fn": "ignores", "args": [["\\#a"], "#a"]}
+{"fn": "ignores", "args": [["\\!a"], "!a"]}
+{"fn": "ignores", "args": [["a "], "a"]}
+{"fn": "ignores", "args": [["a\\ "], "a "]}
+{"fn": "ignores", "args": [["", "  "], "a"]}
+{"fn": "ignores", "args": [["*.js", "!*.js", "A.js"], "a.js"]}
+{"fn": "ignores", "args": [["dist"], "dist/"]}
+{"fn": "ignores", "args": [["*"], "a/b"]}
+{"fn": "ignores", "args": [[], "a"]}
+{"fn": "ignores", "args": [["a"], ""]}
+{"fn": "ignores", "args": [["a"], "/a"]}
+{"fn": "ignores", "args": [["a"], "./a"]}
+{"fn": "ignores", "args": [["a"], "../a"]}
+{"fn": "ignores", "args": [["a"], ".."]}
+{"fn": "ignores", "args": [["{a,b}.js"], "a.js"]}
+{"fn": "ignores", "args": [["{a,b}.js"], "{a,b}.js"]}
+{"fn": "ignores", "args": [["[a.md"], "[a.md"]}
+{"fn": "ignores", "args": [["[z-a].md"], "a.md"]}
+{"fn": "ignores", "args": [["a\\"], "a"]}
+{"fn": "ignores", "args": [["[!a].md"], "a.md"]}
+{"fn": "ignores", "args": [["[!a].md"], "b.md"]}
+{"fn": "ignores", "args": [["*.log\r"], "x.log"]}
+{"fn": "ignores", "args": [["\ufeffa"], "a"]}
+{"fn": "ignores", "args": [["[/"], "a"]}
+{"fn": "ignores", "args": [["# [/"], "a"]}

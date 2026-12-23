@@ -1,0 +1,36 @@
+{
+  "schema": "blood-anything/bridge@1",
+  "root": "../../../tests/fixtures/ts-ignore",
+  "unit": "src/ignores.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "ts-ignore-blood",
+  "exports": [
+    {
+      "name": "ignores",
+      "file": "src/ignores.ts",
+      "line": 3,
+      "params": [
+        {
+          "name": "patterns",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "path",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "boolean",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": []
+}

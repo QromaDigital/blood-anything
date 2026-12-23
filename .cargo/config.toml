@@ -1,0 +1,3 @@
+# The engine's own tests keep small ports in Rust, which a release build of `gate` always refuses.
+[env]
+BLOOD_ANYTHING_TEST_RUST = "1"

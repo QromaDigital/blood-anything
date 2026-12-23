@@ -1,0 +1,2 @@
+{"input":" Hello ","events":[{"check":"normalize","value":"Hello"},{"call":"model","request":"Hello","reply":"  Good morning!"}],"output":"Good morning!"}
+{"input":" Hello ","events":[{"check":"normalize","value":"Hello"},{"call":"model","request":"Hello","reply":"Hi!"}],"output":"Hi!"}

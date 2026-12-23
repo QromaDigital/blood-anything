@@ -1,0 +1,36 @@
+// Cargo invokes RUSTC_WRAPPER before its workspace wrapper (clippy-driver).
+// --check-cfg declarations are additive: a project can otherwise make bare
+// `clippy` expected again. Replace only lint expectations for the primary
+// probe, never the --cfg flags that actually select code, or dependency flags.
+use std::env;
+use std::process::{Command, ExitCode};
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let mut driver = Command::new(args.next().expect("Cargo compiler command"));
+    if env::var_os("CARGO_PRIMARY_PACKAGE").is_some() {
+        while let Some(arg) = args.next() {
+            let bytes = arg.as_encoded_bytes();
+            if bytes.starts_with(b"@") {
+                // Response files are expanded later, after this filter.
+                eprintln!("cannot verify process calls with a rustc response file");
+                return ExitCode::FAILURE;
+            }
+            if arg == "--check-cfg" || arg == "--cap-lints" {
+                args.next().expect("missing rustc lint option value");
+            } else if !bytes.starts_with(b"--check-cfg=") && !bytes.starts_with(b"--cap-lints=") {
+                driver.arg(arg);
+            }
+        }
+    } else {
+        driver.args(args);
+    }
+    match driver.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("cannot run Cargo compiler: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

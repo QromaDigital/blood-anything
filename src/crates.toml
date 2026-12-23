@@ -1,0 +1,1528 @@
+# What Blood offers for the libraries each source language's code imports: a namespace of its std
+# (`std.json`) or one of its own packages (`blood pkg add csv`). `analyze` reports the first entry
+# that matches: `names` match exactly, `prefixes` match the start of the name. A library missing
+# here is reported as `unknown`, never guessed. fit: good (does the same job), partial (the common
+# case; check the rest), none (nothing in Blood yet: keep it in the source language, write the part
+# you use, or call the Rust crate the note names from a whole app's host).
+# Checked against Blood 0.0.19's pkg/README.md and std.
+
+[[ts]]
+names = ["yaml", "js-yaml"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood. Comments and layout are not kept."
+
+[[ts]]
+names = ["json5"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: json5."
+
+[[ts]]
+names = ["jsonc-parser"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: jsonc-parser."
+
+[[ts]]
+names = ["oxc-parser", "@babel/parser", "acorn", "espree"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: oxc."
+
+[[ts]]
+names = ["typescript"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: oxc."
+
+[[ts]]
+names = ["valibot", "zod", "yup", "superstruct"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: serde, garde."
+
+[[ts]]
+names = ["ajv"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: jsonschema."
+
+[[ts]]
+names = ["picomatch", "minimatch", "micromatch"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: globset."
+
+[[ts]]
+names = ["tinyglobby", "fast-glob", "globby", "glob"]
+crates = "walk"
+fit = "partial"
+note = "Check the glob syntax."
+
+[[ts]]
+names = ["ignore"]
+crates = "-"
+fit = "none"
+note = '''Nothing in Blood yet. In Rust: ignore. npm `ignore` compares without letter case: the pattern `Foo.TXT` ignores `foo.txt`. `node_modules/` matches `node_modules/a.js`, and braces are ordinary characters.'''
+
+[[ts]]
+names = ["chokidar"]
+crates = "watch"
+fit = "partial"
+
+[[ts]]
+names = ["cac", "commander", "yargs", "minimist", "citty"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[ts]]
+names = ["vscode-languageserver"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: tower-lsp-server."
+
+[[ts]]
+names = ["vscode-languageserver-textdocument"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: lsp-textdocument."
+
+[[ts]]
+names = ["vscode-jsonrpc"]
+crates = "jsonrpc"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[ts]]
+names = ["jiti", "tsx", "esbuild-register", "unconfig", "c12"]
+crates = "-"
+fit = "none"
+note = "Loads TS/JS config or plugins at runtime. Keep loading in JS and pass data to Blood."
+
+[[ts]]
+names = ["@vue/compiler-sfc", "@vue/compiler-dom"]
+crates = "-"
+fit = "none"
+note = "No Blood Vue compiler. Keep SFC parsing in JS or split blocks before the bridge."
+
+[[ts]]
+names = ["svelte"]
+crates = "-"
+fit = "none"
+note = "The Svelte compiler is JS only. Keep it in JS."
+
+[[ts]]
+names = ["semver"]
+crates = "semver"
+fit = "partial"
+note = "Marked early by Blood; check npm's range syntax."
+
+[[ts]]
+names = ["pathe", "upath"]
+crates = "std.path"
+fit = "partial"
+
+[[ts]]
+names = ["picocolors", "chalk", "kleur", "colorette"]
+crates = "terminal, ansi"
+fit = "partial"
+
+[[ts]]
+names = ["ws"]
+crates = "std.ws, http"
+fit = "partial"
+
+[[ts]]
+names = ["express", "fastify", "h3", "hono", "koa"]
+crates = "http"
+fit = "partial"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[ts]]
+names = ["fast-xml-parser", "xml2js", "sax"]
+crates = "xml"
+fit = "partial"
+note = "A scanner, not a tree."
+
+[[ts]]
+names = ["smol-toml", "toml", "@iarna/toml"]
+crates = "toml"
+fit = "good"
+
+[[ts]]
+names = ["dotenv"]
+crates = "config"
+fit = "partial"
+
+[[ts]]
+names = ["uuid", "nanoid"]
+crates = "std.uuid"
+fit = "partial"
+note = "No nanoid: it is a few lines."
+
+[[ts]]
+names = ["dayjs", "date-fns", "luxon", "moment"]
+crates = "std.time"
+fit = "partial"
+note = "No named time zones."
+
+[[ts]]
+names = ["diff", "jsdiff"]
+crates = "diff"
+fit = "partial"
+
+[[ts]]
+names = ["lru-cache", "quick-lru"]
+crates = "cache"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[ts]]
+names = ["p-limit", "p-queue"]
+crates = "std.sync"
+fit = "partial"
+
+[[ts]]
+names = ["ofetch", "axios", "node-fetch", "undici", "ky"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[ts]]
+names = ["pino", "debug", "consola", "winston"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[ts]]
+names = ["lodash", "lodash-es", "es-toolkit", "radash"]
+crates = "std"
+fit = "partial"
+
+[[ts]]
+names = ["fuse.js"]
+crates = "fuzzy"
+fit = "partial"
+note = "Scores differently: port the scorer if the order matters."
+
+[[ts]]
+names = ["magic-string"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: string_wizard."
+
+[[ts]]
+names = ["devframe", "vite", "nuxt", "@nuxt/kit", "vitepress"]
+crates = "-"
+fit = "none"
+note = "Dev server or UI framework: keep in JS."
+
+[[ts]]
+names = ["fluent-ffmpeg", "ffmpeg-static", "@ffmpeg/ffmpeg", "@ffmpeg/core"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: ffmpeg-next."
+
+[[ts]]
+names = ["@discordjs/opus", "opusscript"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: opus."
+
+[[ts]]
+names = ["lamejs"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: rusty_mp3."
+
+[[ts]]
+names = ["joi", "@hapi/joi"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: garde, validator."
+
+[[ts]]
+names = ["graphql", "@apollo/server", "graphql-yoga", "apollo-server"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: async-graphql."
+
+[[ts]]
+names = ["mongoose"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mongodb."
+
+[[ts]]
+names = ["ioredis", "redis"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[ts]]
+names = ["rxjs"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: futures, tokio-stream."
+
+[[ts]]
+names = ["socket.io", "socket.io-client"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: socketioxide."
+
+[[ts]]
+names = ["puppeteer", "puppeteer-core", "playwright", "playwright-core"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: chromiumoxide."
+
+[[ts]]
+names = ["sharp"]
+crates = "image"
+fit = "partial"
+note = "Check the formats and filters you need."
+
+[[ts]]
+names = ["bcrypt", "bcryptjs"]
+crates = "std.crypto"
+fit = "partial"
+note = "Argon2 and scrypt, no bcrypt. Blood calls it unaudited."
+
+[[ts]]
+names = ["jsonwebtoken", "jose"]
+crates = "jwt"
+fit = "partial"
+note = "Marked early by Blood, on unaudited cryptography."
+
+[[ts]]
+names = ["execa", "cross-spawn"]
+crates = "std.sys"
+fit = "partial"
+
+[[ts]]
+names = ["pg", "postgres"]
+crates = "pg, sql"
+fit = "partial"
+
+[[ts]]
+names = ["mysql2", "mysql"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mysql_async, sqlx."
+
+[[ts]]
+names = ["better-sqlite3", "sqlite3"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[ts]]
+names = ["csv-parse", "papaparse"]
+crates = "csv"
+fit = "good"
+
+[[ts]]
+names = ["cheerio", "node-html-parser"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: scraper."
+
+[[ts]]
+names = ["marked", "markdown-it", "remark"]
+crates = "md"
+fit = "partial"
+note = "Its HTML will differ from other renderers in places."
+
+[[ts]]
+names = ["helmet", "cors", "compression"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: tower-http."
+
+[[ts]]
+names = ["multer"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: multer."
+
+[[ts]]
+names = ["inquirer", "prompts", "enquirer"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: dialoguer."
+
+[[ts]]
+names = ["ora", "listr2", "cli-progress"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: indicatif."
+
+[[ts]]
+names = ["@prisma/client", "knex", "drizzle-orm", "sequelize", "typeorm"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx, diesel, sea-orm."
+
+[[python]]
+names = ["requests", "httpx", "urllib3", "aiohttp"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[python]]
+names = ["numpy"]
+crates = "blas, math"
+fit = "partial"
+note = "No n-dimensional array type."
+
+[[python]]
+names = ["pandas"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: polars."
+
+[[python]]
+names = ["pyyaml", "yaml", "ruamel-yaml"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[python]]
+names = ["regex"]
+crates = "regex"
+fit = "partial"
+note = "Its syntax is its own: check every pattern."
+
+[[python]]
+names = ["click", "typer", "docopt"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[python]]
+names = ["toml", "tomli", "tomli-w"]
+crates = "toml"
+fit = "good"
+
+[[python]]
+names = ["pydantic", "attrs", "marshmallow"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: serde, garde."
+
+[[python]]
+names = ["jinja2"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: minijinja."
+
+[[python]]
+names = ["lxml", "beautifulsoup4", "bs4"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: quick-xml, scraper."
+
+[[python]]
+names = ["python-dateutil", "dateutil", "pendulum", "arrow"]
+crates = "std.time"
+fit = "partial"
+note = "No named time zones."
+
+[[python]]
+names = ["orjson", "ujson", "simplejson"]
+crates = "std.json"
+fit = "good"
+
+[[python]]
+names = ["rich", "colorama", "termcolor"]
+crates = "terminal, ansi"
+fit = "partial"
+
+[[python]]
+names = ["tqdm"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: indicatif."
+
+[[python]]
+names = ["cryptography", "pycryptodome"]
+crates = "std.crypto"
+fit = "partial"
+note = "Blood calls it unaudited."
+
+[[python]]
+names = ["pillow", "pil"]
+crates = "image"
+fit = "partial"
+note = "Check the formats and filters you need."
+
+[[python]]
+names = ["pymysql", "mysqlclient", "mysqldb", "mysql-connector-python", "mysql.connector", "aiomysql"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mysql_async, sqlx."
+
+[[python]]
+names = ["sqlalchemy", "psycopg2", "psycopg2-binary", "psycopg"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx."
+
+[[python]]
+names = ["django", "flask", "fastapi", "starlette"]
+crates = "-"
+fit = "none"
+note = "Web framework: keep the app in Python."
+
+[[python]]
+names = [
+  "pytest", "hypothesis", "mypy", "pytest-cov", "coverage", "pytest-xdist", "pytest-mock",
+  "setuptools", "wheel", "build", "twine", "tox", "nox", "flake8", "black", "ruff", "isort",
+  "pylint", "pre-commit",
+]
+crates = "-"
+fit = "none"
+note = "Tooling, not runtime."
+tooling = true
+
+[[python]]
+names = ["av", "ffmpeg-python", "ffmpeg", "imageio-ffmpeg"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: ffmpeg-next."
+
+[[python]]
+names = ["opuslib"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: opus."
+
+[[python]]
+names = ["redis", "aioredis"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[python]]
+names = ["websockets", "websocket-client", "websocket"]
+crates = "std.ws, http"
+fit = "partial"
+
+[[python]]
+names = ["pyjwt", "jwt", "python-jose", "jose"]
+crates = "jwt"
+fit = "partial"
+note = "Marked early by Blood, on unaudited cryptography."
+
+[[python]]
+names = ["authlib"]
+crates = "-"
+fit = "none"
+note = "an OAuth/OIDC client: the flows are rewritten, not replaced by a JWT crate"
+
+[[python]]
+names = ["bcrypt", "passlib"]
+crates = "std.crypto"
+fit = "partial"
+note = "Argon2 and scrypt, no bcrypt. Blood calls it unaudited."
+
+[[python]]
+names = ["grpcio", "grpc", "grpclib"]
+crates = "grpc"
+fit = "partial"
+
+[[python]]
+names = ["protobuf", "google.protobuf"]
+crates = "proto"
+fit = "partial"
+
+[[python]]
+names = ["tenacity", "backoff"]
+crates = "schedule"
+fit = "partial"
+note = "Retry schedules with jitter."
+
+[[python]]
+names = ["structlog", "loguru"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[python]]
+names = ["aiofiles"]
+crates = "std.sys"
+fit = "partial"
+
+[[python]]
+names = ["anyio", "trio", "gevent"]
+crates = "std.sync"
+fit = "partial"
+note = "Structured concurrency; see `blood guide concurrency`."
+
+[[python]]
+names = ["motor", "pymongo"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mongodb."
+
+[[python]]
+names = ["boto3", "botocore"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: aws-sdk-* (per service)."
+
+[[python]]
+names = ["celery", "rq", "dramatiq"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: apalis."
+
+[[python]]
+names = ["paramiko", "asyncssh"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: russh."
+
+[[python]]
+names = ["scipy"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: ndarray, statrs."
+
+[[python]]
+names = ["scikit-learn", "sklearn", "xgboost"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: linfa."
+
+[[python]]
+names = ["matplotlib", "seaborn"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: plotters."
+
+[[python]]
+names = ["uvicorn", "gunicorn", "hypercorn"]
+crates = "http"
+fit = "none"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[c]]
+names = ["<zlib.h>"]
+crates = "std.compress"
+fit = "good"
+note = "The compressed bytes can differ."
+
+[[c]]
+prefixes = ["<openssl/"]
+crates = "tls, std.crypto"
+fit = "partial"
+note = "Blood calls its TLS and cryptography early and unaudited."
+
+[[c]]
+names = ["<sqlite3.h>"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[c]]
+names = ["<curl/curl.h>"]
+crates = "http"
+fit = "partial"
+
+[[c]]
+names = ["<pcre.h>", "<pcre2.h>", "<regex.h>"]
+crates = "regex"
+fit = "partial"
+note = "Its syntax is its own: check every pattern."
+
+[[c]]
+names = ["<pthread.h>"]
+crates = "std.sync, std.sys"
+fit = "partial"
+
+[[c]]
+names = ["<sys/socket.h>", "<netinet/in.h>", "<arpa/inet.h>", "<netdb.h>"]
+crates = "std.sys"
+fit = "partial"
+
+[[c]]
+names = ["<unistd.h>", "<fcntl.h>", "<sys/stat.h>", "<sys/types.h>", "<dirent.h>"]
+crates = "std.sys"
+fit = "partial"
+
+[[c]]
+names = ["<sys/wait.h>"]
+crates = "std.sys"
+fit = "partial"
+
+[[c]]
+names = ["<poll.h>", "<sys/select.h>", "<sys/epoll.h>", "<sys/event.h>"]
+crates = "std.sys"
+fit = "partial"
+
+[[c]]
+names = ["<getopt.h>"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[c]]
+names = ["<dlfcn.h>"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: libloading."
+
+[[c]]
+names = ["<sys/mman.h>"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: memmap2."
+
+[[c]]
+names = ["<syslog.h>"]
+crates = "std.log"
+fit = "partial"
+
+[[c]]
+names = ["<iconv.h>"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: encoding_rs."
+
+[[c]]
+names = ["<math.h>", "<string.h>", "<stdlib.h>", "<stdio.h>", "<ctype.h>", "<stdint.h>", "<stdbool.h>", "<stddef.h>", "<limits.h>", "<errno.h>", "<assert.h>"]
+crates = "std"
+fit = "good"
+note = '''`%g` and `%e` have no direct match: `printf("%g", 1e20)` prints `1e+20`. `atoi("12ab")` is 12.'''
+
+[[c]]
+prefixes = ["<libavcodec/", "<libavformat/", "<libavutil/", "<libswscale/", "<libswresample/", "<libavfilter/"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: ffmpeg-next."
+
+[[c]]
+names = ["<opus.h>", "<opus/opus.h>"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: opus."
+
+[[c]]
+names = ["<lame/lame.h>", "<lame.h>"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: rusty_mp3."
+
+[[c]]
+prefixes = ["<json-c/"]
+crates = "std.json"
+fit = "good"
+
+[[c]]
+prefixes = ["<libxml/", "<libxslt/"]
+crates = "xml"
+fit = "partial"
+note = "A scanner, not a tree."
+
+[[c]]
+names = ["<png.h>", "<jpeglib.h>"]
+crates = "image"
+fit = "partial"
+note = "Check the formats you need."
+
+[[c]]
+names = ["<libpq-fe.h>"]
+crates = "pg, sql"
+fit = "partial"
+
+[[c]]
+prefixes = ["<hiredis/"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[c]]
+names = ["<uuid/uuid.h>"]
+crates = "std.uuid"
+fit = "good"
+
+[[go]]
+prefixes = ["github.com/spf13/cobra", "github.com/urfave/cli", "github.com/urfave/cli/v2"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[go]]
+prefixes = ["github.com/spf13/viper"]
+crates = "config"
+fit = "partial"
+note = ".env and TOML."
+
+[[go]]
+prefixes = ["github.com/sirupsen/logrus", "go.uber.org/zap", "github.com/rs/zerolog"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[go]]
+prefixes = ["github.com/stretchr/testify"]
+crates = "Blood's `test`"
+fit = "good"
+
+[[go]]
+prefixes = ["github.com/google/uuid"]
+crates = "std.uuid"
+fit = "good"
+
+[[go]]
+prefixes = ["github.com/gorilla/mux", "github.com/gin-gonic/gin", "github.com/labstack/echo/v4", "github.com/go-chi/chi"]
+crates = "http"
+fit = "partial"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[go]]
+prefixes = ["gopkg.in/yaml.v3", "gopkg.in/yaml.v2", "sigs.k8s.io/yaml"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[go]]
+prefixes = ["github.com/BurntSushi/toml", "github.com/pelletier/go-toml/v2"]
+crates = "toml"
+fit = "good"
+
+[[go]]
+prefixes = ["golang.org/x/text"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: unicode-normalization, icu."
+
+[[go]]
+prefixes = ["golang.org/x/sync"]
+crates = "std.sync"
+fit = "partial"
+note = "Structured concurrency; see `blood guide concurrency`."
+
+[[go]]
+prefixes = ["github.com/jackc/pgx/v5", "github.com/lib/pq"]
+crates = "pg, sql"
+fit = "partial"
+
+[[go]]
+prefixes = ["github.com/mattn/go-sqlite3"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[go]]
+prefixes = ["github.com/prometheus/client_golang"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: prometheus."
+
+[[go]]
+prefixes = ["google.golang.org/grpc"]
+crates = "grpc"
+fit = "partial"
+
+[[go]]
+prefixes = ["google.golang.org/protobuf", "github.com/golang/protobuf"]
+crates = "proto"
+fit = "partial"
+
+[[go]]
+prefixes = ["github.com/dlclark/regexp2"]
+crates = "regex"
+fit = "partial"
+note = "Its syntax is its own: check every pattern."
+
+[[go]]
+prefixes = ["github.com/u2takey/ffmpeg-go", "github.com/asticode/go-astiav", "github.com/giorgisio/goav"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: ffmpeg-next."
+
+[[go]]
+prefixes = ["github.com/pkg/errors", "go.uber.org/multierr"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: anyhow, thiserror."
+
+[[go]]
+prefixes = ["gorm.io/gorm", "gorm.io/driver"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx, diesel, sea-orm."
+
+[[go]]
+prefixes = ["github.com/redis/go-redis", "github.com/gomodule/redigo"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[go]]
+prefixes = ["github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go"]
+crates = "jwt"
+fit = "partial"
+note = "Marked early by Blood, on unaudited cryptography."
+
+[[go]]
+prefixes = ["github.com/go-playground/validator"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: validator."
+
+[[go]]
+prefixes = ["github.com/go-sql-driver/mysql"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mysql_async, sqlx."
+
+[[ruby]]
+names = ["rails", "sinatra", "roda", "hanami", "action_controller", "action_view", "action_mailer", "action_cable", "action_dispatch", "active_job", "active_storage", "railties"]
+crates = "http"
+fit = "none"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[ruby]]
+names = ["activesupport", "active_support"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: chrono, heck, inflector."
+
+[[ruby]]
+names = ["activerecord", "active_record", "sequel"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx, diesel."
+
+[[ruby]]
+names = ["nokogiri"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: scraper, quick-xml."
+
+[[ruby]]
+names = ["json", "oj", "multi_json"]
+crates = "std.json"
+fit = "partial"
+note = "Look at numbers beyond 64 bits, key order and how floats print."
+
+[[ruby]]
+names = ["httparty", "faraday", "rest-client", "http"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[ruby]]
+names = ["thor", "optparse", "slop"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[ruby]]
+names = ["rspec", "minitest", "test-unit"]
+crates = "Blood's `test`"
+fit = "good"
+
+[[ruby]]
+names = ["rake"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: cargo-make, just."
+
+[[ruby]]
+names = ["redis"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[ruby]]
+names = ["pg"]
+crates = "pg, sql"
+fit = "partial"
+
+[[ruby]]
+names = ["sqlite3"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[ruby]]
+names = ["dry-types", "dry-struct"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: serde."
+
+[[ruby]]
+names = ["nanoid"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: nanoid."
+
+[[ruby]]
+names = ["tzinfo"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: chrono-tz."
+
+[[ruby]]
+names = ["i18n"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: rust-i18n, fluent."
+
+[[ruby]]
+names = ["kramdown", "redcarpet", "commonmarker"]
+crates = "md"
+fit = "partial"
+note = "Its HTML will differ from other renderers in places."
+
+[[ruby]]
+names = ["rouge"]
+crates = "syntax"
+fit = "partial"
+note = "A lexer for ten languages."
+
+[[ruby]]
+names = ["zeitwerk", "bootsnap"]
+crates = "(none)"
+fit = "none"
+note = "Ruby loading machinery: drop it"
+
+[[ruby]]
+names = ["mysql2"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mysql_async, sqlx."
+
+[[java]]
+prefixes = ["com.google.guava", "com.google.common"]
+crates = "std"
+fit = "partial"
+
+[[java]]
+prefixes = ["org.apache.commons"]
+crates = "std"
+fit = "partial"
+
+[[java]]
+prefixes = ["com.fasterxml.jackson", "com.google.gson", "com.google.code.gson"]
+crates = "std.json"
+fit = "good"
+
+[[java]]
+prefixes = ["org.slf4j", "ch.qos.logback", "org.apache.logging"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[java]]
+prefixes = ["org.junit", "junit", "org.assertj"]
+crates = "Blood's `test`"
+fit = "good"
+
+[[java]]
+prefixes = ["org.springframework"]
+crates = "http"
+fit = "none"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[java]]
+prefixes = ["org.projectlombok", "lombok"]
+crates = "`@derive`"
+fit = "partial"
+
+[[java]]
+prefixes = ["com.squareup.okhttp3", "org.apache.httpcomponents"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[java]]
+prefixes = ["org.yaml"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[java]]
+prefixes = ["info.picocli", "com.beust"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[java]]
+prefixes = ["org.postgresql"]
+crates = "pg, sql"
+fit = "partial"
+
+[[java]]
+prefixes = ["org.xerial"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[java]]
+prefixes = ["com.ibm.icu"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: icu."
+
+[[java]]
+prefixes = ["org.bytedeco.ffmpeg", "org.bytedeco.javacv", "net.bramp.ffmpeg"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: ffmpeg-next."
+
+[[java]]
+prefixes = ["io.grpc"]
+crates = "grpc"
+fit = "partial"
+
+[[java]]
+prefixes = ["com.google.protobuf"]
+crates = "proto"
+fit = "partial"
+
+[[java]]
+prefixes = ["org.apache.kafka"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: rdkafka."
+
+[[java]]
+prefixes = ["redis.clients", "io.lettuce"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[java]]
+names = ["mysql", "com.mysql"]
+prefixes = ["com.mysql.", "com.mysql:", "mysql:"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mysql_async, sqlx."
+
+[[php]]
+names = ["laravel/framework"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: laravel-rust."
+
+[[php]]
+names = ["slim/slim", "symfony/framework-bundle", "laminas/laminas-mvc", "cakephp/cakephp", "yiisoft/yii2"]
+crates = "http"
+fit = "none"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[php]]
+names = ["symfony/http-foundation", "psr/http-message", "nyholm/psr7", "guzzlehttp/psr7"]
+crates = "http"
+fit = "partial"
+
+[[php]]
+names = ["symfony/console"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[php]]
+names = ["symfony/yaml"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[php]]
+names = ["symfony/process"]
+crates = "std.sys"
+fit = "partial"
+
+[[php]]
+names = ["symfony/finder"]
+crates = "walk"
+fit = "partial"
+note = "Check the glob syntax."
+
+[[php]]
+names = ["symfony/string"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: unicode-segmentation, heck."
+
+[[php]]
+names = ["guzzlehttp/guzzle"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[php]]
+names = ["monolog/monolog", "psr/log"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[php]]
+names = ["doctrine/orm", "illuminate/database"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx, diesel, sea-orm."
+
+[[php]]
+names = ["doctrine/dbal"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx."
+
+[[php]]
+names = ["nesbot/carbon"]
+crates = "std.time"
+fit = "partial"
+note = "No named time zones."
+
+[[php]]
+names = ["ramsey/uuid"]
+crates = "std.uuid"
+fit = "good"
+
+[[php]]
+names = ["league/commonmark", "erusev/parsedown"]
+crates = "md"
+fit = "partial"
+note = "Its HTML will differ from other renderers in places."
+
+[[php]]
+names = ["twig/twig"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: minijinja, tera."
+
+[[php]]
+names = ["league/csv"]
+crates = "csv"
+fit = "good"
+
+[[php]]
+names = ["league/flysystem"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: object_store, opendal."
+
+[[php]]
+names = ["vlucas/phpdotenv"]
+crates = "config"
+fit = "partial"
+
+[[php]]
+names = ["firebase/php-jwt", "lcobucci/jwt"]
+crates = "jwt"
+fit = "partial"
+note = "Marked early by Blood, on unaudited cryptography."
+
+[[php]]
+names = ["predis/predis"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[php]]
+names = ["phpunit/phpunit", "pestphp/pest"]
+crates = "Blood's `test`"
+fit = "good"
+
+[[php]]
+names = ["respect/validation"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: validator, garde."
+
+[[php]]
+names = ["brick/math"]
+crates = "std.bigint, decimal"
+fit = "partial"
+note = "`decimal` is marked early by Blood."
+
+[[php]]
+names = ["composer/composer"]
+crates = "(none)"
+fit = "none"
+note = "PHP's package manager: drop it"
+
+[[csharp]]
+prefixes = ["Newtonsoft.Json", "System.Text.Json"]
+crates = "std.json"
+fit = "good"
+
+[[csharp]]
+prefixes = ["Serilog", "NLog", "log4net", "Microsoft.Extensions.Logging"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[csharp]]
+prefixes = ["xunit", "NUnit", "MSTest", "FluentAssertions", "Microsoft.NET.Test.Sdk"]
+crates = "Blood's `test`"
+fit = "good"
+
+[[csharp]]
+prefixes = ["Microsoft.AspNetCore"]
+crates = "http"
+fit = "none"
+note = "Routing, SSE and WebSockets; no framework on top."
+
+[[csharp]]
+prefixes = ["Microsoft.EntityFrameworkCore"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx, diesel."
+
+[[csharp]]
+prefixes = ["Dapper"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx."
+
+[[csharp]]
+prefixes = ["Npgsql"]
+crates = "pg, sql"
+fit = "partial"
+
+[[csharp]]
+prefixes = ["Microsoft.Data.Sqlite", "System.Data.SQLite"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[csharp]]
+prefixes = ["CsvHelper"]
+crates = "csv"
+fit = "good"
+
+[[csharp]]
+prefixes = ["YamlDotNet"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[csharp]]
+prefixes = ["System.CommandLine", "CommandLineParser", "Spectre.Console.Cli"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[csharp]]
+prefixes = ["RestSharp", "Flurl"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[csharp]]
+prefixes = ["Polly"]
+crates = "schedule"
+fit = "partial"
+note = "Retry schedules with jitter."
+
+[[csharp]]
+prefixes = ["NodaTime"]
+crates = "std.time"
+fit = "partial"
+note = "No named time zones."
+
+[[csharp]]
+prefixes = ["Humanizer"]
+crates = ""
+fit = "none"
+note = "reimplement what the app uses"
+
+[[csharp]]
+prefixes = ["AutoMapper"]
+crates = "plain functions"
+fit = "good"
+note = "mappings become From"
+
+[[csharp]]
+prefixes = ["MediatR", "Microsoft.Extensions.DependencyInjection"]
+crates = ""
+fit = "none"
+note = "plain function calls and constructors replace the container"
+
+[[csharp]]
+prefixes = ["BouncyCastle", "Portable.BouncyCastle"]
+crates = "std.crypto"
+fit = "partial"
+note = "Blood calls it unaudited."
+
+[[csharp]]
+prefixes = ["Microsoft.Extensions.Configuration"]
+crates = "config"
+fit = "partial"
+note = ".env and TOML."
+
+[[csharp]]
+prefixes = ["StackExchange.Redis"]
+crates = "redis"
+fit = "partial"
+note = "Marked early by Blood."
+
+[[csharp]]
+prefixes = ["MongoDB.Driver"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: mongodb."
+
+[[csharp]]
+prefixes = ["RabbitMQ.Client"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: lapin."
+
+[[csharp]]
+prefixes = ["Grpc.Net.Client", "Grpc.AspNetCore", "Grpc.Core"]
+crates = "grpc"
+fit = "partial"
+
+[[csharp]]
+prefixes = ["Google.Protobuf"]
+crates = "proto"
+fit = "partial"
+
+[[csharp]]
+prefixes = ["Microsoft.Data.SqlClient"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: tiberius."
+
+[[csharp]]
+prefixes = ["FluentValidation"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: validator."
+
+[[kotlin]]
+prefixes = ["kotlinx.serialization"]
+crates = "std.json"
+fit = "partial"
+
+[[kotlin]]
+prefixes = ["kotlinx.coroutines", "kotlinx.coroutines."]
+crates = "std.sync"
+fit = "partial"
+note = "Structured concurrency; see `blood guide concurrency`."
+
+[[kotlin]]
+prefixes = ["com.fasterxml.jackson", "com.google.gson", "com.google.code.gson", "org.json"]
+crates = "std.json"
+fit = "good"
+
+[[kotlin]]
+prefixes = ["org.slf4j", "ch.qos.logback"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[kotlin]]
+prefixes = ["io.ktor", "com.squareup.okhttp3"]
+crates = "http"
+fit = "partial"
+
+[[kotlin]]
+prefixes = ["kotlinx.datetime"]
+crates = "std.time"
+fit = "partial"
+note = "No named time zones."
+
+[[kotlin]]
+prefixes = ["com.squareup.moshi"]
+crates = "std.json"
+fit = "good"
+
+[[kotlin]]
+prefixes = ["retrofit2", "com.squareup.retrofit2"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."
+
+[[kotlin]]
+prefixes = ["androidx.room", "android.arch.persistence"]
+crates = "sql, bsqlite"
+fit = "partial"
+note = "Reads and writes SQLite 3 files; it is not SQLite's C library."
+
+[[kotlin]]
+prefixes = ["org.jetbrains.exposed"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: sqlx."
+
+[[kotlin]]
+prefixes = ["com.google.dagger", "dagger.hilt"]
+crates = "-"
+fit = "none"
+note = "A dependency-injection container: keep the wiring in Kotlin, or pass the objects in."
+
+[[kotlin]]
+prefixes = ["androidx.compose", "androidx.lifecycle", "androidx.activity"]
+crates = "-"
+fit = "none"
+note = "UI and lifecycle: an application rewrite, not a port."
+
+[[kotlin]]
+prefixes = ["androidx.", "android."]
+crates = "-"
+fit = "none"
+note = "The Android framework is the platform the port runs under, not a library it replaces."
+
+[[swift]]
+names = ["swift-argument-parser", "ArgumentParser"]
+crates = "std.cli"
+fit = "partial"
+note = "Parsers derived from a type; the help text and error wording will differ."
+
+[[swift]]
+names = ["swift-collections", "Collections", "OrderedCollections", "DequeModule"]
+crates = "std.OrderedMap, std"
+fit = "partial"
+
+[[swift]]
+names = ["swift-algorithms", "Algorithms"]
+crates = "std.iter"
+fit = "partial"
+
+[[swift]]
+names = ["swift-numerics", "Numerics", "RealModule", "ComplexModule"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: num-traits, num-complex."
+
+[[swift]]
+names = ["swift-log", "Logging"]
+crates = "std.log"
+fit = "partial"
+note = "The log layout will differ."
+
+[[swift]]
+names = ["swift-crypto", "Crypto"]
+crates = "std.crypto"
+fit = "partial"
+note = "Blood calls it unaudited."
+
+[[swift]]
+names = ["Yams"]
+crates = "yaml"
+fit = "partial"
+note = "Marked early by Blood. Comments and layout are not kept."
+
+[[swift]]
+names = ["swift-nio", "NIO", "NIOCore", "NIOHTTP1", "Vapor", "Hummingbird"]
+crates = "-"
+fit = "none"
+note = "Nothing in Blood yet. In Rust: tokio, hyper, axum."
+
+[[swift]]
+names = ["Alamofire"]
+crates = "http"
+fit = "partial"
+note = "HTTPS needs `http.tls`, which Blood calls early and unaudited."

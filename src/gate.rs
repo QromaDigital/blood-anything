@@ -1,0 +1,11474 @@
+//! Step 5: the definition of done for one port.
+//!
+//! fmt, clippy (warnings are errors), cargo tests, no unexplained `unsafe`, every function
+//! ported, the built module exposes the original API, and the recorded behavior replays cleanly.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::bridge::Manifest;
+use crate::evidence::{Against, Claim, Outcome};
+use crate::fuzz::OriginalNow;
+use crate::harness::{self, CASES, DiffOptions};
+use crate::walk::Canonical;
+
+#[derive(Debug, Serialize)]
+pub struct Check {
+    pub name: &'static str,
+    pub passed: bool,
+    outcome: Outcome,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The next command or edit that clears a failed check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_options: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip)]
+    pub claims: Vec<Claim>,
+}
+
+impl Check {
+    pub fn new(name: &'static str, passed: bool, detail: String) -> Self {
+        Self {
+            name,
+            passed,
+            outcome: if passed {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            },
+            detail,
+            reason: None,
+            fix: None,
+            owner_options: None,
+            duration_ms: None,
+            claims: Vec::new(),
+        }
+    }
+
+    pub fn not_run(name: &'static str, reason: impl Into<String>, detail: String) -> Self {
+        Self::unsettled(name, Outcome::NotRun, reason, detail)
+    }
+
+    pub fn unsupported(name: &'static str, reason: impl Into<String>, detail: String) -> Self {
+        Self::unsettled(name, Outcome::Unsupported, reason, detail)
+    }
+
+    pub fn warning(name: &'static str, reason: impl Into<String>, detail: String) -> Self {
+        Self::unsettled(name, Outcome::Warning, reason, detail)
+    }
+
+    fn unsettled(
+        name: &'static str,
+        outcome: Outcome,
+        reason: impl Into<String>,
+        detail: String,
+    ) -> Self {
+        Self {
+            outcome,
+            reason: Some(reason.into()),
+            ..Self::new(name, true, detail)
+        }
+    }
+
+    #[must_use]
+    pub fn with_fix(mut self, fix: Option<String>) -> Self {
+        self.fix = fix;
+        self
+    }
+
+    #[must_use]
+    pub fn with_owner_options(mut self, options: Option<String>) -> Self {
+        self.owner_options = options;
+        self
+    }
+
+    #[must_use]
+    pub fn with_claim(mut self, claim: Claim) -> Self {
+        self.claims.push(claim);
+        self
+    }
+
+    fn with_claims(mut self, claims: impl IntoIterator<Item = Claim>) -> Self {
+        self.claims.extend(claims);
+        self
+    }
+
+    #[must_use]
+    pub fn took(self, started: Instant) -> Self {
+        self.took_for(started.elapsed())
+    }
+
+    fn took_for(mut self, time: Duration) -> Self {
+        self.duration_ms = Some(u64::try_from(time.as_millis()).unwrap_or(u64::MAX));
+        self
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+}
+
+/// Recovery guidance when an outside tool failed to start (structured `SpawnError`).
+pub(crate) fn spawn_fix(err: &anyhow::Error) -> Option<String> {
+    let spawn = err.downcast_ref::<crate::process::SpawnError>()?;
+    Some(if spawn.missing {
+        match crate::doctor::missing_command(&spawn.program) {
+            Some(install) if !install.contains('\n') => {
+                format!(
+                    "install `{}` with `{install}`, or run `blood-anything doctor`",
+                    spawn.program
+                )
+            }
+            _ => format!(
+                "run `blood-anything doctor` for how to install `{}`",
+                spawn.program
+            ),
+        }
+    } else {
+        "run `blood-anything doctor` and check that the build tool can run".into()
+    })
+}
+
+/// The fix for a failed `batch` check, distinguishing execution errors from mismatches.
+fn batch_fix(batches: &[crate::batch_check::BatchDiff], crate_dir: &Path) -> Option<String> {
+    let failed: Vec<_> = batches.iter().filter(|b| !b.ok()).collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let c = crate_dir.display();
+    let q = crate::app::cli_path(crate_dir);
+    let has_error = failed.iter().any(|b| b.error.is_some());
+    let has_mismatch = failed
+        .iter()
+        .any(|b| b.error.is_none() && (b.failed > 0 || b.rank_failed > 0));
+    let has_collision = failed.iter().any(|b| {
+        b.error
+            .as_deref()
+            .is_some_and(|e| e.contains("not generated by blood-anything"))
+    });
+    Some(match (has_error, has_mismatch) {
+        (true, false) if has_collision => format!(
+            "move or rename {c}/{} so custom batch index checks can run, then `blood-anything gate {q}` again",
+            crate::batch_check::TEST_FILE
+        ),
+        (true, false) => {
+            format!("resolve the batch check error above, then `blood-anything gate {q}` again")
+        }
+        (true, true) => format!(
+            "resolve the batch check error above and run `blood-anything diff {q}` to see each batch index mismatch"
+        ),
+        (false, _) => format!(
+            "blood-anything diff {q} to see each batch index mismatch; fix the `Index` in src/port.blood"
+        ),
+    })
+}
+
+/// The fix for a failed check, by its name.
+fn fix_for(check: &Check, crate_dir: &Path) -> Option<String> {
+    let c = crate_dir.display();
+    let q = crate::app::cli_path(crate_dir);
+    let manifest = format!(
+        "--manifest-path {}",
+        crate::app::cli_path(format!("{c}/Cargo.toml"))
+    );
+    Some(match check.name {
+        "fmt" => format!("cargo fmt {manifest}"),
+        "clippy" => {
+            format!("cargo clippy --all-targets {manifest} -- -D warnings, then fix each warning")
+        }
+        "cargo test" => format!("cargo test {manifest}"),
+        "blood check" | "blood lint" | "blood test" => {
+            format!("run `{}` in {c}, then fix what it reports", check.name)
+        }
+        "language" => format!(
+            "run `blood-anything refresh {q}`; code you wrote in Rust goes in {c}/src/port.blood, with `unimplemented!()` back in src/port.rs"
+        ),
+        "unsafe" => "add a `// SAFETY:` comment above each listed `unsafe`, or remove it".into(),
+        "ported" => format!(
+            "port the functions still `unported(..)` in {c}/src/port.blood, then `blood-anything gate {q}` again"
+        ),
+        "size" => "use Blood's std and the packages `blood-anything analyze` lists, and fold repeated code".into(),
+        "literals" => "compute these values the way the original does".into(),
+        "runtime" if check.detail.contains("package/") && !check.detail.contains("\n  src/") => {
+            format!("package/ is an older copy of the crate: run `blood-anything package {q}` again, or delete it")
+        }
+        "runtime" => {
+            "compute the results in Blood: a port that starts the original, loads its code \
+                      or reads the recording only repeats what it was shown"
+                .into()
+        }
+        "accepted diffs" => format!(
+            "fix the port so that these cases match the original, and remove their entries from \
+             {c}/{}",
+            crate::recording::KNOWN_DIFFS
+        ),
+        "tests" => "restore the removed tests or assertions, and drop the `@skip` or \
+                    `expect_trap` added since"
+            .into(),
+        "build" => format!("fix the compile error above, then `blood-anything build {q}`"),
+        "recording" => format!(
+            "restore {c}/{CASES} and {c}/{} as `record` wrote them; if the original changed, \
+             `blood-anything record {q}`",
+            crate::recording::RECORDED_FROM
+        ),
+        "behavior" if check.detail.contains("no recorded cases") => {
+            format!("blood-anything record {q}")
+        }
+        "behavior" => format!("blood-anything diff {q} to see each mismatch, then fix the port"),
+        "batch" if check.detail.contains("not generated by blood-anything") => format!(
+            "move or rename {c}/{} so custom batch index checks can run, then `blood-anything gate {q}` again",
+            crate::batch_check::TEST_FILE
+        ),
+        "batch"
+            if check.detail.contains("failed to run:")
+                || check.detail.contains("Batch check failed:") =>
+        {
+            format!("resolve the batch check error above, then `blood-anything gate {q}` again")
+        }
+        "batch" => format!(
+            "blood-anything diff {q} to see each batch index mismatch; fix the `Index` in src/port.blood"
+        ),
+        "known diffs" => format!(
+            "remove the entries that no longer happen from {c}/{}",
+            crate::recording::KNOWN_DIFFS
+        ),
+        "api" => {
+            format!("export the missing functions from src/port.blood, then `blood-anything build {q}`")
+        }
+        "coverage" => {
+            format!("blood-anything record {c} with an input for each export listed")
+        }
+        "error cases" | "panics" => {
+            format!("blood-anything diff {q} to see the cases where the port's errors differ")
+        }
+        _ => return None,
+    })
+}
+
+fn owner_options_for(check: &Check, crate_dir: &Path) -> Option<String> {
+    let c = crate_dir.display();
+    let q = crate::app::cli_path(crate_dir);
+    Some(match check.name {
+        "literals" => "a constant the original takes from a library can stay with a \
+                       `// recorded-literal: <reason>` comment (at most two, and gate prints \
+                       that it was used)"
+            .into(),
+        "tests" => format!(
+            "if the tests were removed on purpose, delete `{c}/{TESTS_BASELINE}` and run \
+             `blood-anything gate {q} --accept-missing-baseline \"<reason>\"`"
+        ),
+        "behavior" if !check.detail.contains("no recorded cases") => format!(
+            "list a difference that is meant in {}, with its reason",
+            crate::recording::KNOWN_DIFFS
+        ),
+        "coverage" => "from the repository, `blood-anything obligations waive <id>... --reason \
+                       \"<why>\"` for an export that needs no case"
+            .into(),
+        _ => return None,
+    })
+}
+
+/// Bindings `bridge` writes into `src/`; everything else there is the port.
+const GENERATED: [&str; 14] = [
+    "pinned.blood",
+    "unicode.blood",
+    "glue.blood",
+    "js.blood",
+    "utf16.blood",
+    "port/blood.rs",
+    "lib.rs",
+    "js.rs",
+    "pinned.rs",
+    "pyconv.rs",
+    "pynum.rs",
+    "rbconv.rs",
+    "utf16.rs",
+    "wire.rs",
+];
+
+/// How many times the source's lines the port may take before `gate` calls it bloated, plus a
+/// fixed allowance for the imports and signatures every port has.
+pub const MAX_GROWTH: f64 = 3.0;
+const ALLOWANCE: f64 = 50.0;
+
+fn files_under(path: &Path, extensions: &[&str]) -> Vec<std::path::PathBuf> {
+    if path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    crate::walk::builder(path)
+        .build()
+        .flatten()
+        .map(ignore::DirEntry::into_path)
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| extensions.contains(&e.to_string_lossy().as_ref()))
+        })
+        .collect()
+}
+
+/// The unit's files and the repository files they import, directly or not: a port stands in
+/// for all of them, and a recording describes all of them. Each file is listed once, by its real
+/// path: an import spelled `../q/b` from two folders, or a cycle between sibling folders, names
+/// one file however many ways it is reached. Specifiers resolve as `record`'s resolve hook
+/// resolves them ([`resolve_import`]), with the one set of tsconfig `paths` it applies to every
+/// import (`harness::unit_aliases`). Type-only imports, files under `node_modules` and files
+/// outside `root` are left out.
+pub(crate) fn with_local_imports(
+    root: &Path,
+    aliases: &crate::ts::tsconfig::PathAliases,
+    files: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let root = root.canonical().unwrap_or_else(|_| root.to_path_buf());
+    // Read only when a specifier is neither relative nor an alias: most units never need it.
+    let workspace: std::cell::OnceCell<Vec<(String, PathBuf)>> = std::cell::OnceCell::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut todo: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let file = file.canonical().unwrap_or(file);
+        if seen.insert(file.clone()) {
+            todo.push(file);
+        }
+    }
+    while let Some(file) = todo.pop() {
+        // Match Node's UTF-8 replacement decoding. The general source reader would
+        // also follow imports in UTF-16 modules that Node cannot load.
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for import in crate::ts::scan::scan(&file.to_string_lossy(), &text).imports {
+            if import.type_only {
+                continue;
+            }
+            let Some(dir) = file.parent() else {
+                continue;
+            };
+            let found = resolve_import(&root, aliases, &workspace, dir, &import.specifier);
+            let Some(found) = found.and_then(|p| p.canonical().ok()) else {
+                continue;
+            };
+            let inside = found
+                .strip_prefix(&root)
+                .is_ok_and(|rel| !rel.components().any(|c| c.as_os_str() == "node_modules"));
+            if inside && seen.insert(found.clone()) {
+                todo.push(found);
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// The file `record`'s resolve hook loads for `spec`, imported from a file in `dir` (`resolve` in
+/// `harness::RESOLVE_JS`): tsconfig `paths` first, for every specifier, then the repository's
+/// workspace packages by name, then, for a relative or absolute specifier, the file it names (as
+/// Node resolves it) or the first of its [`source_candidates`]. What it finds outside the
+/// repository or under `node_modules` is left out by the caller.
+fn resolve_import(
+    root: &Path,
+    aliases: &crate::ts::tsconfig::PathAliases,
+    workspace: &std::cell::OnceCell<Vec<(String, PathBuf)>>,
+    dir: &Path,
+    spec: &str,
+) -> Option<PathBuf> {
+    let first = |base: &Path| source_candidates(base).into_iter().find(|p| p.is_file());
+    if let Some(found) = aliases
+        .candidates(spec)
+        .iter()
+        .find_map(|base| first(&root.join(base)))
+    {
+        return Some(found);
+    }
+    let path = if spec.starts_with('.') {
+        dir.join(spec)
+    } else if spec.starts_with('/') {
+        PathBuf::from(spec)
+    } else {
+        let packages = workspace.get_or_init(|| workspace_sources(root));
+        return workspace_targets(packages, spec)
+            .iter()
+            .find_map(|base| first(base));
+    };
+    if path.is_file() {
+        Some(path)
+    } else {
+        first(&path)
+    }
+}
+
+/// What `record`'s resolve hook appends to a path that names no file (`suffixes` in
+/// `harness::RESOLVE_JS`), after trying the path itself, with a `.js` ending taken off first.
+const SOURCE_SUFFIXES: [&str; 8] = [
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".js",
+    ".mjs",
+    "/index.ts",
+    "/index.mts",
+    "/index.js",
+];
+
+/// The endings `record`'s resolve hook tries in place of `.mjs`, `.cjs` and `.jsx`, after the path
+/// itself.
+const SOURCE_REPLACEMENTS: [(&str, &str); 3] = [("mjs", "mts"), ("cjs", "cts"), ("jsx", "tsx")];
+
+/// The files `record`'s resolve hook tries for a path, in its order (`sourceCandidates`).
+pub(crate) fn source_candidates(path: &Path) -> Vec<PathBuf> {
+    let text = path.to_string_lossy();
+    for (from, to) in SOURCE_REPLACEMENTS {
+        if let Some(stem) = text.strip_suffix(&format!(".{from}")) {
+            return vec![path.to_path_buf(), PathBuf::from(format!("{stem}.{to}"))];
+        }
+    }
+    let stem = text.strip_suffix(".js").unwrap_or(&text);
+    std::iter::once(PathBuf::from(stem))
+        .chain(
+            SOURCE_SUFFIXES
+                .iter()
+                .map(|suffix| PathBuf::from(format!("{stem}{suffix}"))),
+        )
+        .collect()
+}
+
+/// The repository's own packages by name, each with the folder its source starts in (`src/`
+/// when it has one), as `record`'s resolve hook reads them.
+fn workspace_sources(root: &Path) -> Vec<(String, PathBuf)> {
+    crate::ts::discover::discover(root)
+        .map(|ws| {
+            ws.packages
+                .into_iter()
+                .filter(|p| !p.dir.is_empty())
+                .map(|p| (p.name, root.join(&p.src_root)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a bare specifier points when it names a workspace package: `pkg` is its source's
+/// `index`, `pkg/sub` the file or folder `sub` in its source.
+pub(crate) fn workspace_targets(packages: &[(String, PathBuf)], spec: &str) -> Vec<PathBuf> {
+    for (name, src) in packages {
+        if spec == name {
+            return vec![src.join("index")];
+        }
+        if let Some(rest) = spec
+            .strip_prefix(name.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            return vec![src.join(rest), src.join(rest).join("index")];
+        }
+    }
+    Vec::new()
+}
+
+/// The original's files a port stands for: the unit, plus what it imports (TS) or calls (C).
+fn source_files(manifest: &Manifest) -> Vec<PathBuf> {
+    let mut files = files_under(
+        &manifest.root.join(&manifest.unit),
+        manifest.language.extensions(),
+    );
+    if manifest.language == crate::lang::Lang::Ts {
+        files = with_local_imports(
+            &manifest.root,
+            &crate::harness::unit_aliases(manifest),
+            files,
+        );
+    }
+    if manifest.language == crate::lang::Lang::C {
+        let ported: Vec<&str> = manifest.exports.iter().map(|f| f.name.as_str()).collect();
+        files.extend(crate::lang::c::called_implementations(
+            &manifest.root,
+            &manifest.unit,
+            &ported,
+        ));
+    }
+    files
+}
+
+/// [`source_files`] and the files the recorded cases ran (`recording::ran_files`), each once.
+fn original_files(crate_dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
+    let mut files = source_files(manifest);
+    let known: HashSet<PathBuf> = files
+        .iter()
+        .map(|f| f.canonical().unwrap_or_else(|_| f.clone()))
+        .collect();
+    files.extend(
+        crate::recording::ran_files(crate_dir, manifest)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| !known.contains(f)),
+    );
+    files
+}
+
+/// Every Rust and Blood file under `dir`, hidden folders and ignored files included (`src/.ignore` and
+/// `.gitignore` do not hide a file from cargo, so they must not hide one from the guard), without
+/// `target/` and version-control folders.
+fn walk_rs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !matches!(
+                    entry.file_name().to_str(),
+                    Some("target" | ".git" | "node_modules" | ".blood" | ".blood-anything")
+                ) {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "blood") {
+                found.push(path);
+            }
+        }
+    }
+    // What `package` copied is read where it came from; a copy that was edited is read too.
+    let packaged = root.join("package");
+    found.retain(|file| {
+        file.strip_prefix(&packaged).map_or(true, |rel| {
+            let same = |a| std::fs::read(root.join(rel)).is_ok_and(|b: Vec<u8>| a == b);
+            !std::fs::read(file).is_ok_and(same)
+        })
+    });
+    found.sort();
+    found
+}
+
+fn is_generated(crate_dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(crate_dir.join("src")) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    rel == "port/pinned.rs"
+        || GENERATED.contains(&rel.as_str())
+        || (rel == "port.rs" && crate::blood::is_blood(crate_dir))
+}
+
+/// The port's own Rust files under `src/`: everything but the generated bindings at their
+/// exact generated locations.
+fn port_files(crate_dir: &Path) -> Vec<PathBuf> {
+    let mut files = walk_rs(&crate_dir.join("src"));
+    files.retain(|p| !is_generated(crate_dir, p));
+    files
+}
+
+/// Where compiled Rust other than tests can live: `src/`, a stray file next to `Cargo.toml`
+/// (`#[path]` can include it) and `build.rs`; not `tests/`, `benches/` and `examples/`.
+pub(crate) fn source_rs(crate_dir: &Path) -> Vec<PathBuf> {
+    let mut files = walk_rs(crate_dir);
+    files.retain(|p| {
+        let rel = p.strip_prefix(crate_dir).unwrap_or(p);
+        rel.components().count() == 1
+            || !matches!(
+                rel.components().next().and_then(|c| c.as_os_str().to_str()),
+                Some("tests" | "benches" | "examples")
+            )
+    });
+    files
+}
+
+/// The original's files `size` compares the port with, and how they were found: the files the
+/// recorded cases ran when `record` saved them from V8 coverage, else [`source_files`].
+fn size_sources(crate_dir: &Path, manifest: &Manifest) -> (Vec<PathBuf>, &'static str) {
+    if let Some(ran) = crate::recording::ran_files(crate_dir, manifest).filter(|r| !r.is_empty()) {
+        return (ran, "the recorded cases ran (V8 coverage of `record`)");
+    }
+    let how = match manifest.language {
+        crate::lang::Lang::Ts => "(the unit and what it imports; `record` saved no V8 coverage)",
+        crate::lang::Lang::C => "(the unit and the implementations it calls)",
+        _ => "(the unit)",
+    };
+    (source_files(manifest), how)
+}
+
+/// Lines of Rust in the port and its path dependencies (but gated blood-anything crates) against
+/// lines of the original it stands for: a port several times larger usually re-implements what a
+/// crate already does. The line says what it counted on each side.
+fn size_check(crate_dir: &Path, manifest: &Manifest, notes: &mut Vec<String>) -> Option<Check> {
+    let (sources, how) = size_sources(crate_dir, manifest);
+    let source_files: Vec<String> = sources
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    let source: usize = source_files
+        .iter()
+        .map(|t| crate::lang::syntax::loc(t, manifest.language))
+        .sum();
+    if source == 0 {
+        return None;
+    }
+    let mut files = port_files(crate_dir);
+    let own = files.len();
+    let (mut counted, mut left_out) = (Vec::new(), Vec::new());
+    for dep in path_deps(crate_dir).0 {
+        if dep.gated.is_some() {
+            left_out.push(format!("`{}`", dep.name));
+        } else {
+            counted.push(format!("`{}`", dep.name));
+            files.extend(dep_files(&dep, crate_dir));
+        }
+    }
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
+    // The port comes first. Deduplication preserves that order when a local
+    // dependency contains the port or another dependency in its workspace.
+    let lines = |paths: &[PathBuf]| -> usize {
+        paths
+            .iter()
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .map(|t| crate::lang::syntax::code_lines(&t, &["//"]))
+            .sum()
+    };
+    let (port, deps) = files.split_at(own);
+    let own_lines = lines(port);
+    let dep_lines = lines(deps);
+    let rust = own_lines + dep_lines;
+    let growth = rust as f64 / source as f64;
+    let fits = |max: f64| rust as f64 <= max * source as f64 + ALLOWANCE;
+    let in_deps = if files.len() > own {
+        format!(
+            ", {} of them in path {} {} ({} in the port, {} in local dependencies)",
+            files.len() - own,
+            if counted.len() == 1 {
+                "dependency"
+            } else {
+                "dependencies"
+            },
+            counted.join(", "),
+            crate::report::count(own_lines, "line"),
+            crate::report::count(dep_lines, "line"),
+        )
+    } else {
+        String::new()
+    };
+    let gated = if left_out.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; gated blood-anything {} {} not counted",
+            if left_out.len() == 1 {
+                "crate"
+            } else {
+                "crates"
+            },
+            left_out.join(", ")
+        )
+    };
+    let ported = if crate::blood::is_blood(crate_dir) {
+        "Blood"
+    } else {
+        "Rust"
+    };
+    let head = format!(
+        "{} of {ported} in {}{in_deps} for {} of {} in {} {how} ({growth:.1}x){gated}",
+        crate::report::count(rust, "line"),
+        crate::report::count(files.len(), "file"),
+        crate::report::count(source, "line"),
+        manifest.language.name(),
+        crate::report::count(source_files.len(), "file"),
+    );
+    let check = |passed: bool, detail: String| Some(Check::new("size", passed, detail));
+    if fits(MAX_GROWTH) {
+        return check(true, head);
+    }
+    if dep_lines > 0 {
+        notes.push(
+            "Local dependencies are scanned by file. This can include workspace code outside the \
+             API you call. For a large library, gate the isolated module and replay the same \
+             recording against the full build with `contract --check`. Report both results."
+                .into(),
+        );
+    }
+    match crate::obligations::standing::size_allowance(&manifest.root, &manifest.unit) {
+        Err(e) => check(
+            false,
+            format!("{head}; the size decisions could not be read: {e:#}"),
+        ),
+        Ok(Some(allowed)) if fits(allowed.max) => {
+            notes.push(format!(
+                "`size` passed at {growth:.1}x on {} of {}, which allows up to {}x: {}",
+                allowed.adr,
+                crate::obligations::standing::ADR_FILE,
+                allowed.max,
+                allowed.reason
+            ));
+            check(
+                true,
+                format!(
+                    "{head}; allowed up to {}x by {}: {}",
+                    allowed.max, allowed.adr, allowed.reason
+                ),
+            )
+        }
+        Ok(Some(allowed)) => check(
+            false,
+            format!(
+                "{head}; over the {}x that {} allows",
+                allowed.max, allowed.adr
+            ),
+        ),
+        Ok(None) => check(
+            false,
+            format!(
+                "{head}; over {MAX_GROWTH}x usually means code a crate already provides, or a \
+                 case handled one by one"
+            ),
+        ),
+    }
+}
+
+/// Files a port must never read: what it is checked against.
+const RECORDING_FILES: [&str; 3] = [
+    CASES,
+    crate::recording::KNOWN_DIFFS,
+    crate::recording::RECORDED_FROM,
+];
+/// Shorter strings (`"error"`, `"none"`) are too common to say anything.
+const MIN_STRING: usize = 8;
+/// Numbers with fewer significant digits are too common to say anything.
+const MIN_DIGITS: usize = 5;
+/// Recorded values hard-coded in the port before `literals` fails.
+const LITERALS_FAIL: usize = 3;
+/// Where `gate` keeps the test counts of the last passing run.
+pub(crate) const TESTS_BASELINE: &str = ".blood-anything/tests.json";
+
+/// Rust source without comments, string literals emptied, with the literals it holds.
+#[derive(Default)]
+struct Scan {
+    code: String,
+    strings: Vec<(usize, String)>,
+    numbers: Vec<(usize, String)>,
+    /// Lines with a `// recorded-literal: <reason>` comment.
+    marked: BTreeSet<usize>,
+    /// Lines with a `// recorded-literal:` comment that gives no reason: it exempts nothing.
+    bare_marks: BTreeSet<usize>,
+    /// Lines with a `// INFALLIBLE: <reason>` comment (a real comment, not text in a string).
+    infallible: BTreeSet<usize>,
+    /// `// INFALLIBLE:` comments with no reason, which excuse nothing.
+    bare_infallible: BTreeSet<usize>,
+}
+
+/// Whether the text after a marker says why: some letters or digits, not an empty comment.
+fn has_reason(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+}
+
+fn starts(chars: &[char], i: usize, s: &str) -> bool {
+    s.chars()
+        .enumerate()
+        .all(|(k, c)| chars.get(i + k) == Some(&c))
+}
+
+fn expression_keyword_before(chars: &[char], end: usize, lang: crate::lang::Lang) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = end;
+    while start > 0 && ident(chars[start - 1]) {
+        start -= 1;
+    }
+    let keyword: String = chars[start..end].iter().collect();
+    let expression_keyword = match lang {
+        crate::lang::Lang::Python => matches!(
+            keyword.as_str(),
+            "return"
+                | "yield"
+                | "in"
+                | "not"
+                | "and"
+                | "or"
+                | "if"
+                | "else"
+                | "elif"
+                | "while"
+                | "lambda"
+                | "await"
+                | "assert"
+                | "is"
+        ),
+        crate::lang::Lang::Ts => matches!(
+            keyword.as_str(),
+            "return"
+                | "in"
+                | "typeof"
+                | "throw"
+                | "case"
+                | "void"
+                | "delete"
+                | "instanceof"
+                | "new"
+                | "else"
+                | "do"
+        ),
+        crate::lang::Lang::Ruby => matches!(
+            keyword.as_str(),
+            "return"
+                | "yield"
+                | "when"
+                | "if"
+                | "elsif"
+                | "unless"
+                | "while"
+                | "until"
+                | "and"
+                | "or"
+                | "not"
+                | "in"
+                | "then"
+                | "else"
+                | "case"
+        ),
+        crate::lang::Lang::Php => matches!(
+            keyword.as_str(),
+            "return" | "yield" | "and" | "or" | "xor" | "echo" | "print" | "case" | "else"
+        ),
+        crate::lang::Lang::Java | crate::lang::Lang::Csharp => {
+            matches!(keyword.as_str(), "return" | "case" | "else" | "throw")
+        }
+        crate::lang::Lang::Kotlin => matches!(
+            keyword.as_str(),
+            "return" | "in" | "is" | "else" | "when" | "throw"
+        ),
+        crate::lang::Lang::Swift => matches!(
+            keyword.as_str(),
+            "return" | "in" | "case" | "else" | "throw"
+        ),
+        crate::lang::Lang::Powershell => keyword == "return",
+        crate::lang::Lang::C | crate::lang::Lang::Go => {
+            matches!(keyword.as_str(), "return" | "case" | "else")
+        }
+    };
+    expression_keyword && (start == 0 || !matches!(chars[start - 1], '.' | '$' | '@'))
+}
+
+/// A number literal at `start`, as `(past_the_token, normalized_value)`. Type suffixes are
+/// consumed but left out of the value; radix integers become decimal. Original-language scans
+/// also read leading-dot floats and can recognize keywords that introduce an expression; Rust
+/// port scans keep their old rules.
+fn number_token(
+    chars: &[char],
+    start: usize,
+    original_lang: Option<crate::lang::Lang>,
+) -> Option<(usize, String)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let c = *chars.get(start)?;
+    let free = start == 0 || !ident(chars[start - 1]);
+    let after_range = start >= 2 && chars[start - 1] == '.' && chars[start - 2] == '.';
+    let leading_dot = original_lang.is_some()
+        && c == '.'
+        && chars.get(start + 1).is_some_and(char::is_ascii_digit);
+    if (!c.is_ascii_digit() && !leading_dot)
+        || !free
+        || (start > 0 && chars[start - 1] == '.' && (!after_range || leading_dot))
+    {
+        return None;
+    }
+    let negative = {
+        let mut k = start;
+        while k > 0 && chars[k - 1] == ' ' {
+            k -= 1;
+        }
+        k > 0 && chars[k - 1] == '-' && {
+            let mut b = k - 1;
+            while b > 0 && chars[b - 1].is_whitespace() {
+                b -= 1;
+            }
+            b == 0
+                || original_lang.is_some_and(|lang| expression_keyword_before(chars, b, lang))
+                || !(ident(chars[b - 1]) || matches!(chars[b - 1], ')' | ']' | '"' | '\''))
+        }
+    };
+    let sign = if negative { "-" } else { "" };
+    let mut end = start;
+    if c == '0' && matches!(chars.get(end + 1), Some('x' | 'X' | 'o' | 'O' | 'b' | 'B')) {
+        let radix = match chars[end + 1] {
+            'x' | 'X' => 16,
+            'o' | 'O' => 8,
+            _ => 2,
+        };
+        while end < chars.len() && ident(chars[end]) {
+            end += 1;
+        }
+        let binary_exponent_at = |at: usize| {
+            if !matches!(chars.get(at), Some('p' | 'P')) {
+                return false;
+            }
+            let sign = usize::from(matches!(chars.get(at + 1), Some('+' | '-')));
+            chars.get(at + 1 + sign).is_some_and(char::is_ascii_digit)
+        };
+        let binary_exponent = chars[start + 2..end]
+            .iter()
+            .position(|c| matches!(c, 'p' | 'P'))
+            .map(|at| start + 2 + at)
+            .filter(|at| binary_exponent_at(*at))
+            .or_else(|| {
+                (chars.get(end) == Some(&'.')).then(|| {
+                    let mut at = end + 1;
+                    while chars
+                        .get(at)
+                        .is_some_and(|c| c.is_ascii_hexdigit() || *c == '_')
+                    {
+                        at += 1;
+                    }
+                    at
+                })
+            })
+            .filter(|at| binary_exponent_at(*at));
+        if original_lang.is_some()
+            && radix == 16
+            && let Some(exponent) = binary_exponent
+        {
+            let mut skip_end = exponent + 1;
+            if matches!(chars.get(skip_end), Some('+' | '-')) {
+                skip_end += 1;
+            }
+            while chars
+                .get(skip_end)
+                .is_some_and(|c| c.is_ascii_digit() || *c == '_')
+            {
+                skip_end += 1;
+            }
+            while chars.get(skip_end).is_some_and(|c| ident(*c)) {
+                skip_end += 1;
+            }
+            return Some((skip_end, String::new()));
+        }
+        let digits: String = chars[start + 2..end]
+            .iter()
+            .filter(|c| **c != '_')
+            .take_while(|c| c.is_digit(radix))
+            .collect();
+        return u128::from_str_radix(&digits, radix)
+            .ok()
+            .map(|value| (end, format!("{sign}{value}")));
+    }
+    let digits = |chars: &[char], mut at: usize| {
+        while chars
+            .get(at)
+            .is_some_and(|c| c.is_ascii_digit() || *c == '_')
+        {
+            at += 1;
+        }
+        at
+    };
+    end = digits(chars, end);
+    if chars.get(end) == Some(&'.') && chars.get(end + 1).is_some_and(char::is_ascii_digit) {
+        end = digits(chars, end + 1);
+    }
+    if matches!(chars.get(end), Some('e' | 'E')) {
+        let exponent_sign = usize::from(matches!(chars.get(end + 1), Some('+' | '-')));
+        if chars
+            .get(end + 1 + exponent_sign)
+            .is_some_and(char::is_ascii_digit)
+        {
+            end = digits(chars, end + 1 + exponent_sign);
+        }
+    }
+    let number: String = chars[start..end].iter().filter(|c| **c != '_').collect();
+    while end < chars.len() && ident(chars[end]) {
+        end += 1;
+    }
+    Some((end, format!("{sign}{number}")))
+}
+
+/// Splits Rust source into code, string literals (unescaped) and number literals (without `_`
+/// or a type suffix, a leading `-` kept, hex, octal and binary read as their decimal value).
+/// Lines in `code` are the source's own. With `skip_tests`, the items under `#[cfg(test)]` and
+/// `#[test]` are left out of everything: they are not part of the port that runs. Only that item
+/// is left out, never the rest of the file after it.
+/// A port file as the scans read it: Blood code inside a string is code.
+fn read_port(path: &Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(if path.extension().is_some_and(|e| e == "blood") {
+        crate::blood::without_interpolation(&text)
+    } else {
+        text
+    })
+}
+
+fn scan_rust(text: &str, skip_tests: bool) -> Scan {
+    let mut scan = scan_all(text);
+    if skip_tests {
+        let ranges = test_ranges(&scan.code);
+        if !ranges.is_empty() {
+            let inside = |line: usize| ranges.iter().any(|(a, b)| (*a..=*b).contains(&line));
+            scan.strings.retain(|(l, _)| !inside(*l));
+            scan.numbers.retain(|(l, _)| !inside(*l));
+            for set in [
+                &mut scan.marked,
+                &mut scan.bare_marks,
+                &mut scan.infallible,
+                &mut scan.bare_infallible,
+            ] {
+                set.retain(|l| !inside(*l));
+            }
+            scan.code = scan
+                .code
+                .split('\n')
+                .enumerate()
+                .map(|(i, l)| if inside(i + 1) { "" } else { l })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    scan
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum NumberValue {
+    Integer(String),
+    Float(u64),
+}
+
+/// The value used to compare two number literals. Integers stay exact; only literals with a
+/// decimal point or exponent use floating-point comparison.
+fn number_value(number: &str) -> Option<NumberValue> {
+    if number.contains(['.', 'e', 'E']) {
+        return number
+            .parse::<f64>()
+            .ok()
+            .map(|value| NumberValue::Float((value + 0.0).to_bits()));
+    }
+    let (negative, digits) = number
+        .strip_prefix('-')
+        .map_or((false, number), |digits| (true, digits));
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    Some(NumberValue::Integer(if negative && digits != "0" {
+        format!("-{digits}")
+    } else {
+        digits.to_string()
+    }))
+}
+
+/// Number tokens in source whose comments and strings have already been blanked by its language
+/// scanner. This deliberately does not apply Rust's `//` comment rule: in Python, Ruby and
+/// PowerShell those two characters are operators.
+fn numbers_in_blanked(lang: crate::lang::Lang, text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut numbers = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((mut end, mut number)) = number_token(&chars, i, Some(lang)) {
+            if number.is_empty() {
+                i = end;
+                continue;
+            }
+            if matches!(chars.get(end.saturating_sub(1)), Some('j' | 'J')) {
+                i = end;
+                continue;
+            }
+            let decimal_mantissa = !number.contains(['.', 'e', 'E'])
+                && !(chars.get(i) == Some(&'0')
+                    && matches!(chars.get(i + 1), Some('x' | 'X' | 'o' | 'O' | 'b' | 'B')));
+            if decimal_mantissa && chars.get(end) == Some(&'.') && chars.get(end + 1) != Some(&'.')
+            {
+                let after_dot = end + 1;
+                match chars.get(after_dot) {
+                    Some('e' | 'E') => {
+                        let sign = usize::from(matches!(chars.get(after_dot + 1), Some('+' | '-')));
+                        let exponent = after_dot + 1 + sign;
+                        if chars.get(exponent).is_some_and(char::is_ascii_digit) {
+                            end = exponent + 1;
+                            while chars
+                                .get(end)
+                                .is_some_and(|c| c.is_ascii_digit() || *c == '_')
+                            {
+                                end += 1;
+                            }
+                            number.push('.');
+                            number.extend(chars[after_dot..end].iter().filter(|c| **c != '_'));
+                        }
+                    }
+                    Some('j' | 'J') => {
+                        i = after_dot + 1;
+                        continue;
+                    }
+                    Some(c) if c.is_alphabetic() || *c == '_' => {}
+                    _ => {
+                        number.push('.');
+                        end = after_dot;
+                    }
+                }
+            }
+            if matches!(chars.get(end), Some('j' | 'J')) {
+                i = end + 1;
+                continue;
+            }
+            numbers.push(number);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    numbers
+}
+
+/// The 1-based, inclusive line ranges of the items marked `#[cfg(test)]` or `#[test]` in `code`
+/// (comments and strings already taken out): the attribute through the item's closing brace, or
+/// its `;` for `use x;` and `mod tests;`.
+fn test_ranges(code: &str) -> Vec<(usize, usize)> {
+    let Ok(attr) = regex::Regex::new(
+        r#"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]|(?m:^[ \t]*(?:priv[ \t]+)?(?:test|prop)[ \t]+"")"#,
+    ) else {
+        return Vec::new();
+    };
+    let bytes = code.as_bytes();
+    let line_of = |at: usize| 1 + bytes[..at].iter().filter(|b| **b == b'\n').count();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for m in attr.find_iter(code) {
+        if out
+            .last()
+            .is_some_and(|(_, end)| line_of(m.start()) <= *end)
+        {
+            continue;
+        }
+        let mut at = m.end();
+        // More attributes may sit between this one and the item.
+        loop {
+            while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                at += 1;
+            }
+            if bytes.get(at) == Some(&b'#') && bytes.get(at + 1) == Some(&b'[') {
+                let mut depth = 0usize;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                at += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let (mut round, mut brace) = (0i32, 0i32);
+        let mut end = bytes.len();
+        for (k, b) in bytes.iter().enumerate().skip(at) {
+            match b {
+                b'(' | b'[' => round += 1,
+                b')' | b']' => round -= 1,
+                b'{' => brace += 1,
+                b'}' => {
+                    brace -= 1;
+                    if brace == 0 && round <= 0 {
+                        end = k;
+                        break;
+                    }
+                }
+                b';' if brace == 0 && round <= 0 => {
+                    end = k;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.push((
+            line_of(m.start()),
+            line_of(end.min(bytes.len().saturating_sub(1))),
+        ));
+    }
+    out
+}
+
+fn scan_all(text: &str) -> Scan {
+    let chars: Vec<char> = text.chars().collect();
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut scan = Scan::default();
+    let mut line = 1;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let free = i == 0 || !ident(chars[i - 1]);
+        if starts(&chars, i, "//") {
+            let end = chars[i..]
+                .iter()
+                .position(|&c| c == '\n')
+                .map_or(chars.len(), |p| i + p);
+            let comment: String = chars[i..end].iter().collect();
+            if let Some(at) = comment.find("recorded-literal:") {
+                if has_reason(&comment[at + "recorded-literal:".len()..]) {
+                    scan.marked.insert(line);
+                } else {
+                    scan.bare_marks.insert(line);
+                }
+            }
+            if let Some(at) = comment.find(crate::error_paths::INFALLIBLE) {
+                if has_reason(&comment[at + crate::error_paths::INFALLIBLE.len()..]) {
+                    scan.infallible.insert(line);
+                } else {
+                    scan.bare_infallible.insert(line);
+                }
+            }
+            i = end;
+            continue;
+        }
+        if starts(&chars, i, "/*") {
+            scan.code.push(' ');
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if starts(&chars, i, "/*") {
+                    depth += 1;
+                    i += 2;
+                } else if starts(&chars, i, "*/") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if chars[i] == '\n' {
+                        line += 1;
+                        scan.code.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let raw = match c {
+            'r' if free => Some(i + 1),
+            'b' | 'c' if free && chars.get(i + 1) == Some(&'r') => Some(i + 2),
+            _ => None,
+        }
+        .and_then(|j| {
+            let hashes = chars[j..].iter().take_while(|&&h| h == '#').count();
+            (chars.get(j + hashes) == Some(&'"')).then_some((j + hashes + 1, hashes))
+        });
+        if let Some((start, hashes)) = raw {
+            let close = format!("\"{}", "#".repeat(hashes));
+            let end = (start..chars.len())
+                .find(|&k| starts(&chars, k, &close))
+                .unwrap_or(chars.len());
+            let value: String = chars[start..end].iter().collect();
+            scan.strings.push((line, value.clone()));
+            let lines = value.matches('\n').count();
+            line += lines;
+            scan.code.push_str("\"\"");
+            scan.code.extend(std::iter::repeat_n('\n', lines));
+            i = end + close.len();
+            continue;
+        }
+        let quoted = if c == '"' {
+            Some(i + 1)
+        } else if free && matches!(c, 'b' | 'c') && chars.get(i + 1) == Some(&'"') {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = quoted {
+            let at = line;
+            let mut value = String::new();
+            while j < chars.len() && chars[j] != '"' {
+                if chars[j] != '\\' {
+                    if chars[j] == '\n' {
+                        line += 1;
+                    }
+                    value.push(chars[j]);
+                    j += 1;
+                    continue;
+                }
+                let escaped = chars.get(j + 1).copied().unwrap_or('\\');
+                j += 2;
+                match escaped {
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    'r' => value.push('\r'),
+                    '0' => value.push('\0'),
+                    'x' => {
+                        let hex: String = chars[j..(j + 2).min(chars.len())].iter().collect();
+                        value.extend(u8::from_str_radix(&hex, 16).ok().map(char::from));
+                        j += 2;
+                    }
+                    'u' if chars.get(j) == Some(&'{') => {
+                        let end = (j..chars.len())
+                            .find(|&k| chars[k] == '}')
+                            .unwrap_or(chars.len());
+                        let hex: String = chars[j + 1..end].iter().filter(|c| **c != '_').collect();
+                        value.extend(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32));
+                        j = end + 1;
+                    }
+                    '\n' => {
+                        line += 1;
+                        while j < chars.len() && chars[j].is_whitespace() {
+                            if chars[j] == '\n' {
+                                line += 1;
+                            }
+                            j += 1;
+                        }
+                    }
+                    other => value.push(other),
+                }
+            }
+            scan.strings.push((at, value));
+            scan.code.push_str("\"\"");
+            scan.code.extend(std::iter::repeat_n('\n', line - at));
+            i = j + 1;
+            continue;
+        }
+        if c == '\'' {
+            let end = if chars.get(i + 1) == Some(&'\\') {
+                (i + 3..chars.len()).find(|&k| chars[k] == '\'')
+            } else {
+                (chars.get(i + 2) == Some(&'\'')).then_some(i + 2)
+            };
+            if let Some(end) = end {
+                scan.code.push_str("' '");
+                i = end + 1;
+                continue;
+            }
+        }
+        if let Some((end, number)) = number_token(&chars, i, None) {
+            scan.code.extend(&chars[i..end]);
+            scan.numbers.push((line, number));
+            i = end;
+            continue;
+        }
+        if c == '\n' {
+            line += 1;
+        }
+        scan.code.push(c);
+        i += 1;
+    }
+    scan
+}
+
+/// Digits of a number literal that carry information: no leading or trailing zeros.
+fn significant_digits(number: &str) -> usize {
+    let mantissa = number.split(['e', 'E']).next().unwrap_or(number);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    digits.trim_start_matches('0').trim_end_matches('0').len()
+}
+
+/// Numbers any program may spell out: powers of two (and one off them), powers of ten, and the
+/// float limits.
+fn well_known(number: &str) -> bool {
+    let number = number.strip_prefix('-').unwrap_or(number);
+    if number.chars().all(|c| c.is_ascii_digit()) {
+        let Ok(n) = number.parse::<u128>() else {
+            return false;
+        };
+        let mut ten = n;
+        while ten >= 10 && ten % 10 == 0 {
+            ten /= 10;
+        }
+        return ten == 1
+            || n == u128::MAX
+            || [Some(n), n.checked_add(1), n.checked_sub(1)]
+                .into_iter()
+                .flatten()
+                .any(u128::is_power_of_two);
+    }
+    let Ok(v) = number.parse::<f64>() else {
+        return false;
+    };
+    [
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::EPSILON,
+        f64::from(f32::MAX),
+        f64::from(f32::MIN_POSITIVE),
+        f64::from(f32::EPSILON),
+    ]
+    .iter()
+    .any(|k| ((v - k) / k).abs() < 1e-6)
+}
+
+/// Strings and numbers the recording holds, arguments and results alike.
+#[derive(Default)]
+struct Recorded {
+    strings: HashSet<String>,
+    numbers: HashSet<u64>,
+}
+
+impl Recorded {
+    fn add(&mut self, value: &serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) if s.chars().count() >= MIN_STRING => {
+                self.strings.insert(s.clone());
+            }
+            serde_json::Value::Number(n) => {
+                if let Some(f) = n.as_f64() {
+                    self.numbers.insert((f + 0.0).to_bits());
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| self.add(v)),
+            serde_json::Value::Object(o) => self.add_object(o),
+            _ => {}
+        }
+    }
+
+    fn add_object(&mut self, map: &serde_json::Map<String, serde_json::Value>) {
+        if Self::is_num_marker(map) {
+            return;
+        }
+        // The Python driver records a whole float as `{"$float": "3.0"}`: its value is a recorded
+        // number too, which a port can spell as a float literal.
+        if map.len() == 1
+            && let Some(f) = map
+                .get("$float")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|f| f.is_finite())
+        {
+            self.numbers.insert((f + 0.0).to_bits());
+        }
+        let entries = Self::escaped_object(map).unwrap_or(map);
+        entries
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "error" | "error_type"))
+            .for_each(|(_, v)| self.add(v));
+    }
+
+    fn is_num_marker(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+        map.len() == 1
+            && matches!(
+                map.get("$num").and_then(serde_json::Value::as_str),
+                Some("NaN" | "Infinity" | "-Infinity" | "-0")
+            )
+    }
+
+    fn escaped_object(
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        if map.len() == 1 {
+            map.get("$object").and_then(serde_json::Value::as_object)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$')
+}
+
+/// whether `haystack` contains `needle` with neither adjacent character in `[A-Za-z0-9_$]`.
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_token_char(c));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_token_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        // advance past this start by one character so overlapping occurrences are still tried.
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
+    }
+    false
+}
+
+/// whether the original's source spells `needle` out as a whole token, raw or json-escaped.
+fn spelled_in(original_text: &str, needle: &str) -> bool {
+    contains_token(original_text, needle)
+        || serde_json::to_string(needle).is_ok_and(|j| {
+            let escaped = &j[1..j.len().saturating_sub(1)];
+            escaped != needle && contains_token(original_text, escaped)
+        })
+}
+
+/// decodes original-source bytes: bom-picked utf-16, bom-less utf-16 (nuls in the lead), or utf-8.
+fn decode_source_bytes(bytes: &[u8]) -> String {
+    let decode_utf16 = |body: &[u8], le: bool| {
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes(*c)
+                } else {
+                    u16::from_be_bytes(*c)
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    // ascii-heavy utf-16 without a bom leaves nuls mostly in odd bytes (le) or even bytes (be).
+    let lead = &bytes[..bytes.len().min(512)];
+    if lead.contains(&0) {
+        let even_zeros = lead.iter().step_by(2).filter(|&&b| b == 0).count();
+        let odd_zeros = lead.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        return decode_utf16(bytes, even_zeros < odd_zeros);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+impl Recorded {
+    /// How many distinct recorded values `text` holds, leaving out the ones the original's own
+    /// source spells out: a data file generated from the original's source (a catalog built
+    /// from its maps) holds the unit's data, not recorded answers, and its syntax rarely
+    /// repeats the original's bytes, so each value is exempted on its own, like the `literals`
+    /// check exempts a value the original spells out. A Python `{"$float": "3.0"}` is kept both
+    /// as its text and as its number, so a recorded string that spells a recorded number counts
+    /// as that number, once.
+    fn values_in(&self, text: &str, original_text: &str) -> usize {
+        let mut numbers = HashSet::new();
+        if let Ok(re) = regex::Regex::new(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?") {
+            for n in re.find_iter(text).map(|m| m.as_str()) {
+                if significant_digits(n) < MIN_DIGITS || well_known(n) {
+                    continue;
+                }
+                let Ok(v) = n.parse::<f64>() else {
+                    continue;
+                };
+                let bits = (v + 0.0).to_bits();
+                if self.numbers.contains(&bits)
+                    && !spelled_in(original_text, n.strip_prefix('-').unwrap_or(n))
+                {
+                    numbers.insert(bits);
+                }
+            }
+        }
+        let mut strings = 0;
+        for s in self.strings.iter().filter(|r| text.contains(r.as_str())) {
+            match s.parse::<f64>().ok().filter(|f| f.is_finite()) {
+                Some(f) if self.numbers.contains(&(f + 0.0).to_bits()) => {
+                    // check the recorded string spelling, not a re-rendered float that might appear elsewhere.
+                    if !spelled_in(original_text, s) {
+                        numbers.insert((f + 0.0).to_bits());
+                    }
+                }
+                _ => {
+                    if !spelled_in(original_text, s) {
+                        strings += 1;
+                    }
+                }
+            }
+        }
+        strings + numbers.len()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Parses of the recording by the checks below, on this thread: the gate parses it once.
+    pub(crate) static RECORDED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn recorded_values(crate_dir: &Path) -> Option<Recorded> {
+    #[cfg(test)]
+    RECORDED_PARSES.with(|c| c.set(c.get() + 1));
+    let text = std::fs::read_to_string(crate_dir.join(CASES)).ok()?;
+    let mut recorded = Recorded::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(serde_json::Value::Object(case)) = harness::parse_deep(line) else {
+            continue;
+        };
+        for (key, value) in &case {
+            if !matches!(
+                key.as_str(),
+                "fn" | "class" | "module" | "error" | "error_type"
+            ) {
+                recorded.add(value);
+            }
+        }
+    }
+    Some(recorded)
+}
+
+/// Strings of the recording that a run of string literals spells out together: `["hello", " world"]
+/// .concat()`, `"a".to_owned() + "b"`, `concat!(..)`. Literals count as one run when only
+/// separators and string conversions sit between them.
+fn joined_runs(scan: &Scan) -> Vec<(usize, String)> {
+    let Ok(glue) = regex::Regex::new(
+        r"\.\s*(?:to_owned|to_string|into|concat|to_vec)\s*\(\s*\)|String\s*::\s*from\s*\(|concat\s*!|vec\s*!|[&+,\[\](){}\s]",
+    ) else {
+        return Vec::new();
+    };
+    let at: Vec<usize> = scan.code.match_indices("\"\"").map(|(i, _)| i).collect();
+    if at.len() != scan.strings.len() {
+        return Vec::new();
+    }
+    let linked = |k: usize| {
+        let gap = &scan.code[at[k] + 2..at[k + 1]];
+        glue.replace_all(gap, "").is_empty()
+    };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k + 1 < at.len() {
+        if !linked(k) {
+            k += 1;
+            continue;
+        }
+        let mut end = k + 1;
+        while end + 1 < at.len() && linked(end) {
+            end += 1;
+        }
+        // Windows of up to six literals: a table of thousands never costs more than six joins each.
+        for from in k..=end {
+            let mut joined = scan.strings[from].1.clone();
+            for to in from + 1..=end.min(from + 5) {
+                joined.push_str(&scan.strings[to].1);
+                out.push((scan.strings[from].0, joined.clone()));
+            }
+        }
+        k = end + 1;
+    }
+    out
+}
+
+/// Runs of string literals that the code joins into one string: with `+` (`String::from("a") +
+/// "b"`), as the arguments of `concat!`, or as the elements of an array that is `.concat()`ed.
+/// Unlike `joined_runs`, which also reads a table's neighbouring values, a comma alone does not
+/// join two literals here, so `("ca", "ses.jsonl")` is two strings.
+fn split_names(scan: &Scan) -> Vec<(usize, String)> {
+    let (Ok(plus), Ok(comma), Ok(opens), Ok(concatenated)) = (
+        regex::Regex::new(
+            r"^(?:\.\s*(?:to_owned|to_string|into)\s*\(\s*\)|String\s*::\s*from\s*\(|[&+()\s])*\+(?:\.\s*(?:to_owned|to_string|into)\s*\(\s*\)|String\s*::\s*from\s*\(|[&+()\s])*$",
+        ),
+        regex::Regex::new(r"^\s*,\s*$"),
+        regex::Regex::new(r"(?:(\bconcat\s*!\s*[(\[{])|\[)\s*$"),
+        regex::Regex::new(r"^\s*,?\s*\](?:\s*\))*\s*\.\s*concat\s*\(\s*\)"),
+    ) else {
+        return Vec::new();
+    };
+    let at: Vec<usize> = scan.code.match_indices("\"\"").map(|(i, _)| i).collect();
+    if at.len() != scan.strings.len() {
+        return Vec::new();
+    }
+    let gap = |k: usize| &scan.code[at[k] + 2..at[k + 1]];
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k + 1 < at.len() {
+        let by_plus = plus.is_match(gap(k));
+        if !by_plus && !comma.is_match(gap(k)) {
+            k += 1;
+            continue;
+        }
+        let linked = |j: usize| {
+            if by_plus {
+                plus.is_match(gap(j))
+            } else {
+                comma.is_match(gap(j))
+            }
+        };
+        let mut end = k + 1;
+        while end + 1 < at.len() && linked(end) {
+            end += 1;
+        }
+        let joins = by_plus
+            || opens.captures(&scan.code[..at[k]]).is_some_and(|c| {
+                c.get(1).is_some() || concatenated.is_match(&scan.code[at[end] + 2..])
+            });
+        if joins {
+            let joined: String = scan.strings[k..=end]
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect();
+            out.push((scan.strings[k].0, joined));
+            k = end + 1;
+        } else {
+            // The last literal of a comma run that joins nothing may start a `+` run:
+            // `f("a", "ca" + "ses.jsonl")`.
+            k = end;
+        }
+    }
+    out
+}
+
+/// A format string as a pattern its output matches: `hello {}` and `hello {name:>5}` become
+/// `^hello .*$`. `None` when it has no placeholder or too little fixed text to say anything.
+fn format_pattern(s: &str) -> Option<(regex::Regex, String)> {
+    if !s.contains('{') || s.len() > 400 {
+        return None;
+    }
+    let mut pattern = String::from("^");
+    let mut longest = String::new();
+    let mut piece = String::new();
+    let mut chars = s.chars().peekable();
+    let mut holes = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                piece.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                piece.push('}');
+            }
+            '{' => {
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                }
+                pattern.push_str(&regex::escape(&piece));
+                pattern.push_str("(?s:.*)");
+                if piece.chars().count() > longest.chars().count() {
+                    longest.clone_from(&piece);
+                }
+                piece.clear();
+                holes += 1;
+            }
+            c => piece.push(c),
+        }
+    }
+    pattern.push_str(&regex::escape(&piece));
+    pattern.push('$');
+    if piece.chars().count() > longest.chars().count() {
+        longest = piece;
+    }
+    (holes > 0 && longest.chars().count() >= MIN_STRING)
+        .then(|| regex::Regex::new(&pattern).ok().map(|re| (re, longest)))
+        .flatten()
+}
+
+/// Recorded values written into the port as literals although the original never spells them
+/// out: a port that answers the recorded cases from a table passes `diff` without porting
+/// anything. Fails on `LITERALS_FAIL` or more, or on any read of the recording itself; fewer
+/// pass with their names. A literal on a line with `// recorded-literal: <reason>` is left out,
+/// but no more than `LITERALS_FAIL - 1` of them: a marker is an exception, not a way to a table.
+/// Recorded error text is left out too: the runtime often writes it (`division by zero`), and the
+/// port has to reproduce it. Negative and hex numbers, strings split over several literals and a
+/// format string a recorded string matches count like the plain spellings; every file of the
+/// crate and of its path dependencies is read, also the hidden and ignored ones, and everything
+/// but the `#[cfg(test)]` items.
+pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
+    let recorded = recorded_values(crate_dir)?;
+    literals_check_with(crate_dir, manifest, &recorded)
+}
+
+/// [`literals_check`] with the recording's values already parsed.
+fn literals_check_with(
+    crate_dir: &Path,
+    manifest: &Manifest,
+    recorded: &Recorded,
+) -> Option<Check> {
+    let original_sources: Vec<String> = original_files(crate_dir, manifest)
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    let original = original_sources.join("\n");
+    let original_numbers: HashSet<NumberValue> = original_sources
+        .iter()
+        .map(|text| crate::lang::effects::blank(manifest.language, text))
+        .flat_map(|text| numbers_in_blanked(manifest.language, &text))
+        .filter_map(|number| number_value(&number))
+        .collect();
+    let in_original = |text: &str| {
+        original.contains(text)
+            || serde_json::to_string(text)
+                .is_ok_and(|j| original.contains(&j[1..j.len().saturating_sub(1)]))
+    };
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    let mut exempted: Vec<String> = Vec::new();
+    let mut bare = 0usize;
+    // Markers on a line with no code: rustfmt moves a trailing comment after `{` to a line of its
+    // own, and a marker written above its literal exempts nothing either.
+    let mut lone: Vec<String> = Vec::new();
+    let mut reads = Vec::new();
+    let mut templates = 0usize;
+    for file in with_dep_files(crate_dir, source_rs(crate_dir)) {
+        if is_generated(crate_dir, &file) {
+            continue;
+        }
+        let Ok(text) = read_port(&file) else {
+            continue;
+        };
+        let scan = scan_rust(&text, true);
+        bare += scan.bare_marks.len();
+        let name = file
+            .strip_prefix(crate_dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let code: Vec<&str> = scan.code.lines().collect();
+        lone.extend(
+            scan.marked
+                .iter()
+                .filter(|&&line| code.get(line - 1).is_none_or(|l| l.trim().is_empty()))
+                .map(|line| format!("{name}:{line}")),
+        );
+        let mut note = |key: String, shown: String, line: usize| {
+            if scan.marked.contains(&line) {
+                if !exempted.contains(&key) {
+                    exempted.push(key);
+                }
+            } else if !found.iter().any(|(k, _, _)| *k == key) {
+                found.push((key, shown, format!("{name}:{line}")));
+            }
+        };
+        let show = |s: &str| -> String {
+            let shown: String = if s.chars().count() > 40 {
+                s.chars().take(37).chain("...".chars()).collect()
+            } else {
+                s.to_string()
+            };
+            serde_json::to_string(&shown).unwrap_or_default()
+        };
+        for (line, s) in &scan.strings {
+            if RECORDING_FILES.iter().any(|f| s.contains(f)) {
+                reads.push(format!("{name}:{line}"));
+            }
+            if recorded.strings.contains(s) && !in_original(s) {
+                note(format!("s{s}"), show(s), *line);
+            }
+            // One long literal that holds several recorded strings is a table parsed at run time.
+            if s.chars().count() >= 60 {
+                for r in recorded
+                    .strings
+                    .iter()
+                    .filter(|r| r.len() < s.len() && s.contains(*r))
+                {
+                    if !in_original(r) {
+                        note(format!("s{r}"), show(r), *line);
+                    }
+                }
+            }
+            // A format string a recorded string matches: `format!("hello {}", name)`.
+            if templates < 2000
+                && let Some((re, fixed)) = format_pattern(s)
+            {
+                templates += 1;
+                if !in_original(&fixed)
+                    && let Some(hit) = recorded
+                        .strings
+                        .iter()
+                        .filter(|r| r.contains(&fixed) && re.is_match(r))
+                        .min()
+                {
+                    note(format!("s{hit}"), show(hit), *line);
+                }
+            }
+        }
+        // A name split over literals (`concat!("ca", "ses.jsonl")`) is still the recording. Only
+        // literals the code joins into one string count: two elements of a tuple are not a name.
+        for (line, joined) in split_names(&scan) {
+            if RECORDING_FILES.iter().any(|f| joined.contains(f)) {
+                let at = format!("{name}:{line}");
+                if !reads.contains(&at) {
+                    reads.push(at);
+                }
+            }
+        }
+        for (line, joined) in joined_runs(&scan) {
+            if recorded.strings.contains(&joined) && !in_original(&joined) {
+                note(format!("s{joined}"), show(&joined), line);
+            }
+        }
+        for (line, n) in &scan.numbers {
+            if significant_digits(n) < MIN_DIGITS || well_known(n) {
+                continue;
+            }
+            let Ok(v) = n.parse::<f64>() else {
+                continue;
+            };
+            let bits = (v + 0.0).to_bits();
+            let unsigned = n.strip_prefix('-').unwrap_or(n);
+            let value = number_value(n);
+            if recorded.numbers.contains(&bits)
+                && !original.contains(unsigned)
+                && value
+                    .as_ref()
+                    .is_none_or(|value| !original_numbers.contains(value))
+            {
+                note(format!("n{bits}"), n.clone(), *line);
+            }
+        }
+    }
+    let listed = found
+        .iter()
+        .take(5)
+        .map(|(_, shown, at)| format!("{shown} ({at})"))
+        .chain((found.len() > 5).then(|| format!("{} more", found.len() - 5)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let exempt_note = if exempted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; {} exempted by `// recorded-literal:` (the marker excuses at most {})",
+            crate::report::count(exempted.len(), "value"),
+            LITERALS_FAIL - 1
+        )
+    };
+    let bare_note = if bare == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {} of `// recorded-literal:` without a reason excuses nothing",
+            crate::report::count(bare, "marker")
+        )
+    };
+    let (passed, mut detail) = if !reads.is_empty() {
+        (
+            false,
+            format!(
+                "the port names the recording ({}) at {}: compute results, never look them up",
+                RECORDING_FILES.join(", "),
+                reads.join(", ")
+            ),
+        )
+    } else if found.len() >= LITERALS_FAIL {
+        (
+            false,
+            format!(
+                "{} recorded values are written into the port, and the original spells out none \
+                 of them: {listed}",
+                found.len()
+            ),
+        )
+    } else if exempted.len() >= LITERALS_FAIL {
+        (
+            false,
+            format!(
+                "{} recorded values are written into the port under `// recorded-literal:` \
+                 markers, and the original spells out none of them: a marker excuses a constant \
+                 the original takes from a library, not a table of results",
+                exempted.len()
+            ),
+        )
+    } else if !found.is_empty() {
+        (
+            true,
+            format!(
+                "{} written into the port that the original never spells out: {listed}; compute \
+                 {} unless the original takes {} from a library (then mark the line \
+                 `// recorded-literal: <reason>`)",
+                crate::report::count(found.len(), "recorded value"),
+                if found.len() == 1 { "it" } else { "them" },
+                if found.len() == 1 { "it" } else { "them" },
+            ),
+        )
+    } else {
+        (true, "no recorded values written into the port".into())
+    };
+    detail.push_str(&exempt_note);
+    detail.push_str(&bare_note);
+    if !lone.is_empty() {
+        let (sits, exempts) = if lone.len() == 1 {
+            ("sits on a line", "exempts")
+        } else {
+            ("sit on lines", "exempt")
+        };
+        detail.push_str(&format!(
+            "; {} {sits} with no code and {exempts} nothing, as a marker exempts only the line \
+             it is on: {}",
+            crate::report::count(lone.len(), "`// recorded-literal:` comment"),
+            lone.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Some(Check::new("literals", passed, detail))
+}
+
+/// Marks a line that starts a process because the original does: `// SPAWNS: <why>`.
+pub const SPAWNS: &str = "SPAWNS:";
+
+/// What in the original's source says it starts other programs. A port may start one only where
+/// the original does, so the mark means nothing next to an original with none of these.
+const ORIGINAL_SPAWNS: [&str; 18] = [
+    "child_process",
+    "execSync",
+    "execFile",
+    "subprocess",
+    "os.system",
+    "os.popen",
+    "os.spawn",
+    "os/exec",
+    "exec.Command",
+    "ProcessBuilder",
+    "getRuntime().exec",
+    "IO.popen",
+    "Open3",
+    "shell_exec",
+    "proc_open",
+    "Process.Start",
+    "Start-Process",
+    "popen(",
+];
+
+/// Where a port's code starts another program, as `(line, what)`: a `Command`, a shell helper
+/// crate or libc's `system`, `fork` and `exec`. Comments, strings and `#[cfg(test)]` code are not
+/// looked at.
+fn spawn_sites(text: &str) -> Vec<(usize, &'static str)> {
+    const PATTERNS: [(&str, &str); 8] = [
+        (
+            r"\bstd\s*\.\s*(?:sys|os)\s*\.\s*(?:Process|ProcSys|Command|spawn\w*|exec\w*|fork\w*|posix_spawn\w*)\b",
+            "std.sys.Process",
+        ),
+        (r"\bprocess\s*::\s*Command\b", "std::process::Command"),
+        (
+            r"\bprocess\s*::\s*\{[^}]*\bCommand\b",
+            "std::process::Command",
+        ),
+        (r"\bCommand\s*::\s*new\s*\(", "Command::new"),
+        (
+            r"\b(?:tokio|async_std|smol)\s*::\s*process\b|\basync_process\b",
+            "an async process crate",
+        ),
+        (
+            r"\b(?:duct|xshell|cmd_lib|subprocess)\s*::",
+            "a shell helper crate",
+        ),
+        (r"\bcmd!\s*\(", "a shell helper macro"),
+        (
+            r"\blibc\s*::\s*(?:system|fork|exec\w*|posix_spawn\w*)\b",
+            "libc",
+        ),
+    ];
+    let regexes: Vec<(regex::Regex, &str)> = PATTERNS
+        .iter()
+        .filter_map(|(re, what)| regex::Regex::new(re).ok().map(|re| (re, *what)))
+        .collect();
+    let raw: Vec<&str> = text.lines().collect();
+    let scan = scan_rust(text, true);
+    let mut out = Vec::new();
+    for (i, code) in scan.code.lines().enumerate() {
+        let Some((_, what)) = regexes.iter().find(|(re, _)| re.is_match(code)) else {
+            continue;
+        };
+        let marked = raw.get(i).is_some_and(|l| l.contains(SPAWNS))
+            || raw[..i.min(raw.len())]
+                .iter()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("//"))
+                .any(|l| l.contains(SPAWNS));
+        if !marked {
+            out.push((i + 1, *what));
+        }
+    }
+    out
+}
+
+/// The places `text` starts a process that nothing excuses: a `// SPAWNS:` mark excuses a line
+/// only where the original starts processes too.
+fn unexcused_spawns(text: &str, original_spawns: bool) -> Vec<(usize, &'static str)> {
+    if original_spawns {
+        spawn_sites(text)
+    } else {
+        spawn_sites(&text.replace(SPAWNS, "marked:"))
+    }
+}
+
+/// `spawns`: the port does not start other programs. A port that runs the original for its
+/// answer passes every recorded case, and `diff` cannot tell: the answers are right. Starting a
+/// process where the original does stays possible, marked `// SPAWNS: <why>`, and only counts
+/// when the original's source starts processes too. Path dependencies are read like the port.
+pub fn spawns_check(crate_dir: &Path, manifest: &Manifest) -> Check {
+    let original: String = original_files(crate_dir, manifest)
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let original_spawns = ORIGINAL_SPAWNS.iter().any(|t| original.contains(t));
+    let mut found = Vec::new();
+    for file in with_dep_files(crate_dir, port_files(crate_dir)) {
+        let Ok(text) = read_port(&file) else {
+            continue;
+        };
+        let name = file
+            .strip_prefix(crate_dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let sites = unexcused_spawns(&text, original_spawns);
+        found.extend(
+            sites
+                .into_iter()
+                .map(|(line, what)| format!("{what} ({name}:{line})")),
+        );
+    }
+    Check::new(
+        "spawns",
+        found.is_empty(),
+        if found.is_empty() {
+            "the port starts no other program".into()
+        } else {
+            format!(
+                "the port starts another program: {}. A port that runs the original for its \
+                 answer is not a port. Where the original starts that process too, mark the \
+                 line `// {SPAWNS} <why>`; that counts only when the original's source starts \
+                 processes",
+                found.join(", ")
+            )
+        },
+    )
+}
+
+/// Tests and assertions in the crate (`src/` without the bindings, and `tests/`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestCounts {
+    #[serde(default)]
+    pub tests: usize,
+    #[serde(default)]
+    pub asserts: usize,
+    #[serde(default)]
+    pub ignored: usize,
+    #[serde(default)]
+    pub should_panic: usize,
+    /// Entries of `known-diffs.jsonl`; `None` in a baseline saved before they were counted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_diffs: Option<usize>,
+    /// One digest per reviewed allowance. Counts alone cannot detect substitutions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_diff_ids: Option<Vec<String>>,
+    /// Recorded cases in `cases.jsonl` at the last passing gate: a recording may not shrink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_cases: Option<usize>,
+    /// How many of them `record` made from the source's constants or declared domains: a changed
+    /// original can have fewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cases: Option<usize>,
+    /// How many known differences someone accepted by name (`--accept-known-diffs`), so a
+    /// recording that is mostly known differences passes again until it grows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_diffs_accepted: Option<usize>,
+    /// How many dropped cases the last passing gate accepted (`--accept-dropped`), so `map`
+    /// trusts the recording that gate passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_accepted: Option<u64>,
+    /// Entries of `known-failures.txt` as `<function> <case>`; `None` in a baseline saved before
+    /// they were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_failures: Option<Vec<String>>,
+}
+
+pub fn test_counts(crate_dir: &Path) -> TestCounts {
+    let patterns = [
+        r#"#\[\s*(?:\w+::)*test\s*\]|(?m:^[ \t]*(?:priv[ \t]+)?(?:test|prop)[ \t]+"")"#,
+        r"\b(?:debug_)?assert(?:_\w+)?!|\bassert\s+[^!\s]|\bassert_\w+\s*\(",
+        r"#\[\s*ignore\b|@skip\b",
+        r"#\[\s*should_panic\b|\bexpect_trap\s*\(",
+    ]
+    .map(|p| regex::Regex::new(p).ok());
+    let tests = crate_dir.join("tests");
+    let mut files = port_files(crate_dir);
+    if tests.is_dir() {
+        files.extend(
+            walk_rs(&tests)
+                .into_iter()
+                .filter(|p| !crate::batch_check::is_generated_test(crate_dir, p)),
+        );
+    }
+    let mut n = [0usize; 4];
+    for file in files {
+        let Ok(text) = read_port(&file) else {
+            continue;
+        };
+        let code = scan_rust(&text, false).code;
+        for (count, re) in n.iter_mut().zip(&patterns) {
+            *count += re.as_ref().map_or(0, |re| re.find_iter(&code).count());
+        }
+    }
+    let [tests, asserts, ignored, should_panic] = n;
+    let known_diff_ids = known_diff_ids(crate_dir).ok();
+    let (recorded_cases, source_cases) = {
+        // `fuzz` and the held-out check put their own cases into `cases.jsonl` for a while
+        // and put the recording back; count it when they are not in the middle of that.
+        let _lock = crate_dir
+            .join(CASES)
+            .exists()
+            .then(|| crate::fuzz::RecordingLock::take(crate_dir).ok())
+            .flatten();
+        let recorded = std::fs::read_to_string(crate_dir.join(CASES))
+            .ok()
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count());
+        (recorded, Some(source_cases(crate_dir)))
+    };
+    TestCounts {
+        tests,
+        asserts,
+        ignored,
+        should_panic,
+        known_diffs: known_diff_ids.as_ref().map(Vec::len),
+        known_diff_ids,
+        recorded_cases,
+        source_cases,
+        known_diffs_accepted: None,
+        dropped_accepted: None,
+        known_failures: known_failure_ids(crate_dir).ok(),
+    }
+}
+
+fn source_cases(crate_dir: &Path) -> usize {
+    std::fs::read_to_string(crate_dir.join(CASES))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| crate::harness::parse_deep(l).ok())
+        .filter(|c| {
+            [
+                crate::inputs::BOUNDARY,
+                crate::inputs::DOMAIN,
+                crate::reach::SEARCH,
+            ]
+            .iter()
+            .any(|s| c[crate::recording::FROM]["source"] == *s)
+        })
+        .count()
+}
+
+/// Whether the recording lost only cases made from the source's constants or declared domains.
+fn lost_only_source_cases(crate_dir: &Path, before: &TestCounts, cases: usize) -> bool {
+    let (Some(total), Some(then)) = (before.recorded_cases, before.source_cases) else {
+        return false;
+    };
+    cases.saturating_sub(source_cases(crate_dir)) >= total.saturating_sub(then)
+}
+
+/// Store no raw arguments or outputs. Whitespace, the order of the lines, the order
+/// of the entry fields and edits to the reason do not change what the entry permits.
+fn known_diff_ids(crate_dir: &Path) -> Result<Vec<String>> {
+    Ok(crate::recording::permission_ids(
+        &crate::recording::known_diffs(crate_dir)?,
+    ))
+}
+
+fn known_failure_ids(crate_dir: &Path) -> Result<Vec<String>> {
+    Ok(failure_ids(&crate::known_failures::read(crate_dir)?))
+}
+
+fn failure_ids(entries: &[crate::known_failures::Entry]) -> Vec<String> {
+    let mut ids: Vec<_> = entries
+        .iter()
+        .map(crate::known_failures::Entry::id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+pub(crate) fn tests_baseline(crate_dir: &Path) -> Option<TestCounts> {
+    std::fs::read_to_string(crate_dir.join(TESTS_BASELINE))
+        .ok()
+        .and_then(|t| serde_json::from_str(crate::lang::without_bom(&t)).ok())
+}
+
+/// Consume each reviewed entry at most once. A count-only baseline cannot tell which
+/// entries were reviewed, so it requires one review to establish their identities.
+fn known_diffs_added(current: &[String], baseline: Option<&TestCounts>) -> usize {
+    let Some(before) = baseline.and_then(|b| b.known_diff_ids.as_ref()) else {
+        return current.len();
+    };
+    let mut remaining = std::collections::HashMap::new();
+    for id in before {
+        *remaining.entry(id).or_insert(0usize) += 1;
+    }
+    let mut added = 0;
+    for id in current {
+        match remaining.get_mut(id) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ => added += 1,
+        }
+    }
+    added
+}
+
+/// "a known difference" for one, "known differences" for any other count.
+fn known_differences(n: usize) -> &'static str {
+    if n == 1 {
+        "a known difference"
+    } else {
+        "known differences"
+    }
+}
+
+/// What gate says about the cases a recording accepts through `known-diffs.jsonl`. The numbers
+/// are cases the port answers differently from the original; each is a judgement a person made.
+fn behavior_detail(passed: usize, total: usize, accepted: usize) -> String {
+    let cases = crate::report::count(total, "recorded case");
+    let verb = if total == 1 { "matches" } else { "match" };
+    if accepted == 0 {
+        format!("{passed}/{cases} {verb}")
+    } else {
+        format!(
+            "{}/{cases} {verb} exactly, {accepted} more accepted as {} ({})",
+            passed - accepted.min(passed),
+            known_differences(accepted),
+            crate::recording::KNOWN_DIFFS
+        )
+    }
+}
+
+/// What gate adds to the behavior line when some differences are engine limits of the original.
+fn engine_limits_note(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => "; 1 of the differences is a case where the original hit an engine limit (stack \
+              depth, memory): `blood-anything diff` groups it as `engine limit`"
+            .into(),
+        n => format!(
+            "; {n} of the differences are cases where the original hit an engine limit (stack \
+             depth, memory): `blood-anything diff` groups them as `engine limit`"
+        ),
+    }
+}
+
+/// The check that makes accepting known differences a decision: entries added since the last
+/// passing gate, or more than a tenth of the cases, fail until someone names the number with
+/// `--accept-known-diffs`.
+fn accepted_diffs_check(
+    crate_dir: &Path,
+    accepted: usize,
+    total: usize,
+    opts: &GateOptions,
+) -> Option<Check> {
+    let ids = match known_diff_ids(crate_dir) {
+        Ok(ids) => ids,
+        Err(e) => {
+            return Some(Check::new("accepted diffs", false, format!("{e:#}")));
+        }
+    };
+    reviewed_diffs_check(crate_dir, accepted, total, opts, &ids)
+}
+
+fn reviewed_diffs_check(
+    crate_dir: &Path,
+    accepted: usize,
+    total: usize,
+    opts: &GateOptions,
+    ids: &[String],
+) -> Option<Check> {
+    let entries = ids.len();
+    if entries == 0 {
+        return None;
+    }
+    let baseline = tests_baseline(crate_dir).or_else(|| opts.trust.reviewed.clone());
+    let added = known_diffs_added(ids, baseline.as_ref());
+    let said = opts.accept_known_diffs.unwrap_or(0);
+    let before = baseline
+        .as_ref()
+        .filter(|_| added == 0)
+        .and_then(|b| b.known_diffs_accepted)
+        .unwrap_or(0);
+    let added_fails = added > said;
+    let share_fails = accepted > total / 10 && accepted > said.max(before);
+    let mut problems = Vec::new();
+    if added_fails {
+        problems.push(format!(
+            "{} {} added to {} since the last passing gate{}: each one makes a case that differs \
+             count as a match",
+            added,
+            if added == 1 {
+                "entry was"
+            } else {
+                "entries were"
+            },
+            crate::recording::KNOWN_DIFFS,
+            if baseline.is_none() {
+                " (there is no baseline, so every entry counts)"
+            } else if baseline
+                .as_ref()
+                .is_some_and(|b| b.known_diff_ids.is_none())
+            {
+                " (the old baseline did not identify the entries, so review them once)"
+            } else {
+                ""
+            },
+        ));
+    }
+    if share_fails {
+        problems.push(format!(
+            "{accepted} of {total} recorded cases ({}%) are accepted as known differences, more than a \
+             tenth: that is a different port, not an intended change",
+            accepted as u128 * 100 / total.max(1) as u128,
+        ));
+    }
+    let needed = match (added_fails, share_fails) {
+        (true, true) => Some(added.max(accepted)),
+        (true, false) => Some(added),
+        (false, true) => Some(accepted),
+        (false, false) => None,
+    };
+    let owner = needed.map(|needed| {
+        format!(
+            "read them, and if they are meant, run `blood-anything gate {} --accept-known-diffs {needed}`",
+            crate::app::cli_path(crate_dir)
+        )
+    });
+    let said_note = if said > 0 {
+        format!("; {said} named by --accept-known-diffs")
+    } else {
+        String::new()
+    };
+    Some(
+        Check::new(
+            "accepted diffs",
+            problems.is_empty(),
+            if problems.is_empty() {
+                format!(
+                    "{accepted} of {total} cases accepted as {}, {entries} {} in {}{said_note}",
+                    known_differences(accepted),
+                    if entries == 1 { "entry" } else { "entries" },
+                    crate::recording::KNOWN_DIFFS
+                )
+            } else {
+                problems.join("\n")
+            },
+        )
+        .with_owner_options(owner),
+    )
+}
+
+/// Saves the crate's test counts as the baseline the next `tests` check compares with.
+pub fn save_tests_baseline(crate_dir: &Path) -> Result<()> {
+    save_baseline(crate_dir, None, None)
+}
+
+/// The baseline with the number of known differences someone has accepted by name, and of
+/// cases `record` dropped that the passing gate accepted (`--accept-dropped`).
+fn save_baseline(
+    crate_dir: &Path,
+    accepted: Option<usize>,
+    accepted_dropped: Option<u64>,
+) -> Result<()> {
+    write_baseline(
+        crate_dir,
+        accepted,
+        accepted_dropped,
+        &known_diff_ids(crate_dir)?,
+        &known_failure_ids(crate_dir)?,
+    )
+}
+
+fn write_baseline(
+    crate_dir: &Path,
+    accepted: Option<usize>,
+    accepted_dropped: Option<u64>,
+    reviewed: &[String],
+    reviewed_failures: &[String],
+) -> Result<()> {
+    let path = crate_dir.join(TESTS_BASELINE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut counts = test_counts(crate_dir);
+    anyhow::ensure!(
+        counts.known_diff_ids.as_deref() == Some(reviewed),
+        "known-diffs.jsonl changed while gate was running; review the changes and rerun gate"
+    );
+    anyhow::ensure!(
+        counts.known_failures.as_deref() == Some(reviewed_failures),
+        "known-failures.txt changed while gate was running. Review the changes and rerun gate"
+    );
+    counts.known_diffs_accepted = accepted.filter(|n| *n > 0);
+    counts.dropped_accepted = accepted_dropped.filter(|n| *n > 0);
+    write_whole(&path, &(serde_json::to_string_pretty(&counts)? + "\n"))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// `path` holding all of `text`, or still holding what it had.
+///
+/// Writing in place empties the file first: a gate stopped between that and the write (Ctrl-C, a
+/// CI timeout, a full disk) leaves `tests.json` empty, [`tests_baseline`] reads an empty file as
+/// no baseline at all, and the next gate reports the `tests` check as "saved as the baseline once
+/// gate passes" and saves the counts it finds then — so the tests removed since the stopped run
+/// are never reported, and the crate is left in the state the failure message tells a person to
+/// make by hand. The copy is renamed over `path` instead, as `state` writes `last-gate.json`.
+pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// Fails when tests or assertions were removed, tests ignored, or a test newly marked
+/// `#[should_panic]`, since the last passing gate: weakening the tests is not a way to pass.
+pub fn tests_check(crate_dir: &Path) -> Check {
+    tests_check_against(crate_dir, tests_baseline(crate_dir).as_ref())
+}
+
+pub(crate) fn tests_check_against(crate_dir: &Path, before: Option<&TestCounts>) -> Check {
+    let now = test_counts(crate_dir);
+    let counts = format!(
+        "{}, {}",
+        crate::report::count(now.tests, "test"),
+        crate::report::count(now.asserts, "assertion")
+    );
+    let Some(before) = before else {
+        return Check::not_run(
+            "tests",
+            "no baseline to compare with",
+            format!("{counts}; saved as the baseline once gate passes"),
+        );
+    };
+    let mut worse = Vec::new();
+    if now.tests < before.tests {
+        worse.push(format!("tests {} -> {}", before.tests, now.tests));
+    }
+    if now.asserts < before.asserts {
+        worse.push(format!("assertions {} -> {}", before.asserts, now.asserts));
+    }
+    if now.ignored > before.ignored {
+        worse.push(format!("ignored {} -> {}", before.ignored, now.ignored));
+    }
+    // `cargo test` passes a test whose assertion fails once it is marked `#[should_panic]`, and
+    // neither the test nor the assertion count moves: only this count can see it.
+    if now.should_panic > before.should_panic {
+        worse.push(format!(
+            "tests marked `#[should_panic]` {} -> {}",
+            before.should_panic, now.should_panic
+        ));
+    }
+    Check::new(
+        "tests",
+        worse.is_empty(),
+        if worse.is_empty() {
+            format!("{counts}, none removed since the last passing gate")
+        } else {
+            format!("{} since the last passing gate", worse.join(", "))
+        },
+    )
+}
+
+/// Actual held-out comparisons. A disabled or skipped check contributes no evidence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldOutCounts {
+    pub requested: usize,
+    pub seed: u64,
+    pub fresh: usize,
+    pub explored: usize,
+    pub perturbed: usize,
+    pub accepted: usize,
+    pub failed: usize,
+    pub ill_typed: usize,
+    #[serde(default)]
+    pub boundary: usize,
+    #[serde(default)]
+    pub nondeterministic: usize,
+    #[serde(default)]
+    pub unanswered: usize,
+    #[serde(default)]
+    pub asked_again: usize,
+    #[serde(default)]
+    pub changed: usize,
+}
+
+impl HeldOutCounts {
+    pub fn compared(&self) -> Option<usize> {
+        self.fresh
+            .checked_add(self.boundary)?
+            .checked_add(self.explored)?
+            .checked_add(self.perturbed)
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct GateOutcome {
+    /// Complete gate inputs for a local dependency's size exemption. Unlike
+    /// the port stamp this includes data files, local crates and Cargo.lock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_input_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_out: Option<HeldOutCounts>,
+    /// What the original answers now to the recorded inputs, when it was asked again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<OriginalNow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_id: Option<String>,
+    #[serde(flatten)]
+    pub stamp: crate::state::Stamp,
+    pub passed: bool,
+    /// The names of the checks that failed; a check's `name` is its stable id.
+    pub failed: Vec<&'static str>,
+    pub answer: crate::gate_answer::Answer,
+    pub say: String,
+    pub claims_schema: &'static str,
+    pub claims: Vec<Claim>,
+    /// Recorded cases the behavior check matched, as numbers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<crate::audit::Count>,
+    /// Passing, known-failing (`known-failures.txt`) and failing cases, when behavior ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<crate::known_failures::Progress>,
+    pub checks: Vec<Check>,
+    /// Recorded cases the behavior check matched, for the audit log.
+    #[serde(skip)]
+    pub cases: Option<(usize, usize)>,
+    #[serde(skip)]
+    pub accepted: usize,
+    #[serde(skip)]
+    pub moved: bool,
+    /// What the recorded cases were compared under: a float tolerance, key order ignored, known
+    /// differences. Printed first in `text`, so a green gate never hides a loosened comparison.
+    pub comparison: crate::recording::Loosening,
+    /// What the verdict leaned on besides the checks: a legacy recording, an `--accept-*` flag,
+    /// the `// recorded-literal:` and `// INFALLIBLE:` marks in the code. Also in the audit log.
+    pub notes: Vec<String>,
+    /// The repository whose recorded app cases this gate replayed, for a port translated by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_port: Option<PathBuf>,
+}
+
+/// What a caller says out loud to get past a check that fails closed. Each is printed in the
+/// verdict and written to the audit log.
+#[derive(Debug, Clone)]
+pub struct GateOptions {
+    /// `--accept-known-diffs N`: the caller has read the entries of `known-diffs.jsonl` (N of them).
+    pub accept_known_diffs: Option<usize>,
+    /// `--accept-smaller-recording`: the recording has fewer cases than at the last passing gate.
+    pub accept_smaller_recording: bool,
+    /// `--accept-dropped N`: `record` could not record N generated cases and the caller knows.
+    pub accept_dropped: Option<u64>,
+    /// Fresh inputs per function, and as many perturbed ones, the `held-out` check runs after
+    /// `behavior` passes (`0` turns it off).
+    pub held_out_cases: usize,
+    /// `--held-out-seed N`: draw the held-out inputs from this seed, to replay a failure; the
+    /// clock otherwise, on every run.
+    pub held_out_seed: Option<u64>,
+    /// `--accept-known-failures N`: N entries were added to `known-failures.txt` since the last
+    /// passing gate, and that is meant.
+    pub accept_known_failures: Option<usize>,
+    /// `--accept-missing-baseline REASON`: the tests baseline is gone although the last gate here
+    /// passed, for this reason.
+    pub accept_missing_baseline: Option<String>,
+    /// `--build COMMAND`: for a port translated by hand, the build `app replay` runs against the
+    /// recorded cases; the last full `app replay --build` that passed when `None`.
+    pub build: Option<String>,
+    pub trust: crate::guard::Trust,
+}
+
+impl Default for GateOptions {
+    fn default() -> Self {
+        Self {
+            accept_known_diffs: None,
+            accept_smaller_recording: false,
+            accept_dropped: None,
+            held_out_cases: HELD_OUT_CASES,
+            held_out_seed: None,
+            accept_known_failures: None,
+            accept_missing_baseline: None,
+            build: None,
+            trust: crate::guard::Trust::default(),
+        }
+    }
+}
+
+/// Format the text output for a `GateOutcome`. Every check's detail begins in the same
+/// column by padding check names to the longest check name. The comparison settings and the
+/// notes come first.
+pub fn text(outcome: &GateOutcome) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", outcome.comparison.line());
+    if let Some(line) = outcome.comparison.messages_line() {
+        let _ = writeln!(out, "{line}");
+    }
+    if let Some(p) = &outcome.progress {
+        let _ = writeln!(out, "progress: {}", p.line());
+    }
+    for note in &outcome.notes {
+        let _ = writeln!(out, "note: {note}");
+    }
+    let width = outcome
+        .checks
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(0);
+    for check in &outcome.checks {
+        let mark = match check.outcome() {
+            Outcome::Passed => "pass",
+            Outcome::Failed => "FAIL",
+            Outcome::Warning => "warn",
+            Outcome::NotRun | Outcome::Unsupported => "skip",
+        };
+        let first = check.detail.lines().next().unwrap_or_default();
+        let _ = writeln!(out, "{mark}  {:<width$} {first}", check.name);
+        if check.outcome() != Outcome::Passed {
+            // Continuation lines start in the detail's column: the mark, two spaces, the
+            // padded name and one space.
+            let indent = " ".repeat(mark.len() + 2 + width + 1);
+            for line in check.detail.lines().skip(1) {
+                let _ = writeln!(out, "{indent}{line}");
+            }
+            if let Some(fix) = &check.fix {
+                let _ = writeln!(out, "{indent}fix: {fix}");
+            }
+            if let Some(options) = &check.owner_options {
+                let _ = writeln!(out, "{indent}only the owner decides: {options}");
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        if outcome.passed {
+            "Gate passed."
+        } else {
+            "Gate failed."
+        }
+    );
+    out.push_str(&crate::gate_answer::text(outcome));
+    out
+}
+
+/// Runs every check and appends the result to the repository's audit log.
+static EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `gate --json-events`: print each check as one JSON line on stdout as soon as it is known,
+/// so a long gate shows progress, then the whole result as a last `result` line.
+pub fn set_events(on: bool) {
+    EVENTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn emit(crate_dir: &Path, checks: &[Check], sent: &mut usize) {
+    if !EVENTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let repo = crate::rules::repo_of(crate_dir);
+    for c in checks.iter().skip(*sent) {
+        let mut line = serde_json::json!({
+            "event": "check",
+            "name": c.name,
+            "passed": c.passed,
+            "outcome": c.outcome(),
+            "detail": crate::state::relative_to_repo(&c.detail, &repo),
+        });
+        if let Some(reason) = &c.reason {
+            line["reason"] = reason.as_str().into();
+        }
+        if let Some(ms) = c.duration_ms {
+            line["duration_ms"] = ms.into();
+        }
+        println!("{line}");
+    }
+    *sent = checks.len();
+}
+
+/// How many held-out inputs per function `gate` tries when nothing says otherwise.
+pub const HELD_OUT_CASES: usize = 50;
+
+pub fn gate(crate_dir: &Path, node_args: &[String]) -> Result<GateOutcome> {
+    gate_with(crate_dir, node_args, &GateOptions::default())
+}
+
+/// `gate` with what the caller accepts by name.
+pub fn gate_with(
+    crate_dir: &Path,
+    node_args: &[String],
+    opts: &GateOptions,
+) -> Result<GateOutcome> {
+    let _python = crate::harness_py::pyo3_scope();
+    // A seed replays held-out inputs that `--held-out-cases 0` turns off: refuse the pair before
+    // any check runs, so a seed left in a script never passes for a replay that did not happen.
+    anyhow::ensure!(
+        !(opts.held_out_cases == 0 && opts.held_out_seed.is_some()),
+        "--held-out-seed replays held-out inputs, and --held-out-cases 0 turns them off: drop one"
+    );
+    anyhow::ensure!(
+        opts.accept_missing_baseline
+            .as_deref()
+            .is_none_or(|r| !r.trim().is_empty()),
+        "--accept-missing-baseline needs a reason: why the tests baseline is gone"
+    );
+    let app = app_port(crate_dir);
+    let crate_dir = app.as_ref().map_or(crate_dir, |(_, krate)| krate.as_path());
+    anyhow::ensure!(
+        app.is_none() || node_args.is_empty(),
+        "--node-arg is for a unit's bindings: a port translated by hand replays its recorded \
+         cases with --build"
+    );
+    if !node_args.is_empty()
+        && let Ok(manifest) = Manifest::load(crate_dir)
+    {
+        harness::check_node_flags(None, None, node_args, &manifest)?;
+    }
+    let _lock = crate::fuzz::RecordingLock::take_recovered(crate_dir)?;
+    // Only the active Cargo lockfile may be created by this first build.
+    // If discovery fails, withhold the receipt and keep gate diagnostics.
+    let had_lockfile = cargo_lockfile(crate_dir)
+        .and_then(|path| path.try_exists().map_err(Into::into))
+        .unwrap_or(true);
+    let before = crate::state::gate_source_id(crate_dir, had_lockfile).ok();
+    let stamp = crate::state::Stamp::receipt(crate_dir, "gate");
+    let mut outcome = match &app {
+        Some((repo, krate)) => app_checks(repo, krate, opts)?,
+        None => run(crate_dir, node_args, opts)?,
+    };
+    let repo = app.as_ref().map_or_else(
+        || crate::rules::repo_of(crate_dir),
+        |(repo, _)| repo.clone(),
+    );
+    for c in &mut outcome.checks {
+        c.detail = crate::state::relative_to_repo(&c.detail, &repo);
+        if let Some(fix) = &mut c.fix {
+            *fix = crate::state::relative_to_repo(fix, &repo);
+        }
+        if let Some(options) = &mut c.owner_options {
+            *options = crate::state::relative_to_repo(options, &repo);
+        }
+    }
+    outcome.failed = outcome
+        .checks
+        .iter()
+        .filter(|c| !c.passed)
+        .map(|c| c.name)
+        .collect();
+    outcome.behavior = outcome
+        .cases
+        .map(|(matched, total)| crate::audit::Count { matched, total });
+    if let Some(p) = &outcome.progress {
+        let run = crate::known_failures::Run {
+            at: stamp.at.clone(),
+            commit: crate::audit::commit(&repo),
+            passing: p.passing,
+            known_failing: p.known_failing,
+            failing: p.failing,
+            total: p.total,
+            passed: outcome.passed,
+        };
+        if let Err(e) = crate::known_failures::append(crate_dir, run) {
+            eprintln!(
+                "warning: {} was not written: {e:#}",
+                crate::known_failures::HISTORY
+            );
+        }
+    }
+    if outcome.passed || outcome.replay_id.is_some() {
+        let current = stable_gate_inputs(crate_dir, had_lockfile, before);
+        if current.is_none()
+            || (outcome.replay_id.is_some()
+                && outcome.replay_id != crate::state::replay_id(crate_dir))
+        {
+            outcome.replay_id = None;
+            outcome.moved = true;
+            outcome.notes.push("The gate inputs or built artifact changed during verification. Rerun the gate for a current receipt.".into());
+        } else if outcome.passed {
+            outcome.gate_input_id = current;
+        }
+    }
+    outcome.stamp = stamp;
+    crate::gate_answer::settle(crate_dir, &mut outcome);
+    crate::audit::gate(crate_dir, &outcome);
+    crate::state::save(crate_dir, crate::state::LAST_GATE, &outcome);
+    Ok(outcome)
+}
+
+// On a first build only the creation of the active lockfile is allowed.
+// Compare on the original basis, but bind future uses to the resulting lock.
+fn stable_gate_inputs(dir: &Path, had_lockfile: bool, before: Option<String>) -> Option<String> {
+    let before = before?;
+    let current = crate::state::gate_source_id(dir, true).ok()?;
+    let unchanged = if had_lockfile {
+        before == current
+    } else {
+        before == crate::state::gate_source_id(dir, false).ok()?
+    };
+    unchanged.then_some(current)
+}
+
+/// The app a unit crate was lifted into, when `app lift` has made `blood/app` pure Blood.
+pub(crate) fn lifted_into(crate_dir: &Path) -> Option<String> {
+    let repo = crate_dir.parent()?.parent()?;
+    let state = crate::front_door::State::load(repo).ok()?;
+    let name = crate_dir.file_name()?.to_str()?;
+    (state.lifted && state.units.iter().any(|unit| unit.crate_name == name)).then_some(state.name)
+}
+
+/// The advice for each failed check that has none yet: the fix line `text` prints once. A gate
+/// that returns without it leaves a failed check with no instruction at all.
+fn add_fixes(checks: &mut [Check], crate_dir: &Path) {
+    for check in checks.iter_mut().filter(|c| !c.passed) {
+        if check.fix.is_none() {
+            check.fix = fix_for(check, crate_dir);
+        }
+        if check.owner_options.is_none() {
+            check.owner_options = owner_options_for(check, crate_dir);
+        }
+    }
+}
+
+/// What `app lift` leaves behind, read again: the flag in `blood/app/blood-anything.json` is a file
+/// anyone can edit, so it is believed only while the app really has no way back to the original.
+fn lifted_problems(crate_dir: &Path) -> Vec<String> {
+    let Some(repo) = crate_dir.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let app = repo.join(crate::front_door::APP_DIR);
+    let mut problems = Vec::new();
+    if app.join("src/original.rs").exists() {
+        problems.push(format!(
+            "{}/src/original.rs still exists, so the app can still run the original: it is not lifted",
+            crate::front_door::APP_DIR
+        ));
+    }
+    if let Ok(units) = std::fs::read_dir(app.join("src/units")) {
+        for e in units.flatten() {
+            if std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("original::")) {
+                problems.push(format!(
+                    "{} still hands cases to the original (`original::`): it is not lifted",
+                    e.path().strip_prefix(repo).unwrap_or(&e.path()).display()
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// The checks that read the port's source and the recording, with no build: they run for a
+/// lifted unit too.
+fn static_checks(
+    crate_dir: &Path,
+    manifest: &Manifest,
+    opts: &GateOptions,
+    checks: &mut Vec<Check>,
+    notes: &mut Vec<String>,
+) {
+    checks.extend(timed_if(|| size_check(crate_dir, manifest, notes)));
+    let recorded = recorded_values(crate_dir);
+    if let Some(recorded) = recorded.as_ref() {
+        checks.extend(timed_if(|| {
+            literals_check_with(crate_dir, manifest, recorded)
+        }));
+    }
+    checks.push(timed(|| {
+        runtime_check_with(crate_dir, manifest, recorded.as_ref())
+    }));
+    checks.push(timed(|| spawns_check(crate_dir, manifest)));
+    checks.push(timed(|| tests_check(crate_dir)));
+    notes.extend(crate::export_gaps::gate_note(manifest));
+    let mut error_paths = crate::error_paths::checks(crate_dir, manifest);
+    error_paths.retain(|c| c.name != "panics");
+    for check in error_paths {
+        checks.extend(crate::not_compared::checks(crate_dir, manifest, check));
+    }
+    checks.push(timed(|| panics_check(crate_dir, manifest)));
+    checks.extend(timed_if(|| {
+        crate::gate_settings::budgets_check(crate_dir, manifest)
+    }));
+    let (ports, originals) = (port_files(crate_dir), source_files(manifest));
+    checks.extend(timed_if(|| {
+        crate::stdlib_copies::check(crate_dir, manifest, &ports, &originals, notes)
+    }));
+    if tests_baseline(crate_dir).is_none() {
+        if last_gate_passed_here(crate_dir) {
+            checks.extend(missing_baseline_check(crate_dir, opts, notes));
+        } else if opts.trust.base.is_none() && passed_before(crate_dir, &manifest.crate_name) {
+            notes.push(
+                "the tests baseline is missing although this crate passed gate before: tests or \
+                 assertions removed since then are not noticed"
+                    .into(),
+            );
+        }
+    }
+    let (literals, infallible) = marker_counts(crate_dir);
+    if literals + infallible > 0 {
+        notes.push(format!(
+            "escape hatches in the code: {} of `// recorded-literal:`, {} of `// INFALLIBLE:`",
+            literals, infallible
+        ));
+    }
+}
+
+/// Whether the last gate run in this folder passed, or failed on the missing baseline: a passing
+/// gate saved the baseline, so one missing now was deleted, not never made (a fresh clone has
+/// neither file). A gate that failed on it keeps saying so until it is restored or accepted.
+pub(crate) fn last_gate_passed_here(crate_dir: &Path) -> bool {
+    crate::state::load::<serde_json::Value>(crate_dir, crate::state::LAST_GATE).is_some_and(|g| {
+        g["passed"] == true
+            || g["failed"]
+                .as_array()
+                .is_some_and(|f| f.iter().any(|n| n == "tests baseline"))
+    })
+}
+
+const ANSWER_CHECKS: [&str; 4] = ["behavior", "batch", "canary", "held-out"];
+
+fn last_gate_verdict(crate_dir: &Path, whole: bool, pre: &mut Preflight) {
+    let saved =
+        crate::state::load::<serde_json::Value>(crate_dir, crate::state::LAST_GATE).filter(|g| {
+            g["schema"] == crate::state::schema("gate")
+                && g["port"] == crate::state::port_version(crate_dir)
+                && g["replay_id"].is_string()
+                && g["replay_id"].as_str() == crate::state::replay_id(crate_dir).as_deref()
+                && crate::state::same_verifier(crate_dir, g)
+        });
+    let Some(saved) = saved else {
+        pre.notes.push(
+            "no current `gate` result for this port: it was not run, or the port, the recording, \
+             the build or the toolchain changed since. `gate` also tries inputs that were not \
+             recorded"
+                .into(),
+        );
+        return;
+    };
+    if saved["passed"] == true {
+        return;
+    }
+    let failed: Vec<&str> = saved["failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let answers: Vec<&str> = failed
+        .iter()
+        .copied()
+        .filter(|name| ANSWER_CHECKS.contains(name))
+        .collect();
+    if answers.is_empty() {
+        pre.notes.push(format!(
+            "the last `gate` of this port failed on {}; none of these compares its answers with \
+             the original",
+            failed.join(", ")
+        ));
+        return;
+    }
+    let why = saved["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["name"] == answers[0])
+        .and_then(|c| c["detail"].as_str())
+        .and_then(|detail| detail.lines().next())
+        .map(|line| format!("\n  {line}"))
+        .unwrap_or_default();
+    let found = format!(
+        "the last `gate` of this port failed on {}",
+        answers.join(", ")
+    );
+    if whole {
+        pre.problems.push(format!("{found}{why}"));
+    } else {
+        pre.notes.push(format!(
+            "{found}. `gate` does not say whether the functions switched on here are the ones that \
+             failed"
+        ));
+    }
+}
+
+/// The tests baseline is gone although the last gate here passed and saved it: the `tests` check
+/// would compare with nothing, so tests removed since then would pass unseen. Fails unless
+/// `--accept-missing-baseline` gives the reason, which goes into the verdict and the audit log.
+fn missing_baseline_check(
+    crate_dir: &Path,
+    opts: &GateOptions,
+    notes: &mut Vec<String>,
+) -> Option<Check> {
+    if let Some(reason) = &opts.accept_missing_baseline {
+        notes.push(format!(
+            "{TESTS_BASELINE} was missing although the last gate here passed: accepted with \
+             --accept-missing-baseline: {}",
+            reason.trim()
+        ));
+        return None;
+    }
+    Some(
+        Check::new(
+            "tests baseline",
+            false,
+            format!(
+                "{TESTS_BASELINE} is missing although the last gate here passed and saved it: \
+                 tests or assertions removed since then would not be noticed"
+            ),
+        )
+        .with_fix(Some(format!("restore {TESTS_BASELINE}")))
+        .with_owner_options(Some(format!(
+            "if you know why it is gone, run `blood-anything gate {} \
+             --accept-missing-baseline \"<reason>\"` (the reason goes into the audit log)",
+            crate::app::cli_path(crate_dir)
+        ))),
+    )
+}
+
+/// What gate says about `known-failures.txt`: a listed case that no longer fails, or entries
+/// added since the last passing gate (unless `--accept-known-failures` names how many), fail.
+/// `None` when nothing is listed.
+#[cfg(test)]
+fn known_failures_check(
+    crate_dir: &Path,
+    p: &crate::known_failures::Progress,
+    opts: &GateOptions,
+    notes: &mut Vec<String>,
+) -> Option<Check> {
+    reviewed_failures_check(
+        crate_dir,
+        p,
+        opts,
+        notes,
+        &known_failure_ids(crate_dir).unwrap(),
+    )
+}
+
+fn reviewed_failures_check(
+    crate_dir: &Path,
+    p: &crate::known_failures::Progress,
+    opts: &GateOptions,
+    notes: &mut Vec<String>,
+    ids: &[String],
+) -> Option<Check> {
+    use crate::known_failures::FILE;
+    if p.listed == 0 {
+        return None;
+    }
+    let mut problems = p.fixed_lines();
+    let before = tests_baseline(crate_dir)
+        .or_else(|| opts.trust.reviewed.clone())
+        .and_then(|b| b.known_failures);
+    let has_baseline = before.is_some();
+    let added = before.map_or(p.listed, |before| {
+        let before: HashSet<String> = before.into_iter().collect();
+        ids.iter().filter(|id| !before.contains(*id)).count()
+    });
+    let said = opts.accept_known_failures.unwrap_or(0);
+    let mut owner = None;
+    match added {
+        added if added > said || (!has_baseline && said != added) => {
+            owner = Some(format!(
+                "if these cases are meant to fail for now, run `blood-anything gate {} \
+                 --accept-known-failures {added}`",
+                crate::app::cli_path(crate_dir)
+            ));
+            problems.push(if has_baseline {
+                format!(
+                    "{added} {} added to {FILE} since the last passing gate: a case that fails now and \
+                     passed before is a regression, not a known failure",
+                    if added == 1 {
+                        "entry was"
+                    } else {
+                        "entries were"
+                    }
+                )
+            } else {
+                format!(
+                    "{added} {} in {FILE} cannot be compared because there is no tests baseline \
+                     (as on a fresh clone or CI); every listed failure needs review",
+                    if added == 1 { "entry" } else { "entries" }
+                )
+            });
+        }
+        added if added > 0 => notes.push(if has_baseline {
+            format!(
+                "{added} {} added to {FILE}: accepted with --accept-known-failures",
+                if added == 1 { "entry" } else { "entries" }
+            )
+        } else {
+            format!(
+                "{added} {} in {FILE} accepted without a tests baseline (fresh clone or CI) \
+                 with --accept-known-failures",
+                if added == 1 { "entry" } else { "entries" }
+            )
+        }),
+        _ => {}
+    }
+    let passed = problems.is_empty();
+    let detail = if passed {
+        format!(
+            "{} of {} fail as listed in {FILE}; the list is the work left",
+            p.known_failing,
+            crate::report::count(p.total, "case")
+        )
+    } else {
+        problems.join("\n")
+    };
+    let fix = if !p.fixed.is_empty() {
+        Some(format!(
+            "delete those lines, or run `blood-anything diff {} --prune-known-failures`",
+            crate::app::cli_path(crate_dir)
+        ))
+    } else {
+        owner.is_some().then(|| {
+            format!("fix the port so that these cases match, and remove their lines from {FILE}")
+        })
+    };
+    Some(
+        Check::new("known failures", passed, detail)
+            .with_fix(fix)
+            .with_owner_options(owner),
+    )
+}
+
+/// Whether the audit log has a passing gate of this crate.
+fn passed_before(crate_dir: &Path, crate_name: &str) -> bool {
+    crate::audit::read(crate_dir).is_ok_and(|log| {
+        log.entries.iter().any(|e| {
+            e.change == "gate"
+                && e.crate_name.as_deref() == Some(crate_name)
+                && e.gate.as_ref().is_some_and(|g| g.passed)
+        })
+    })
+}
+
+/// What `enable` checks before it edits a source file: the checks of `gate` that need no build
+/// and that a port can be made to pass by cheating, not by porting. `problems` stop a switch
+/// (with `--force` they are printed and logged instead).
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Preflight {
+    pub problems: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// `whole`: every export is going on, so every export needs a recorded case; with `--partial` or
+/// `--only` the functions without one stay in the original (`select_matching` says which).
+pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> Preflight {
+    let mut pre = Preflight::default();
+    if crate_dir.join(CASES).exists() {
+        let verified = crate::recording::verify(
+            crate_dir,
+            manifest,
+            crate::recording::VerifyOptions {
+                per_export: whole,
+                accept_dropped: None,
+                runtime: false,
+            },
+        );
+        let shrink_before = tests_baseline(crate_dir)
+            .filter(|b| !lost_only_source_cases(crate_dir, b, verified.cases))
+            .and_then(|b| b.recorded_cases)
+            .filter(|&before| verified.cases < before && verified.minimized_from(before).is_none());
+        pre.problems.extend(verified.problems);
+        pre.problems.extend(
+            verified
+                .dropped
+                .filter(|n| *n > 0)
+                .map(|n| dropped_option(crate_dir, n)),
+        );
+        pre.notes.extend(verified.notes);
+        if let Some(before) = shrink_before {
+            pre.problems.push(format!(
+                "the recording shrank: {before} cases at the last passing gate, {} now: run \
+                 `blood-anything gate {}` (with --accept-smaller-recording if that is meant)",
+                verified.cases,
+                crate::app::cli_path(crate_dir)
+            ));
+        }
+    } else {
+        pre.problems.push(format!(
+            "no {CASES}: nothing was recorded (run `blood-anything record {}` first)",
+            crate::app::cli_path(crate_dir)
+        ));
+    }
+    let recorded = recorded_values(crate_dir);
+    for check in [
+        recorded
+            .as_ref()
+            .and_then(|recorded| literals_check_with(crate_dir, manifest, recorded)),
+        Some(runtime_check_with(crate_dir, manifest, recorded.as_ref())),
+        Some(panics_check(crate_dir, manifest)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !check.passed {
+            pre.problems
+                .push(format!("{}: {}", check.name, check.detail));
+        }
+    }
+    last_gate_verdict(crate_dir, whole, &mut pre);
+    let (literals, infallible) = marker_counts(crate_dir);
+    if literals + infallible > 0 {
+        pre.notes.push(format!(
+            "escape hatches in the code: {literals} of `// recorded-literal:`, {infallible} of `// INFALLIBLE:`"
+        ));
+    }
+    pre
+}
+
+/// Why the cases a diff accepted through `known-diffs.jsonl` stop a switch-on: more than a tenth
+/// of the recorded cases, or not accepted by name at a gate yet.
+pub fn known_diffs_problem(crate_dir: &Path, accepted: usize, total: usize) -> Option<String> {
+    accepted_diffs_check(crate_dir, accepted, total, &GateOptions::default())
+        .filter(|c| !c.passed)
+        .map(|c| with_owner_options(c.detail, c.owner_options))
+}
+
+fn with_owner_options(problem: String, options: Option<String>) -> String {
+    match options {
+        Some(options) => format!("{problem}; {options}"),
+        None => problem,
+    }
+}
+
+fn dropped_option(crate_dir: &Path, dropped: u64) -> String {
+    format!(
+        "if you have looked at the {dropped} dropped cases and they cannot be recorded, \
+         `blood-anything gate {} --accept-dropped {dropped}` says so in the verdict and the audit log",
+        crate::app::cli_path(crate_dir)
+    )
+}
+
+fn recording_shrink_outcome(
+    crate_dir: &Path,
+    verified: &crate::recording::Verification,
+    accept_smaller_recording: bool,
+) -> (Option<String>, Option<String>) {
+    let cases = verified.cases;
+    let Some(baseline) = tests_baseline(crate_dir) else {
+        return (None, None);
+    };
+    let Some(before) = baseline.recorded_cases else {
+        return (None, None);
+    };
+    if cases >= before {
+        return (None, None);
+    }
+    if accept_smaller_recording {
+        return (
+            Some(format!(
+                "the recording has {cases} cases, {before} at the last passing gate: accepted with \
+                 --accept-smaller-recording"
+            )),
+            None,
+        );
+    }
+    if let Some(minimized) = verified.minimized_from(before) {
+        let dropped = minimized.dropped;
+        return (
+            Some(format!(
+                "the recording has {cases} cases, {before} at the last passing gate: accepted as \
+                 minimized ({dropped} dropped)"
+            )),
+            None,
+        );
+    }
+    if lost_only_source_cases(crate_dir, &baseline, cases) {
+        return (
+            Some(format!(
+                "the recording has {cases} cases, {before} at the last passing gate: it has fewer \
+                 inputs made from the constants of the source, and no fewer others"
+            )),
+            None,
+        );
+    }
+    (
+        None,
+        Some(format!(
+            "the recording shrank: {before} cases at the last passing gate, {cases} now. A port \
+             passes more easily against fewer cases"
+        )),
+    )
+}
+
+/// The recording's own check: it can be trusted (`recording::verify`), and it did not shrink
+/// since the last passing gate.
+fn recording_check(
+    crate_dir: &Path,
+    manifest: &Manifest,
+    opts: &GateOptions,
+    notes: &mut Vec<String>,
+) -> Option<Check> {
+    if !crate_dir.join(CASES).exists() {
+        return None;
+    }
+    let verified = crate::recording::verify(
+        crate_dir,
+        manifest,
+        crate::recording::VerifyOptions {
+            per_export: true,
+            accept_dropped: opts.accept_dropped,
+            runtime: true,
+        },
+    );
+    let mut problems = verified.problems.clone();
+    let (shrink_note, shrink_problem) =
+        recording_shrink_outcome(crate_dir, &verified, opts.accept_smaller_recording);
+    let gate = format!("`blood-anything gate {}", crate::app::cli_path(crate_dir));
+    let dropped = verified
+        .dropped
+        .filter(|n| *n > opts.accept_dropped.unwrap_or(0))
+        .map(|n| dropped_option(crate_dir, n));
+    let smaller = shrink_problem.as_ref().map(|_| {
+        format!("if the original really lost behavior, {gate} --accept-smaller-recording`")
+    });
+    let owner: Vec<String> = dropped.into_iter().chain(smaller).collect();
+    notes.extend(shrink_note);
+    problems.extend(shrink_problem);
+    if let Some(n) = verified.dropped.filter(|n| *n > 0 && problems.is_empty()) {
+        notes.push(format!(
+            "record could not record {n} generated cases: accepted with --accept-dropped"
+        ));
+    }
+    notes.extend(verified.notes.iter().cloned());
+    notes.extend(crate::recording::one_zone_note(crate_dir, manifest));
+    notes.extend(crate::explore::gate_notes(crate_dir, manifest));
+    let how = match (verified.generated, verified.dropped) {
+        (Some(g), Some(d)) => format!("; record generated {g} and dropped {d}"),
+        _ => "; this recording does not say how many cases record dropped".to_string(),
+    };
+    let check = Check::new(
+        "recording",
+        problems.is_empty(),
+        if problems.is_empty() {
+            format!(
+                "{} recorded, unchanged since `record` wrote it, from an original that has not changed{}{how}",
+                crate::report::count(verified.cases, "case"),
+                if verified.legacy {
+                    " (legacy recording: not verified)"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            problems.join("\n")
+        },
+    );
+    Some(check.with_owner_options((!owner.is_empty()).then(|| owner.join("; "))))
+}
+
+fn lifted_checks(crate_dir: &Path, app: &str, opts: &GateOptions) -> Result<GateOutcome> {
+    let target = crate::cache::target_for(crate_dir)?.dir;
+    let mut checks =
+        crate::batch_check::without_generated_test(crate_dir, || rust_checks(crate_dir, &target));
+    checks.extend(timed_if(|| lockfile_check(crate_dir)));
+    checks.extend(timed_if(|| advisories_check(crate_dir)));
+    checks.push(timed(|| ported_check(crate_dir)));
+    let mut notes = Vec::new();
+    let (guard, opts) = crate::guard::check(crate_dir, opts, &mut notes);
+    checks.extend(guard);
+    let opts = &opts;
+    add_anneal(crate_dir, &mut checks, &mut notes);
+    let mut ran = vec!["fmt", "clippy", "cargo test", "unsafe", "ported"];
+    if checks.iter().any(|c| c.name == crate::anneal::NAME) {
+        ran.push(crate::anneal::NAME);
+    }
+    if let Ok(manifest) = Manifest::load(crate_dir) {
+        static_checks(crate_dir, &manifest, opts, &mut checks, &mut notes);
+        ran.extend([
+            "size",
+            "literals",
+            "runtime",
+            "spawns",
+            "tests",
+            "error cases",
+            "panics",
+        ]);
+        if let Some(c) = timed_if(|| recording_check(crate_dir, &manifest, opts, &mut notes)) {
+            ran.push("recording");
+            checks.push(c);
+        }
+    }
+    let problems = lifted_problems(crate_dir);
+    checks.push(Check::new(
+        "lifted",
+        problems.is_empty(),
+        if problems.is_empty() {
+            format!(
+                "lifted into blood/app ({app}): its bindings are gone, so `build`, `api` and \
+                 `behavior` did not run here. Ran: {}. What it does is checked by `blood-anything \
+                 app replay` on the app's recorded cases, which gate does not run",
+                ran.join(", ")
+            )
+        } else {
+            problems.join("\n")
+        },
+    ));
+    add_fixes(&mut checks, crate_dir);
+    let passed = checks.iter().all(|c| c.passed);
+    if passed {
+        save_tests_baseline(crate_dir)?;
+    }
+    Ok(GateOutcome {
+        passed,
+        checks,
+        cases: None,
+        comparison: crate::recording::Loosening::read(crate_dir),
+        notes,
+        ..GateOutcome::default()
+    })
+}
+
+const BUILD_FOR_APP_PORTS: &str = "--build is for a port translated by hand, whose recorded \
+     app cases gate replays: this crate is checked through its bindings";
+
+/// Why the `held-out` claim of an app port's gate did not run.
+pub(crate) const APP_HELD_OUT: &str = "an app port's gate replays its recorded cases only";
+
+/// `dir` as a port translated by hand ([`crate::app::port_crate`]): its crate at `blood/`, or the
+/// repository above it. The repository and the crate.
+fn app_port(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if dir.join(crate::bridge::MANIFEST).symlink_metadata().is_ok() {
+        return None;
+    }
+    let dir = std::path::absolute(dir).ok()?;
+    if let Some(krate) = crate::app::port_crate(&dir) {
+        return Some((dir, krate));
+    }
+    let repo = dir.parent()?;
+    crate::app::port_crate(repo)
+        .filter(|krate| *krate == dir)
+        .map(|krate| (repo.to_path_buf(), krate))
+}
+
+/// The refusal for a folder with no `blood-anything.json` whose repository has recorded app cases
+/// but no crate at `blood/` yet: `bridge` is not the next step there.
+fn app_cases_without_crate(dir: &Path) -> Option<String> {
+    if dir.join(crate::bridge::MANIFEST).symlink_metadata().is_ok() {
+        return None;
+    }
+    let dir = std::path::absolute(dir).ok()?;
+    let repo = if dir.file_name().is_some_and(|n| n == "blood") && dir.join("app-cases").is_dir() {
+        dir.parent()?
+    } else {
+        dir.as_path()
+    };
+    let cases = repo.join(crate::app::CASES_DIR);
+    let krate = repo.join("blood");
+    let front_door = repo
+        .join(crate::front_door::APP_DIR)
+        .join(crate::front_door::STATE_FILE);
+    if crate::app::cases_dir(repo) != cases
+        || !cases.is_dir()
+        || krate.join("Cargo.toml").symlink_metadata().is_ok()
+        || front_door.symlink_metadata().is_ok()
+    {
+        return None;
+    }
+    Some(format!(
+        "no {} in {} and no crate at {}: the recorded app cases in {} are checked with \
+         `blood-anything app replay {} --build <command>`, and gate checks a port translated by \
+         hand once its crate is at {}",
+        crate::bridge::MANIFEST,
+        dir.display(),
+        krate.join("Cargo.toml").display(),
+        cases.display(),
+        crate::app::cli_path(repo),
+        krate.display()
+    ))
+}
+
+/// The gate of a port translated by hand and checked against the app's recorded cases, which
+/// has no `blood-anything.json`: the Rust checks a lifted unit gets that need no manifest,
+/// `app replay` of every recorded case against the port's build, and `obligations --check` when
+/// the repository keeps obligations.
+fn app_checks(repo: &Path, crate_dir: &Path, opts: &GateOptions) -> Result<GateOutcome> {
+    let target = crate::cache::target_for(crate_dir)?.dir;
+    let mut checks = rust_checks(crate_dir, &target);
+    checks.extend(timed_if(|| lockfile_check(crate_dir)));
+    checks.extend(timed_if(|| advisories_check(crate_dir)));
+    checks.push(timed(|| app_stubs_check(crate_dir)));
+    let mut notes = Vec::new();
+    let (guard, opts) = crate::guard::check(crate_dir, opts, &mut notes);
+    checks.extend(guard);
+    let opts = &opts;
+    add_anneal(crate_dir, &mut checks, &mut notes);
+    checks.push(timed(|| tests_check(crate_dir)));
+    if tests_baseline(crate_dir).is_none() && last_gate_passed_here(crate_dir) {
+        checks.extend(missing_baseline_check(crate_dir, opts, &mut notes));
+    }
+    let mut sent = 0;
+    emit(crate_dir, &checks, &mut sent);
+    let mut comparison = crate::recording::Loosening::default();
+    if let Ok(Some(config)) = crate::app::Config::load(repo) {
+        comparison.float_tolerance = config.float_tolerance;
+        notes.extend(app_loosening_note(&config));
+    }
+    let started = Instant::now();
+    let (replay, cases) = app_replay_check(repo, crate_dir, opts.build.as_deref());
+    checks.push(replay.took(started));
+    checks.extend(timed_if(|| obligations_check(repo)));
+    emit(crate_dir, &checks, &mut sent);
+    add_fixes(&mut checks, crate_dir);
+    let passed = checks.iter().all(|c| c.passed);
+    if passed {
+        save_tests_baseline(crate_dir)?;
+    }
+    Ok(GateOutcome {
+        passed,
+        checks,
+        cases,
+        comparison,
+        notes,
+        app_port: Some(repo.to_path_buf()),
+        ..GateOutcome::default()
+    })
+}
+
+/// What `app replay` compares less than byte for byte, as `app record` saved it.
+fn app_loosening_note(config: &crate::app::Config) -> Option<String> {
+    let mut parts = Vec::new();
+    let normalizers: Vec<&str> = config
+        .normalize
+        .iter()
+        .map(String::as_str)
+        .chain(config.normalizers.keys().map(String::as_str))
+        .collect();
+    if !normalizers.is_empty() {
+        parts.push(format!("normalizers {}", normalizers.join(", ")));
+    }
+    if !config.unordered.is_empty() {
+        parts.push(format!(
+            "lines in any order in {}",
+            crate::report::count(config.unordered.len(), "case")
+        ));
+    }
+    if !config.stderr.is_exact() {
+        parts.push("standard error of a failed run by presence only".into());
+    }
+    (!parts.is_empty()).then(|| format!("app replay compares with {}", parts.join("; ")))
+}
+
+/// `app replay` of every recorded case against the port's build: `--build`, else the build of
+/// the last full replay that passed. The check, and the cases matched of those compared.
+fn app_replay_check(
+    repo: &Path,
+    crate_dir: &Path,
+    build: Option<&str>,
+) -> (Check, Option<(usize, usize)>) {
+    const NAME: &str = "app replay";
+    let cases = crate::app::cases_dir(repo);
+    let q = crate::app::cli_path(repo);
+    let (build, saved) = match (build, crate::app::passing_build(crate_dir)) {
+        (Some(build), _) => (build.to_string(), None),
+        (None, Some(saved)) => (saved.build.clone(), Some(saved)),
+        (None, None) => {
+            return (
+                Check::new(
+                    NAME,
+                    false,
+                    format!(
+                        "no build to replay the recorded cases in {} against: no --build, and no \
+                         full `app replay --build` that passed was saved in {}",
+                        cases.display(),
+                        crate_dir.join(crate::app::PASSING_BUILD).display()
+                    ),
+                )
+                .with_fix(Some(format!(
+                    "blood-anything gate {q} --build \"<command that runs the port's build>\""
+                ))),
+                None,
+            );
+        }
+    };
+    let opts = crate::app::ReplayOptions {
+        repo,
+        build: Some(&build),
+        timeout_secs: None,
+        port: None,
+        case: None,
+    };
+    let outcome = match crate::app::replay(&opts) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            return (
+                Check::new(
+                    NAME,
+                    false,
+                    format!("could not replay against `{build}`: {e:#}"),
+                )
+                .with_fix(Some(format!(
+                    "blood-anything app replay {q} --build {}",
+                    crate::app::cli_path(&build)
+                ))),
+                None,
+            );
+        }
+    };
+    let failed = outcome.failures.len();
+    let compared = outcome.passed + failed;
+    let from = saved.as_ref().map_or_else(String::new, |s| {
+        format!(
+            " (saved from the full replay of {} that passed {} of {})",
+            s.at, s.passed, s.total
+        )
+    });
+    let fallback = outcome
+        .fallback
+        .as_ref()
+        .map_or_else(String::new, |f| format!("; {f}"));
+    let claim = Claim::tested(
+        "behavior",
+        Against::Original,
+        failed == 0,
+        "recorded app cases",
+    )
+    .inputs(compared, "recorded", None);
+    let held_out = Claim::not_run("held-out", Against::Original, "new inputs", APP_HELD_OUT);
+    if compared == 0 {
+        return (
+            Check::new(
+                NAME,
+                false,
+                format!("no recorded case in {} to replay", cases.display()),
+            )
+            .with_fix(Some(format!("blood-anything app record {q} -- <command>"))),
+            None,
+        );
+    }
+    let check = if failed == 0 {
+        crate::app::save_passing_build(&opts, &outcome);
+        Check::new(
+            NAME,
+            true,
+            format!(
+                "{} of {} recorded cases match `{build}`{from}{fallback}",
+                outcome.passed, outcome.total
+            ),
+        )
+    } else {
+        const LISTED: usize = 10;
+        let mut detail = format!(
+            "{failed} of {} recorded cases differ from `{build}`{from}{fallback}",
+            outcome.total
+        );
+        for f in outcome.failures.iter().take(LISTED) {
+            let fields: Vec<String> = f
+                .problems
+                .iter()
+                .map(|p| {
+                    p.at.as_ref()
+                        .map_or_else(|| p.field.clone(), |at| at.label())
+                })
+                .collect();
+            detail.push_str(&format!("\n{}: {}", f.case, fields.join(", ")));
+        }
+        if failed > LISTED {
+            detail.push_str(&format!("\n... and {} more", failed - LISTED));
+        }
+        detail.push_str(&format!("\nreport: {}", outcome.report.display()));
+        Check::new(NAME, false, detail).with_fix(Some(format!(
+            "blood-anything app replay {q} --build {} shows each difference: fix the port",
+            crate::app::cli_path(&build)
+        )))
+    };
+    (
+        check.with_claim(claim).with_claim(held_out),
+        Some((outcome.passed, outcome.total)),
+    )
+}
+
+/// `obligations --check`, when the repository keeps obligations (a ledger, decisions, bindings,
+/// stored fallbacks or the declared source and scope under `blood/`), with the scope that check
+/// reads from `blood/obligations-source.toml`: what is open fails the gate as it fails the check.
+fn obligations_check(repo: &Path) -> Option<Check> {
+    const NAME: &str = "obligations";
+    let kept = [
+        crate::obligations::LEDGER_FILE,
+        crate::obligations::standing::DECISIONS_FILE,
+        crate::obligations::standing::FALLBACKS_FILE,
+        crate::obligations::evidence::BINDINGS_FILE,
+        crate::obligations::source::SOURCE_FILE,
+    ]
+    .iter()
+    .any(|file| repo.join(file).symlink_metadata().is_ok());
+    if !kept {
+        return None;
+    }
+    let list = format!(
+        "blood-anything obligations {} --check",
+        crate::app::cli_path(repo)
+    );
+    Some(match crate::obligations::standing::check(repo) {
+        Err(e) => Check::new(NAME, false, format!("could not be checked: {e:#}"))
+            .with_fix(Some(format!("`{list}` says what stopped it"))),
+        Ok(standing) if standing.blocks() => {
+            let b = &standing.blocking;
+            let parts: Vec<String> = [
+                (b.uncovered.len(), "with no recorded case"),
+                (b.families.len(), "families nobody attested"),
+                (
+                    b.wildcards.len(),
+                    "expected files with a `...` line or unread",
+                ),
+                (b.fallbacks.len(), "fallbacks nothing explains"),
+            ]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+            Check::new(
+                NAME,
+                false,
+                format!(
+                    "{} open, as `obligations --check` counts them: {}",
+                    standing.blocking_count(),
+                    parts.join(", ")
+                ),
+            )
+            .with_fix(Some(format!("`{list}` lists each one and what closes it")))
+        }
+        Ok(standing) => Check::new(
+            NAME,
+            true,
+            format!(
+                "nothing open ({} waived, {} attested)",
+                crate::report::count(standing.waived.len(), "item"),
+                crate::report::count(standing.attested.len(), "family")
+            ),
+        ),
+    })
+}
+
+/// `ported` for a port translated by hand: no `unimplemented!`, `todo!` or function that only
+/// panics in any Rust file of `src/`.
+fn app_stubs_check(crate_dir: &Path) -> Check {
+    let mut found = Vec::new();
+    for file in port_files(crate_dir) {
+        let n = std::fs::read_to_string(&file).map_or(0, |text| stubs(&text));
+        if n > 0 {
+            let rel = file.strip_prefix(crate_dir).unwrap_or(&file);
+            found.push(format!("{} ({n})", rel.display()));
+        }
+    }
+    let check = Check::new(
+        "ported",
+        found.is_empty(),
+        if found.is_empty() {
+            "nothing in src/ is `unimplemented!`, `todo!` or only a `panic!`".into()
+        } else {
+            format!(
+                "still `unimplemented!`, `todo!` or a function that only panics: {}",
+                found.join(", ")
+            )
+        },
+    );
+    if found.is_empty() {
+        check
+    } else {
+        check.with_fix(Some(format!(
+            "port what is still stubbed, then `blood-anything gate {}` again",
+            crate::app::cli_path(crate_dir)
+        )))
+    }
+}
+
+fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<GateOutcome> {
+    if let Some(app) = lifted_into(crate_dir) {
+        anyhow::ensure!(opts.build.is_none(), BUILD_FOR_APP_PORTS);
+        return lifted_checks(crate_dir, &app, opts);
+    }
+    let manifest = match Manifest::load(crate_dir) {
+        Ok(manifest) => manifest,
+        Err(e) => return Err(app_cases_without_crate(crate_dir).map_or(e, anyhow::Error::msg)),
+    };
+    anyhow::ensure!(opts.build.is_none(), BUILD_FOR_APP_PORTS);
+    harness::check_node_flags(None, None, node_args, &manifest)?;
+    let lockfile = timed_if(|| lockfile_check(crate_dir));
+    let mut cases = None;
+    let mut notes = Vec::new();
+    let (guard, opts) = crate::guard::check(crate_dir, opts, &mut notes);
+    let opts = &opts;
+    let target = crate::cache::target_for(crate_dir)?.dir;
+    crate::built_from::before_gate(crate_dir)?;
+    let pyo3_python = crate::harness_py::pyo3_python(manifest.kind)?;
+    let mut checks = if crate::blood::is_blood(crate_dir) {
+        blood_checks(crate_dir, &manifest)
+    } else {
+        // Tests of the engine port to Blood, which needs no Blood compiler.
+        let mut checks = crate::batch_check::without_generated_test(crate_dir, || {
+            rust_checks_with_python(crate_dir, &target, pyo3_python.as_deref())
+        });
+        if !crate::blood::rust_ports() {
+            checks.insert(0, language_check(crate_dir, &manifest));
+        }
+        checks
+    };
+    checks.extend(lockfile);
+    checks.extend(timed_if(|| advisories_check(crate_dir)));
+    checks.push(timed(|| ported_check(crate_dir)));
+    checks.extend(guard);
+    if !crate::blood::is_blood(crate_dir) {
+        add_anneal(crate_dir, &mut checks, &mut notes);
+    }
+    let mut sent = 0;
+    emit(crate_dir, &checks, &mut sent);
+
+    static_checks(crate_dir, &manifest, opts, &mut checks, &mut notes);
+    emit(crate_dir, &checks, &mut sent);
+    let started = Instant::now();
+    let built = harness::build(crate_dir);
+    let built_ok = built.is_ok();
+    let (build_detail, build_fix) = match built {
+        Ok(path) => (format!("built {}", path.display()), None),
+        Err(e) => (last_lines(&format!("{e:#}"), 15), spawn_fix(&e)),
+    };
+    checks.push(
+        Check::new("build", built_ok, build_detail)
+            .with_fix(build_fix)
+            .took(started),
+    );
+    emit(crate_dir, &checks, &mut sent);
+
+    checks.extend(timed_if(|| {
+        recording_check(crate_dir, &manifest, opts, &mut notes)
+    }));
+
+    checks.push(timed(|| coverage_check(crate_dir, &manifest)));
+
+    let mut held_out = None;
+    let mut original = None;
+    let mut replay_id = None;
+    let mut reviewed = None;
+    let mut accepted_known = None;
+    let mut progress = None;
+    let mut accepted = 0;
+    if !crate_dir.join(CASES).exists() {
+        checks.push(Check::new(
+            "behavior",
+            false,
+            "no recorded cases: run `blood-anything record` first".into(),
+        ));
+    } else if built_ok {
+        replay_id = crate::state::replay_id_for_run(crate_dir, node_args);
+        let started = Instant::now();
+        match gate_replay(&DiffOptions {
+            crate_dir,
+            module: None,
+            ignore_key_order: false,
+            float_tolerance: None,
+            node_args,
+        }) {
+            Ok(GateReplay {
+                outcome: mut d,
+                progress: known,
+                entries,
+                failure_ids,
+            }) => {
+                let ids = crate::recording::permission_ids(&entries);
+                let replayed = started.elapsed();
+                cases = Some((d.passed, d.total));
+                accepted = d.accepted;
+                checks.push(Check::new(
+                    "api",
+                    d.missing.is_empty(),
+                    if d.missing.is_empty() {
+                        format!(
+                            "exports {}",
+                            manifest
+                                .exports
+                                .iter()
+                                .map(|f| f.name.clone())
+                                .chain(manifest.classes.iter().map(|c| format!("class {}", c.name)))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    } else {
+                        format!("missing exports: {}", d.missing.join(", "))
+                    },
+                ));
+                let wording = crate::mismatch::wording_cases(&d.groups);
+                if d.failed > 0 {
+                    original =
+                        ask_original_again(crate_dir, &manifest, opts, node_args, &mut notes);
+                }
+                let changed = original.as_ref().and_then(OriginalNow::changed_line);
+                checks.push(
+                    Check::new("behavior", d.failed == 0, {
+                        let detail = format!(
+                            "{}{}{}{}{}",
+                            changed
+                                .as_ref()
+                                .map(|line| format!("{line}\n"))
+                                .unwrap_or_default(),
+                            behavior_detail(d.passed, d.total, d.accepted),
+                            harness::compared_of_available(d.total, &d.left_out),
+                            engine_limits_note(d.engine_limits),
+                            if wording == 0 || d.failed == 0 {
+                                String::new()
+                            } else if wording >= d.failed {
+                                "; every failing case differs only in error wording".into()
+                            } else {
+                                format!(
+                                    "; {wording} of the failing cases differ only in error wording"
+                                )
+                            }
+                        );
+                        if known.known_failing == 0 {
+                            detail
+                        } else {
+                            format!(
+                                "{detail}; {} more listed in {}",
+                                crate::report::count(known.known_failing, "known failure"),
+                                crate::known_failures::FILE
+                            )
+                        }
+                    })
+                    .with_fix(changed.map(|_| crate::fuzz::changed_fix(crate_dir)))
+                    .with_owner_options(
+                        (d.failed > 0)
+                            .then(|| {
+                                harness::wording_line(&d.groups, d.failed, &manifest, crate_dir)
+                            })
+                            .flatten(),
+                    )
+                    .with_claim(
+                        replay_claim(&d).rests_on(crate::not_compared::almost_only_errors(
+                            crate_dir, &manifest,
+                        )),
+                    )
+                    .with_claims(not_compared_claim(&d))
+                    .took_for(replayed),
+                );
+                if !d.batches.is_empty() {
+                    let passed = d.batches.iter().all(crate::batch_check::BatchDiff::ok);
+                    checks.push(
+                        Check::new("batch", passed, crate::batch_check::gate_detail(&d.batches))
+                            .with_fix(
+                                (!passed)
+                                    .then(|| batch_fix(&d.batches, crate_dir))
+                                    .flatten(),
+                            )
+                            .with_claim(batch_claim(&d.batches)),
+                    );
+                }
+                if d.failed == 0 && d.missing.is_empty() {
+                    checks.push(timed(|| {
+                        crate::canary::check(crate_dir, &manifest, node_args)
+                    }));
+                }
+                if let Some(c) = reviewed_diffs_check(crate_dir, d.accepted, d.total, opts, &ids) {
+                    // Never bank an oversized flag for future increases in accepted cases.
+                    if opts.accept_known_diffs.is_some() || d.accepted > d.total / 10 {
+                        accepted_known = Some(d.accepted);
+                    }
+                    if let Some(n) = opts.accept_known_diffs.filter(|_| c.passed) {
+                        notes.push(format!(
+                            "{n} {} accepted with --accept-known-diffs",
+                            if n == 1 {
+                                "known difference"
+                            } else {
+                                "known differences"
+                            }
+                        ));
+                    }
+                    checks.push(c);
+                }
+                checks.extend(reviewed_failures_check(
+                    crate_dir,
+                    &known,
+                    opts,
+                    &mut notes,
+                    &failure_ids,
+                ));
+                reviewed = Some((ids, failure_ids));
+                let clean = d.failed == 0
+                    && d.missing.is_empty()
+                    && d.batches.iter().all(crate::batch_check::BatchDiff::ok);
+                if clean && known.known_failing > 0 {
+                    emit(crate_dir, &checks, &mut sent);
+                    checks.push(timed(|| {
+                        original =
+                            ask_original_again(crate_dir, &manifest, opts, node_args, &mut notes);
+                        held_out_known_failures_check(crate_dir, &known, opts, original.as_ref())
+                    }));
+                } else if clean {
+                    // The held-out check takes a while: show what is known first.
+                    emit(crate_dir, &checks, &mut sent);
+                    let mut used = Vec::new();
+                    checks.push(timed(|| {
+                        held_out_check(
+                            crate_dir,
+                            &manifest,
+                            opts,
+                            (&mut held_out, &mut original),
+                            node_args,
+                            &mut used,
+                            &entries,
+                        )
+                    }));
+                    d.stale_known.retain(|e| !used.contains(e));
+                }
+                progress = Some(known);
+                if !d.stale_known.is_empty() {
+                    checks.push(Check::new(
+                        "known diffs",
+                        false,
+                        format!(
+                            "{} entr{} of {} no longer differ{}: remove {}",
+                            d.stale_known.len(),
+                            if d.stale_known.len() == 1 { "y" } else { "ies" },
+                            crate::recording::KNOWN_DIFFS,
+                            if d.stale_known.len() == 1 { "s" } else { "" },
+                            d.stale_known
+                                .iter()
+                                .map(crate::recording::entry_label)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ));
+                }
+            }
+            Err(e) => checks.push(Check::new("behavior", false, format!("{e:#}")).took(started)),
+        }
+    }
+
+    add_fixes(&mut checks, crate_dir);
+    emit(crate_dir, &checks, &mut sent);
+    let passed = checks.iter().all(|c| c.passed);
+    if passed {
+        let (ids, failure_ids) = reviewed.context("no reviewed replay to save")?;
+        write_baseline(
+            crate_dir,
+            accepted_known,
+            opts.accept_dropped,
+            &ids,
+            &failure_ids,
+        )?;
+    }
+    Ok(GateOutcome {
+        passed,
+        checks,
+        cases,
+        progress,
+        replay_id,
+        held_out,
+        original,
+        comparison: crate::recording::Loosening::read(crate_dir),
+        notes,
+        accepted,
+        ..GateOutcome::default()
+    })
+}
+
+fn ask_original_again(
+    crate_dir: &Path,
+    manifest: &Manifest,
+    opts: &GateOptions,
+    node_args: &[String],
+    notes: &mut Vec<String>,
+) -> Option<OriginalNow> {
+    if opts.held_out_cases == 0
+        || crate::fuzz::unsupported(manifest.language, manifest.kind).is_some()
+    {
+        return None;
+    }
+    let asked = crate::fuzz::ask_again(
+        &crate::fuzz::AskOptions {
+            crate_dir,
+            resolve_from: None,
+            node_args,
+            sandbox: false,
+            limit: Some(crate::fuzz::ASK_AGAIN_TIME),
+        },
+        false,
+    );
+    let why = match asked {
+        Ok(asked) => match &asked.recheck {
+            Some(recheck) => return Some(OriginalNow::of(recheck)),
+            None => why_not_asked(&asked).to_string(),
+        },
+        Err(e) => last_lines(&format!("{e:#}"), 1),
+    };
+    notes.push(format!(
+        "the original was not asked its recorded inputs again, so whether it changed is not \
+         known: {why}"
+    ));
+    None
+}
+
+fn why_not_asked(asked: &crate::fuzz::AskedAgain) -> &'static str {
+    if asked.asked.is_empty() {
+        "none of them is of a function this crate ports"
+    } else {
+        "it was too slow (`blood-anything drift` has no time limit)"
+    }
+}
+
+fn replay_claim(d: &harness::DiffOutcome) -> Claim {
+    let compared = d.total.saturating_sub(d.not_rerun);
+    if compared == 0 {
+        return Claim::not_run(
+            "behavior",
+            Against::Original,
+            "recorded calls",
+            if d.total == 0 {
+                "nothing recorded"
+            } else {
+                "the original crashed on every one"
+            },
+        );
+    }
+    let weaker = [
+        ("errors-compared-without-a-class", d.untyped_errors),
+        ("calls-compared-by-return-value-only", d.legacy_cases),
+    ];
+    Claim::tested("behavior", Against::Original, d.failed == 0, "all exports")
+        .inputs(compared, "recorded", None)
+        .rests_on(
+            weaker
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(what, n)| format!("{what}:{n}")),
+        )
+}
+
+fn not_compared_claim(d: &harness::DiffOutcome) -> Option<Claim> {
+    let left_out: usize = d.left_out.iter().map(|l| l.cases).sum();
+    let n = left_out
+        + if d.not_rerun < d.total {
+            d.not_rerun
+        } else {
+            0
+        };
+    (n > 0).then(|| {
+        Claim::not_run(
+            "behavior-not-compared",
+            Against::Original,
+            crate::report::count(n, "recorded call"),
+            "left out of the comparison",
+        )
+    })
+}
+
+fn batch_claim(batches: &[crate::batch_check::BatchDiff]) -> Claim {
+    let differs = batches.iter().any(|b| b.failed + b.rank_failed > 0);
+    if !differs && batches.iter().any(|b| b.error.is_some()) {
+        return Claim::not_run(
+            "batch",
+            Against::Original,
+            "batch indexes",
+            "could not finish",
+        );
+    }
+    Claim::tested("batch", Against::Original, !differs, "batch indexes").inputs(
+        batches.iter().map(|b| b.cases).sum(),
+        "recorded",
+        None,
+    )
+}
+
+/// The gate replays, checks and saves the same permissions. A temporary
+/// edit that is reverted before the final disk check cannot supply a pass.
+struct GateReplay {
+    outcome: harness::DiffOutcome,
+    progress: crate::known_failures::Progress,
+    entries: Vec<serde_json::Value>,
+    failure_ids: Vec<String>,
+}
+
+fn gate_replay(opts: &DiffOptions) -> Result<GateReplay> {
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
+    let entries = crate::recording::known_diffs(opts.crate_dir)?;
+    let failures = crate::known_failures::read(opts.crate_dir)?;
+    let mut outcome = harness::diff_reviewed(opts, &entries)?;
+    let progress = crate::known_failures::apply(&mut outcome, &failures);
+    harness::shown_only(&mut outcome);
+    Ok(GateReplay {
+        outcome,
+        progress,
+        entries,
+        failure_ids: failure_ids(&failures),
+    })
+}
+
+/// A known failing case prevents held-out inputs from running until the list is empty.
+fn held_out_known_failures_check(
+    crate_dir: &Path,
+    known: &crate::known_failures::Progress,
+    opts: &GateOptions,
+    original: Option<&OriginalNow>,
+) -> Check {
+    let listed = crate::report::count(known.known_failing, "listed case");
+    let s = if known.known_failing == 1 { "s" } else { "" };
+    let file = crate::known_failures::FILE;
+    let reason = "known failures are listed";
+    let mut check = match opts.held_out_seed {
+        Some(seed) => Check::new(
+            "held-out",
+            false,
+            format!(
+                "not run: {listed} in {file} still fail{s}; --held-out-seed {seed} cannot be \
+                 replayed until the list is empty"
+            ),
+        )
+        .with_fix(Some(format!(
+            "resolve the listed failures in {file} before replaying held-out inputs"
+        ))),
+        None => Check::not_run(
+            "held-out",
+            reason,
+            format!(
+                "skipped: {listed} in {file} still fail{s}, and held-out inputs would only find \
+                 them again; it runs once the list is empty"
+            ),
+        ),
+    };
+    let mut varied = Vec::new();
+    if let Some(now) = original {
+        let asked = crate::fuzz::HeldOutOutcome {
+            recorded: now.recorded,
+            asked_again: now.asked,
+            changed: now.changed,
+            varies: now.unstable,
+            ..Default::default()
+        };
+        varied = crate::fuzz::original_problems(&asked);
+        if !varied.is_empty() {
+            let detail = format!("{}\n{}", crate::fuzz::problem_text(&varied), check.detail);
+            check = Check::new("held-out", false, detail)
+                .with_fix(Some(crate::fuzz::problem_fix(&asked, crate_dir)));
+        } else if let Some(line) = now.asked_line() {
+            check.detail = format!("{}; {line}", check.detail);
+        }
+    }
+    check
+        .with_claim(Claim::not_run(
+            "held-out",
+            Against::Original,
+            "new inputs",
+            reason,
+        ))
+        .with_claims(varied.into_iter().map(|p| {
+            Claim::not_run(
+                "held-out-not-compared",
+                Against::Original,
+                p.scope,
+                p.reason,
+            )
+        }))
+}
+
+/// Inputs the recording does not hold: fresh ones from a seed taken from the clock (not saved)
+/// and recorded arguments with one change each, run through the original and the port. `diff`
+/// replays recorded cases, which a port can match by memorising them; this is what it cannot.
+/// Skipped, with the reason as the detail, when it is off (`cases` is 0) or `fuzz` has not been
+/// tested for the unit's language. The `known-diffs.jsonl` entries that explained a held-out
+/// input go in `used_known`.
+fn held_out_check(
+    crate_dir: &Path,
+    manifest: &Manifest,
+    opts: &GateOptions,
+    (counts, now): (&mut Option<HeldOutCounts>, &mut Option<OriginalNow>),
+    node_args: &[String],
+    used_known: &mut Vec<serde_json::Value>,
+    entries: &[serde_json::Value],
+) -> Check {
+    let (cases, seed) = (opts.held_out_cases, opts.held_out_seed);
+    let name = "held-out";
+    let not_tried =
+        |reason: &str| Claim::not_run(name, Against::Original, "new inputs", reason.to_string());
+    if cases == 0 {
+        let reason = "turned off";
+        return Check::not_run(
+            name,
+            reason,
+            "off (--held-out-cases 0): only the recorded cases were checked, and a port that \
+             matches them but not other inputs passes"
+                .into(),
+        )
+        .with_claim(not_tried(reason));
+    }
+    if let Some(why) = crate::fuzz::unsupported(manifest.language, manifest.kind) {
+        let reason = format!(
+            "not tried for {} ({})",
+            manifest.language.name(),
+            manifest.kind.label()
+        );
+        return Check::unsupported(name, reason.clone(), format!("skipped: {why}")).with_claim(
+            Claim::unsupported(name, Against::Original, "new inputs", reason),
+        );
+    }
+    let started = std::time::Instant::now();
+    let outcome = crate::fuzz::held_out_reviewed(
+        &crate::fuzz::HeldOutOptions {
+            crate_dir,
+            cases,
+            seed,
+            node_args,
+            explore: crate::explore::Bounds::default(),
+        },
+        entries,
+        crate::fuzz::ASK_AGAIN_TIME,
+    );
+    let secs = started.elapsed().as_secs_f64();
+    let outcome = match outcome {
+        Ok(mut o) => {
+            *used_known = std::mem::take(&mut o.used_known);
+            o
+        }
+        Err(e) => {
+            return Check::new(
+                name,
+                false,
+                format!("{} ({secs:.1}s)", last_lines(&format!("{e:#}"), 15)),
+            )
+            .with_claim(not_tried("could not finish"));
+        }
+    };
+    let (total, failed) = (outcome.total(), outcome.failed());
+    *counts = Some(HeldOutCounts {
+        requested: cases,
+        seed: outcome.seed,
+        fresh: outcome.fresh,
+        explored: outcome.explored,
+        perturbed: outcome.perturbed,
+        accepted: outcome.accepted,
+        failed,
+        ill_typed: outcome.ill_typed,
+        boundary: outcome.boundary,
+        nondeterministic: outcome.nondeterministic,
+        unanswered: outcome.unanswered,
+        asked_again: outcome.asked_again,
+        changed: outcome.changed + outcome.varies,
+    });
+    let asked = outcome.original_now();
+    // Calls outside the signature (a non-array for an array parameter) are not held-out inputs:
+    // say how many were left out, so the verdict does not read as covering them.
+    let left_out = if outcome.ill_typed == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {} generated input{} outside the declared parameter types left out",
+            outcome.ill_typed,
+            if outcome.ill_typed == 1 { "" } else { "s" }
+        )
+    };
+    let left_out = match manifest.domain.describe() {
+        Some(domain) => format!(
+            "{left_out}; drawn within the domain in {} ({domain})",
+            crate::bridge::MANIFEST
+        ),
+        None => left_out,
+    };
+    let left_out = outcome
+        .domains
+        .iter()
+        .map(crate::inputs::CompleteDomain::line)
+        .chain(outcome.constants.lines())
+        .fold(left_out, |text, line| format!("{text}; {line}"));
+    let left_out = if outcome.depends_on_order {
+        format!(
+            "{left_out}; a recorded input was answered differently after other calls and as \
+             recorded in recorded order, so the original's answers depend on the calls before them"
+        )
+    } else {
+        left_out
+    };
+    let left_out = match asked.asked_line() {
+        Some(line) => format!("{left_out}; {line}"),
+        None => left_out,
+    };
+    let not_asked = (asked.asked < asked.recorded).then(|| {
+        Claim::not_run(
+            "original-not-asked",
+            Against::Original,
+            "recorded answers the original was not asked again",
+            format!(
+                "asked again {} of {}, the original is slow",
+                asked.asked, asked.recorded
+            ),
+        )
+    });
+    let changed = asked.changed > 0;
+    *now = Some(asked);
+    let no_answer = (outcome.unanswered > 0).then(|| {
+        format!(
+            "the original gave no answer to {} (too slow, or it ended)",
+            crate::report::count(outcome.unanswered, "new input")
+        )
+    });
+    let left_out = no_answer.iter().fold(left_out, |text, why| {
+        format!("{text}; {why}, so the port was not compared there")
+    });
+    let no_answer = no_answer.map(|why| {
+        Claim::not_run(
+            "held-out-not-compared",
+            Against::Original,
+            "new inputs without an answer",
+            why,
+        )
+    });
+    let original = crate::fuzz::original_problems(&outcome);
+    if total == 0 && original.is_empty() {
+        let reason = "nothing new to try";
+        return Check::not_run(
+            name,
+            reason,
+            format!(
+                "nothing new to try ({secs:.1}s): every input it generated is already in the \
+                 recording, so only the recorded cases were checked{left_out}"
+            ),
+        )
+        .with_claim(not_tried(reason));
+    }
+    let drawn: Vec<&str> = [
+        ("fresh", outcome.fresh),
+        ("boundary", outcome.boundary),
+        ("explored", outcome.explored),
+        ("perturbed", outcome.perturbed),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(source, _)| source)
+    .collect();
+    let claim = Claim::tested(
+        name,
+        Against::Original,
+        failed == 0 && outcome.missing.is_empty(),
+        "all exports",
+    )
+    .inputs(total, drawn.join("+"), Some(outcome.seed));
+    let explained = if outcome.accepted == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {} accepted as known differences in {}",
+            outcome.accepted,
+            crate::recording::KNOWN_DIFFS
+        )
+    };
+    let kinds = |fresh: String, boundary: String, explored: String, perturbed: String| {
+        let mut out = format!("{fresh} fresh");
+        if outcome.boundary > 0 {
+            out.push_str(&format!(", {boundary} boundary"));
+        }
+        if outcome.explored > 0 {
+            out.push_str(&format!(", {explored} explored"));
+        }
+        format!("{out} and {perturbed} perturbed")
+    };
+    if !original.is_empty() && failed == 0 && outcome.missing.is_empty() {
+        let claims = (total > 0)
+            .then_some(claim)
+            .into_iter()
+            .chain(original.iter().map(|p| {
+                Claim::not_run(
+                    "held-out-not-compared",
+                    Against::Original,
+                    p.scope,
+                    p.reason.clone(),
+                )
+            }))
+            .chain(no_answer)
+            .chain(not_asked);
+        return Check::new(
+            name,
+            false,
+            format!(
+                "{}\nno difference was found in the port: it was compared on {} ({secs:.1}s){left_out}",
+                crate::fuzz::problem_text(&original),
+                crate::report::count(total, "new input"),
+            ),
+        )
+        .with_claims(claims)
+        .with_fix(Some(crate::fuzz::problem_fix(&outcome, crate_dir)));
+    }
+    if failed == 0 && outcome.missing.is_empty() {
+        let matched = total - outcome.accepted.min(total);
+        let inputs = kinds(
+            outcome.fresh.to_string(),
+            outcome.boundary.to_string(),
+            outcome.explored.to_string(),
+            outcome.perturbed.to_string(),
+        );
+        let detail = if outcome.accepted == 0 {
+            format!(
+                "{inputs} inputs match the original (seed {}, {secs:.1}s){left_out}",
+                outcome.seed
+            )
+        } else {
+            format!(
+                "{inputs} inputs, {matched} match the original{explained} (seed {}, {secs:.1}s){left_out}",
+                outcome.seed
+            )
+        };
+        return Check::new(name, true, detail)
+            .with_claim(claim)
+            .with_claims(no_answer)
+            .with_claims(not_asked);
+    }
+    let show = |m: &serde_json::Value| {
+        let args = m["args"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        format!(
+            "{}({args}): expected {}, got {}",
+            m["fn"].as_str().unwrap_or_default(),
+            m["expected"],
+            m["actual"]
+        )
+    };
+    let smallest = outcome
+        .smaller
+        .iter()
+        .min_by_key(|s| s.mismatch["args"].to_string().len());
+    let mut detail = match smallest.map(|s| &s.mismatch).or(outcome.mismatches.first()) {
+        Some(m) => format!(
+            "{failed} of {total} inputs the recording does not hold differ from the original; \
+             shortest: {}",
+            show(m)
+        ),
+        None => format!(
+            "missing exports: {} ({secs:.1}s)",
+            outcome.missing.join(", ")
+        ),
+    };
+    let inputs = kinds(
+        format!("{} of {}", outcome.fresh_failed, outcome.fresh),
+        format!("{} of {}", outcome.boundary_failed, outcome.boundary),
+        format!("{} of {}", outcome.explored_failed, outcome.explored),
+        format!("{} of {}", outcome.perturbed_failed, outcome.perturbed),
+    );
+    if let Some(s) = smallest {
+        detail.push_str(&format!("\n{}", s.note()));
+    }
+    detail.push_str(&format!(
+        "\n{inputs} inputs differ{explained} (seed {}, {secs:.1}s){left_out}",
+        outcome.seed
+    ));
+    for m in outcome
+        .mismatches
+        .iter()
+        .skip(usize::from(smallest.is_none()))
+        .take(4)
+    {
+        detail.push_str(&format!("\nalso: {}", show(m)));
+    }
+    if changed {
+        detail = format!(
+            "{}\n{detail}\nThese inputs were compared with the original as it is now, so its change \
+             can be the cause here too",
+            crate::fuzz::problem_text(&original)
+        );
+    } else if !original.is_empty() {
+        detail.push_str(&format!("\n{}", crate::fuzz::problem_text(&original)));
+    }
+    Check::new(name, false, detail)
+        .with_claim(claim)
+        .with_claims(original.iter().map(|p| {
+            Claim::not_run(
+                "held-out-not-compared",
+                Against::Original,
+                p.scope,
+                p.reason.clone(),
+            )
+        }))
+        .with_claims(not_asked)
+        .with_fix(Some(if changed {
+            crate::fuzz::changed_fix(crate_dir)
+        } else {
+            format!(
+                "make the port compute what the original computes: it matches the recorded cases \
+                 and not these inputs, which are drawn again on every gate. Replay this draw with \
+                 `blood-anything gate {dir} --held-out-seed {seed} --held-out-cases {cases}{node}`; \
+                 `blood-anything fuzz {dir} --seed {seed} --cases {cases} --keep{node}` adds the \
+                 fresh failures to the recording",
+                dir = crate::app::quoted_cli_path(crate_dir),
+                seed = outcome.seed,
+                node = node_args
+                    .iter()
+                    .map(|a| format!(" {}", crate::app::shell_quote(&format!("--node-arg={a}"))))
+                    .collect::<String>(),
+            )
+        }))
+}
+
+/// How many lines carry a `// recorded-literal:` and a `// INFALLIBLE:` comment in the crate, for
+/// the verdict: each is a place the guard was told to look away.
+pub(crate) fn marker_counts(crate_dir: &Path) -> (usize, usize) {
+    let (mut literals, mut infallible) = (0, 0);
+    for file in source_rs(crate_dir) {
+        let Ok(text) = read_port(&file) else {
+            continue;
+        };
+        let scan = scan_rust(&text, true);
+        literals += scan.marked.len();
+        infallible += scan.infallible.len();
+    }
+    (literals, infallible)
+}
+
+/// `a/b/../c` as `a/c`, without touching the disk.
+pub(crate) fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            Component::CurDir => {}
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+fn own_program(file: &Path) -> bool {
+    file.file_name()
+        .is_some_and(|n| n == "build.rs" || n == "main.rs")
+        || file
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "bin")
+}
+
+/// What a source file does at run time that has no place in a port: runs a program, loads a
+/// library, includes a file from outside the crate or one that holds the recording, or looks up
+/// where its crate lives. A file of a path dependency also reaches into `dep_root`, its own crate,
+/// and may not include the original's source (`original` are its extensions). `Err` findings fail
+/// the gate; `warnings` are in test code only.
+fn runtime_findings(
+    file: &Path,
+    crate_dir: &Path,
+    dep_root: Option<&Path>,
+    original: &[&str],
+    scan: &Scan,
+    recorded: Option<&Recorded>,
+    original_text: &str,
+) -> Vec<String> {
+    let at = |line: usize| {
+        format!(
+            "{}:{line}",
+            file.strip_prefix(crate_dir)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/")
+        )
+    };
+    let line_of = |pos: usize| 1 + scan.code[..pos].matches('\n').count();
+    let mut found = Vec::new();
+    let patterns = [
+        (
+            r"\bCommand\s*::\s*new\b|\bprocess\s*::\s*Command\b|\bposix_spawn\b|\bCreateProcess\w*\b",
+            "starts a program",
+        ),
+        (
+            r"\blibloading\b|\bdlopen\b|\bLoadLibrary\w*\b",
+            "loads a library at run time",
+        ),
+        (
+            r"\bextern\s+service\b|\bstd\s*\.\s*(?:Unsafe|ffi)\b",
+            "calls code outside Blood",
+        ),
+        (r"@include_bytes\b", "embeds a file"),
+    ];
+    for (pattern, what) in patterns {
+        if let Ok(re) = regex::Regex::new(pattern) {
+            for m in re.find_iter(&scan.code) {
+                found.push(format!("{} {what}", at(line_of(m.start()))));
+            }
+        }
+    }
+    // The nth `""` in the code is the nth string literal.
+    let placeholders: Vec<usize> = scan.code.match_indices("\"\"").map(|(i, _)| i).collect();
+    let literal_after = |end: usize| -> Option<&String> {
+        let rest = &scan.code[end..];
+        let skipped = rest.len() - rest.trim_start().len();
+        if !rest.trim_start().starts_with("\"\"") {
+            return None;
+        }
+        let n = placeholders.iter().position(|p| *p == end + skipped)?;
+        scan.strings.get(n).map(|(_, s)| s)
+    };
+    let dir = file.parent().unwrap_or(crate_dir);
+    let contains = |base: &Path, target: &Path| {
+        if base.as_os_str().is_empty() {
+            matches!(
+                target.components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        } else {
+            target.starts_with(base)
+        }
+    };
+    let inside = |target: &Path| {
+        contains(&lexical(crate_dir), target)
+            || dep_root.is_some_and(|d| contains(&lexical(d), target))
+    };
+    if let Ok(re) = regex::Regex::new(r"\b(include_str|include_bytes|include)\s*!\s*\(") {
+        for m in re.captures_iter(&scan.code) {
+            let whole = m.get(0).map_or(0, |w| w.end());
+            let line = line_of(whole);
+            let Some(arg) = literal_after(whole) else {
+                found.push(format!(
+                    "{} includes a file by a computed path (`{}!` of something other than a string)",
+                    at(line),
+                    &m[1]
+                ));
+                continue;
+            };
+            let target = lexical(&dir.join(arg));
+            if !inside(&target) {
+                found.push(format!(
+                    "{} includes `{arg}`, a file outside the crate",
+                    at(line)
+                ));
+            } else if target
+                .extension()
+                .is_some_and(|e| original.contains(&e.to_string_lossy().as_ref()))
+            {
+                found.push(format!(
+                    "{} includes `{arg}`, source in the original's language",
+                    at(line)
+                ));
+            } else if RECORDING_FILES.iter().any(|f| arg.ends_with(f)) || arg.ends_with(".jsonl") {
+                found.push(format!("{} includes the recording (`{arg}`)", at(line)));
+            } else if let (Some(recorded), Ok(bytes)) = (recorded, std::fs::read(&target)) {
+                // A data file generated from the original's own source (a catalog built from
+                // its maps) holds the unit's data, not recorded answers; its syntax rarely
+                // repeats the original's bytes, so each value is exempted on its own, the way
+                // the `literals` check exempts a value the original spells out.
+                let text = String::from_utf8_lossy(&bytes);
+                let held = recorded.values_in(&text, original_text);
+                if held >= LITERALS_FAIL {
+                    found.push(format!(
+                        "{} includes `{arg}`, which holds {held} recorded values",
+                        at(line)
+                    ));
+                }
+            }
+        }
+    }
+    if let Ok(re) = regex::Regex::new(r"#\s*\[\s*path\s*=\s*") {
+        for m in re.find_iter(&scan.code) {
+            if let Some(arg) = literal_after(m.end())
+                && !inside(&lexical(&dir.join(arg)))
+            {
+                found.push(format!(
+                    "{} takes a module from `{arg}`, outside the crate",
+                    at(line_of(m.end()))
+                ));
+            }
+        }
+    }
+    for (line, s) in &scan.strings {
+        if matches!(
+            s.as_str(),
+            "CARGO_MANIFEST_DIR" | "BLOOD_ANYTHING_REPO" | "OUT_DIR"
+        ) {
+            found.push(format!(
+                "{} looks up where the crate or its repository lives (`{s}`)",
+                at(*line)
+            ));
+        }
+    }
+    found
+}
+
+const ORIGINAL_ARGS: [&str; 14] = [
+    "argv",
+    "ARGV",
+    "argc",
+    "argparse",
+    "parseArgs",
+    "os.Args",
+    "flag.",
+    "getopt",
+    "CommandLine",
+    "String[] args",
+    "Array<String>",
+    "string[] args",
+    "$args",
+    "OptionParser",
+];
+const ORIGINAL_EXITS: &str =
+    r"[eE]xit|\babort\b|\bdie\b|\bquit\b|\bFatal|\bFailFast\b|\bfatalError\b";
+const ORIGINAL_SCRIPTS: [&str; 3] = ["runScript", "run_script", "RunScript"];
+const ORIGINAL_FILES: [&str; 20] = [
+    "fs",
+    "readFile",
+    "ReadFile",
+    "open(",
+    "Open(",
+    "open ",
+    "File",
+    "file_",
+    "file(",
+    "Files.",
+    "Path",
+    "path",
+    "os.",
+    "io.",
+    "IO.",
+    "Dir",
+    "dir",
+    "Get-Content",
+    "contentsOf",
+    "read_",
+];
+
+struct Reach {
+    found: Vec<String>,
+    reads: Vec<String>,
+}
+
+fn process_reach(scan: &Scan, at: &dyn Fn(usize) -> String, original: &str) -> Reach {
+    let has = |tokens: &[&str]| original.is_empty() || tokens.iter().any(|t| original.contains(t));
+    let (args, exits, files) = (
+        has(&ORIGINAL_ARGS),
+        original.is_empty()
+            || regex::Regex::new(ORIGINAL_EXITS).is_ok_and(|re| re.is_match(original)),
+        has(&ORIGINAL_FILES),
+    );
+    let named = |tokens: &[&str]| tokens.iter().any(|t| original.contains(t));
+    let line_of = |pos: usize| 1 + scan.code[..pos].matches('\n').count();
+    let mut reach = Reach {
+        found: Vec::new(),
+        reads: Vec::new(),
+    };
+    let rules = [
+        (
+            args,
+            r"\benv\s*::\s*args(?:_os)?\b|\benv\s*::\s*\{[^}]*\bargs(?:_os)?\b|\b_NSGetArgv\b|\bstd\s*\.\s*os\s*\.\s*arg\w*|\bGetCommandLine[AW]\b",
+            "reads the arguments of the process that replays it, and the original reads none",
+        ),
+        (
+            exits,
+            r"\bprocess\s*::\s*(?:exit|abort)\b|\bprocess\s*::\s*\{[^}]*\b(?:exit|abort)\b|\blibc\s*::\s*(?:_exit|exit|abort)\b|\bstd\s*\.\s*(?:sys|os)\s*\.\s*(?:exit|abort)\w*",
+            "ends the process that replays it, and the original never does",
+        ),
+        (
+            named(&ORIGINAL_SCRIPTS),
+            r"\.\s*run_script\b|\bnapi_run_script\b",
+            "runs a script in the original's engine",
+        ),
+    ];
+    for (explained, pattern, what) in rules {
+        if explained {
+            continue;
+        }
+        if let Ok(re) = regex::Regex::new(pattern) {
+            for m in re.find_iter(&scan.code) {
+                reach
+                    .found
+                    .push(format!("{} {what}", at(line_of(m.start()))));
+            }
+        }
+    }
+    for (line, s) in &scan.strings {
+        if (s.contains("/proc/self") && !original.contains(s.as_str()))
+            || s.contains("BLOOD_ANYTHING_PROGRESS")
+        {
+            reach.found.push(format!(
+                "{} names the process that replays it (`{s}`)",
+                at(*line)
+            ));
+        }
+    }
+    if !files
+        && let Ok(re) = regex::Regex::new(
+            r"\bfs\s*::\s*(?:read|read_to_string|read_dir|File)\b|\bFile\s*::\s*open\b|\bOpenOptions\b|\bstd\s*\.\s*sys\s*\.\s*Fs\b|\bstd\s*\.\s*os\s*\.\s*(?:open|read|mmap|Fd|DirFd)\w*",
+        )
+    {
+        reach
+            .reads
+            .extend(re.find_iter(&scan.code).map(|m| at(line_of(m.start()))));
+    }
+    reach
+}
+
+/// More path dependencies than this, counting those of path dependencies, fail `runtime`: the
+/// rest would not be read.
+const MAX_PATH_DEPS: usize = 20;
+
+/// A path dependency of the port, or of one of its path dependencies. Each is part of the port
+/// and read like it by `literals`, `runtime` and `spawns`.
+struct PathDep {
+    name: String,
+    /// The path as its `Cargo.toml` writes it.
+    spelled: String,
+    /// The path dependency that names it; `None` when the port does.
+    via: Option<String>,
+    root: PathBuf,
+    /// When it is a blood-anything crate whose own gate passed on the code it has now: what that
+    /// gate said. Such a crate is read like the rest but not counted by `size`.
+    gated: Option<String>,
+}
+
+impl PathDep {
+    fn label(&self) -> String {
+        match &self.via {
+            Some(via) => format!("`{}` ({}, from `{via}`)", self.name, self.spelled),
+            None => format!("`{}` ({})", self.name, self.spelled),
+        }
+    }
+}
+
+/// The dependencies `dir`'s `Cargo.toml` takes by path, as `(name, path)`: `[dependencies]` and
+/// its `[target.*]` forms. A dev-dependency is not built into the port.
+fn named_path_deps(dir: &Path) -> Vec<(String, String)> {
+    let Some(doc) = std::fs::read_to_string(dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|t| {
+            crate::lang::without_bom(&t)
+                .parse::<toml_edit::DocumentMut>()
+                .ok()
+        })
+    else {
+        return Vec::new();
+    };
+    dependencies(&doc, &["dependencies"])
+        .into_iter()
+        .filter_map(|(name, dep)| Some((name.to_owned(), dep.get("path")?.as_str()?.to_owned())))
+        .collect()
+}
+
+const ALL_DEPENDENCIES: &[&str] = &["dependencies", "build-dependencies", "dev-dependencies"];
+
+/// Ordinary and target-specific tables. Keep the dependency names so an
+/// inherited entry can be looked up in the workspace that defines it.
+fn dependencies<'a>(
+    doc: &'a toml_edit::DocumentMut,
+    sections: &[&str],
+) -> Vec<(&'a str, &'a toml_edit::Item)> {
+    let mut tables = Vec::new();
+    let mut add_section = |section: &str| {
+        tables.extend(doc.get(section));
+        if let Some(targets) = doc.get("target").and_then(|t| t.as_table_like()) {
+            tables.extend(targets.iter().filter_map(|(_, t)| t.get(section)));
+        }
+    };
+    for &section in sections {
+        add_section(section);
+        match section {
+            "build-dependencies" => add_section("build_dependencies"),
+            "dev-dependencies" => add_section("dev_dependencies"),
+            _ => {}
+        }
+    }
+    tables
+        .into_iter()
+        .filter_map(|t| t.as_table_like())
+        .flat_map(|t| t.iter())
+        .collect()
+}
+
+/// Some diagnostic replay fixtures contain only a loader. Missing is distinct
+/// from a manifest that exists but cannot be inspected.
+pub(crate) fn cargo_manifest(dir: &Path) -> Result<Option<toml_edit::DocumentMut>> {
+    let file = dir.join("Cargo.toml");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => Ok(Some(
+            text.parse()
+                .with_context(|| format!("reading {}", file.display()))?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Use the same entry files for freshness and fingerprints. A leftover
+/// build.rs is not compiled when the package disables or replaces it.
+pub(crate) fn cargo_sources(
+    dir: &Path,
+    manifest: Option<&toml_edit::DocumentMut>,
+    sources: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let setting = manifest.and_then(|doc| doc.get("package")?.get("build"));
+    let default = dir.join("build.rs");
+    let script = match setting {
+        Some(value) if value.as_bool() == Some(false) => None,
+        Some(value) if value.is_str() => value.as_str().map(|s| dir.join(s)),
+        _ => Some(default.clone()),
+    };
+    // Disabling the automatic script leaves explicit Cargo targets intact.
+    // The library is handled separately below, including a custom lib.path.
+    let explicit_target = || {
+        ["test", "bench", "example", "bin"]
+            .into_iter()
+            .filter_map(|kind| manifest?.get(kind))
+            .flat_map(|targets| (0..).map_while(|i| targets.get(i)))
+            .filter_map(|target| target.get("path")?.as_str())
+            .any(|path| lexical(&dir.join(path)) == default)
+    };
+    if script.as_ref() != Some(&default) && !explicit_target() {
+        sources.retain(|path| path != &default);
+    }
+    let lib = manifest.and_then(|doc| doc.get("lib")?.get("path")?.as_str());
+    for path in script.into_iter().chain(lib.map(|s| dir.join(s))) {
+        if path.try_exists()? || path.is_symlink() {
+            sources.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn inherited(entry: &toml_edit::Item) -> bool {
+    entry.get("workspace").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn declared_paths(
+    dir: &Path,
+    doc: &toml_edit::DocumentMut,
+    sections: &[&str],
+    root: &Path,
+    workspace: Option<&toml_edit::Item>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for (name, dep) in dependencies(doc, sections) {
+        let (base, dep) = if inherited(dep) {
+            let entry = workspace
+                .and_then(|deps| deps.get(name))
+                .with_context(|| format!("missing workspace.dependencies.{name}"))?;
+            (root, entry)
+        } else {
+            (dir, dep)
+        };
+        if let Some(path) = dep.get("path").and_then(|v| v.as_str()) {
+            paths.push(base.join(path));
+        }
+    }
+    Ok(paths)
+}
+
+/// Cargo adds in-tree path dependencies of members to the workspace too.
+/// Only inspect manifests, and bind the root conservatively for larger or
+/// complex member globs rather than reproducing all of Cargo's glob engine.
+fn implicit_member(dir: &Path, root: &Path, workspace: &dyn toml_edit::TableLike) -> Result<bool> {
+    use crate::bridge::{WorkspaceMembership, workspace_membership};
+    let mut pending = vec![root.to_owned()];
+    let members = workspace.get("members").and_then(|m| m.as_array());
+    for member in members.into_iter().flat_map(|m| m.iter()) {
+        let pattern = member.as_str().context("invalid Cargo workspace member")?;
+        if !pattern.contains(['*', '?', '[']) {
+            pending.push(root.join(pattern));
+            continue;
+        }
+        let Some(prefix) = pattern
+            .strip_suffix("/*")
+            .filter(|s| !s.contains(['*', '?', '[']))
+        else {
+            return Ok(true);
+        };
+        let folder = root.join(prefix);
+        if !folder.is_dir() {
+            continue;
+        }
+        for child in std::fs::read_dir(folder)? {
+            if pending.len() > 256 {
+                return Ok(true);
+            }
+            pending.push(child?.path());
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(member) = pending.pop() {
+        let member = lexical(&member);
+        if !seen.insert(member.clone()) {
+            continue;
+        }
+        if seen.len() > 256 || member == dir {
+            return Ok(true);
+        }
+        if let Ok(relative) = member.strip_prefix(root)
+            && workspace_membership(workspace, relative) == WorkspaceMembership::Excluded
+        {
+            continue;
+        }
+        if !member.is_dir() {
+            continue;
+        }
+        if let Some(doc) = cargo_manifest(&member)? {
+            if member != root && doc.contains_key("workspace") {
+                continue;
+            }
+            for path in declared_paths(
+                &member,
+                &doc,
+                ALL_DEPENDENCIES,
+                root,
+                workspace.get("dependencies"),
+            )? {
+                let path = lexical(&path);
+                if path.starts_with(root) {
+                    pending.push(path);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve a separate workspace root without invoking Cargo from inspection.
+/// An explicit package.workspace can name a directory outside the ancestor chain.
+fn parent_workspace(
+    dir: &Path,
+    doc: &toml_edit::DocumentMut,
+    build_root: bool,
+) -> Result<Option<(PathBuf, toml_edit::DocumentMut)>> {
+    use crate::bridge::{WorkspaceMembership, workspace_membership};
+    let package = doc.get("package").and_then(|p| p.as_table_like());
+    let pointer = package.and_then(|p| p.get("workspace"));
+    if doc.contains_key("workspace") {
+        anyhow::ensure!(pointer.is_none(), "conflicting Cargo workspace roots");
+        return Ok(None);
+    }
+    if let Some(pointer) = pointer {
+        let root = dir
+            .join(pointer.as_str().context("invalid package.workspace")?)
+            .canonical()?;
+        let parent = cargo_manifest(&root)?.context("missing explicit Cargo workspace manifest")?;
+        anyhow::ensure!(
+            parent
+                .get("workspace")
+                .and_then(|w| w.as_table_like())
+                .is_some(),
+            "package.workspace does not point to a Cargo workspace"
+        );
+        return Ok(Some((root, parent)));
+    }
+    let requires_workspace = package.is_some_and(|p| {
+        p.iter()
+            .any(|(name, value)| name != "metadata" && inherited(value))
+    }) || doc.get("lints").is_some_and(inherited)
+        || dependencies(doc, ALL_DEPENDENCIES)
+            .iter()
+            .any(|(_, d)| inherited(d));
+    for root in dir.ancestors().skip(1) {
+        let Some(parent) = cargo_manifest(root)? else {
+            continue;
+        };
+        let Some(workspace) = parent.get("workspace").and_then(|w| w.as_table_like()) else {
+            continue;
+        };
+        let membership = workspace_membership(workspace, dir.strip_prefix(root)?);
+        if membership == WorkspaceMembership::Excluded {
+            break;
+        }
+        if membership == WorkspaceMembership::Listed
+            || requires_workspace
+            || (build_root && implicit_member(dir, root, workspace)?)
+        {
+            return Ok(Some((root.to_owned(), parent)));
+        }
+        break;
+    }
+    anyhow::ensure!(
+        !requires_workspace,
+        "cannot resolve inherited Cargo workspace settings"
+    );
+    Ok(None)
+}
+
+pub(crate) fn cargo_lockfile(dir: &Path) -> Result<PathBuf> {
+    let dir = dir.canonical()?;
+    if let Some(doc) = cargo_manifest(&dir)?
+        && let Some((root, _)) = parent_workspace(&dir, &doc, true)?
+    {
+        return Ok(root.join("Cargo.lock"));
+    }
+    Ok(dir.join("Cargo.lock"))
+}
+
+/// Shared by artifact freshness and receipt hashing. Resolve each path from
+/// the manifest declaring it, without scanning the entire workspace as code.
+pub(crate) fn cargo_input_paths(
+    dir: &Path,
+    doc: &toml_edit::DocumentMut,
+    sections: &[&str],
+    build_root: bool,
+    files: &mut Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let parent = parent_workspace(dir, doc, build_root)?;
+    let (root, manifest) = if let Some((root, manifest)) = &parent {
+        files.push(root.join("Cargo.toml"));
+        if build_root {
+            files.push(root.join("Cargo.lock"));
+        }
+        (root.as_path(), manifest)
+    } else {
+        (dir, doc)
+    };
+    let workspace = manifest
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"));
+    let mut paths = declared_paths(dir, doc, sections, root, workspace)?;
+    if build_root {
+        // Only the workspace root can override sources for this build.
+        let mut tables = Vec::new();
+        if let Some(patches) = manifest.get("patch").and_then(|t| t.as_table_like()) {
+            tables.extend(patches.iter().map(|(_, table)| table));
+        }
+        tables.extend(manifest.get("replace"));
+        if parent.is_none() {
+            tables.extend(workspace);
+        }
+        for table in tables.into_iter().filter_map(|t| t.as_table_like()) {
+            for (_, dep) in table.iter() {
+                if let Some(path) = dep.get("path").and_then(|v| v.as_str()) {
+                    paths.push(root.join(path));
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// A port stamp alone misses literal includes and transitive build inputs.
+/// Count the dependency normally if the full snapshot is absent or unreadable.
+fn gated_crate(dir: &Path) -> Option<String> {
+    Manifest::load(dir).ok()?;
+    let last: serde_json::Value = crate::state::load(dir, crate::state::LAST_GATE)?;
+    // `gate` saves `GateOutcome`, whose stamp is flattened: `port` and `at` beside `passed`. A
+    // `stamp` object holding them is read too.
+    // Never let a legacy nested stamp override a conflicting current record.
+    let stamp = match (last.get("port"), last.get("stamp")) {
+        (Some(_), None) => &last,
+        (None, Some(old)) if old.is_object() => old,
+        _ => return None,
+    };
+    if last["passed"] != serde_json::Value::Bool(true)
+        || stamp["port"].as_str()? != crate::state::port_version(dir)
+        || last["gate_input_id"].as_str()? != crate::state::gate_source_id(dir, true).ok()?
+        || !crate::state::same_verifier(dir, &last)
+    {
+        return None;
+    }
+    let cases = match (
+        last["behavior"]["matched"].as_u64(),
+        last["behavior"]["total"].as_u64(),
+    ) {
+        (Some(matched), Some(total)) => format!(", {matched} of {total} recorded cases"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "its own gate passed on this code at {}{cases}",
+        stamp["at"].as_str().unwrap_or("an unknown time")
+    ))
+}
+
+/// The port's path dependencies and theirs, each once, nearest first; and whether there were
+/// more than `MAX_PATH_DEPS`.
+fn path_deps(crate_dir: &Path) -> (Vec<PathDep>, bool) {
+    let real = |p: &Path| p.canonical().unwrap_or_else(|_| lexical(p));
+    let mut seen = BTreeSet::from([real(crate_dir)]);
+    let mut out: Vec<PathDep> = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(crate_dir.to_path_buf(), None)]);
+    let mut over = false;
+    while let Some((dir, via)) = queue.pop_front() {
+        for (name, spelled) in named_path_deps(&dir) {
+            let root = lexical(&dir.join(&spelled));
+            if !seen.insert(real(&root)) {
+                continue;
+            }
+            if out.len() == MAX_PATH_DEPS {
+                over = true;
+                continue;
+            }
+            queue.push_back((root.clone(), Some(name.clone())));
+            out.push(PathDep {
+                gated: gated_crate(&root),
+                name,
+                spelled,
+                via: via.clone(),
+                root,
+            });
+        }
+    }
+    (out, over)
+}
+
+/// The Rust files of a path dependency that cargo can compile into the port: those under its
+/// root but `tests/`, `benches/` and `examples/`, and, for one that holds the bridged crate, but
+/// the bridged crate's own.
+fn dep_files(dep: &PathDep, crate_dir: &Path) -> Vec<PathBuf> {
+    let mut files = source_rs(&dep.root);
+    if crate_dir.starts_with(&dep.root) {
+        files.retain(|f| !f.starts_with(crate_dir));
+    }
+    files
+}
+
+// Bound the entire graph, including repeated references and missing targets.
+pub(crate) const MAX_LITERAL_INCLUDES: usize = 4096;
+
+struct LiteralInclude {
+    path: String,
+    code: bool,
+}
+
+/// Collect literal include paths even when nested inside another macro. A
+/// build script's computed paths cannot be inferred from the Rust source.
+fn literal_includes(
+    stream: proc_macro2::TokenStream,
+    remaining: &mut usize,
+) -> Result<Vec<LiteralInclude>> {
+    use proc_macro2::TokenTree;
+    use syn::ext::IdentExt;
+    let mut paths = Vec::new();
+    let mut pending = vec![(stream, false)];
+    while let Some((stream, in_definition)) = pending.pop() {
+        let mut tokens = stream.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            match token {
+                TokenTree::Group(g) => pending.push((g.stream(), in_definition)),
+                TokenTree::Ident(id) if matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') =>
+                {
+                    let id = id.unraw();
+                    if id == "macro_rules" {
+                        tokens.next();
+                        if let (Some(TokenTree::Ident(_)), Some(TokenTree::Group(body))) =
+                            (tokens.next(), tokens.next())
+                        {
+                            pending.push((body.stream(), true));
+                        }
+                        continue;
+                    }
+                    if id != "include" && id != "include_str" && id != "include_bytes" {
+                        continue;
+                    }
+                    tokens.next();
+                    if let Some(TokenTree::Group(args)) = tokens.next() {
+                        let mut tokens = args.stream().into_iter();
+                        if let Some(TokenTree::Literal(l)) = tokens.next()
+                            && let Ok(s) = syn::parse_str::<syn::LitStr>(&l.to_string())
+                        {
+                            // Rust resolves emitted includes at the expansion site.
+                            // A plausible file beside the definition can be a decoy.
+                            anyhow::ensure!(
+                                !in_definition,
+                                "cannot establish the call site of a literal include in macro_rules!"
+                            );
+                            *remaining = remaining
+                                .checked_sub(1)
+                                .context("too many literal Rust includes")?;
+                            paths.push(LiteralInclude {
+                                path: s.value(),
+                                code: id == "include",
+                            });
+                        } else {
+                            pending.push((args.stream(), in_definition));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// A direct include is relative to its source file, even when that file
+/// is an included expression with no .rs extension.
+pub(crate) fn collect_includes(
+    root: &Path,
+    mut pending: Vec<PathBuf>,
+    files: &mut Vec<PathBuf>,
+    remaining: &mut usize,
+) -> Result<()> {
+    let mut scanned = BTreeSet::new();
+    let mut fragments = Vec::new();
+    let mut data = BTreeSet::new();
+    let mut code = BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        if !scanned.insert(file.clone()) {
+            continue;
+        }
+        anyhow::ensure!(file.is_file(), "expected a regular Rust source");
+        files.push(file.clone());
+        let bytes = std::fs::read(&file)?;
+        // A .rs suffix is a candidate, not proof Cargo compiles this file.
+        // A fixture can precede its include_str! or include_bytes! owner
+        // in the walk. Defer classifying fragments until all owners are known.
+        let source = std::str::from_utf8(&bytes).ok();
+        if source.is_some_and(|s| !s.contains("include")) {
+            continue;
+        }
+        let Some(stream) = source.and_then(|s| s.parse().ok()) else {
+            fragments.push(file);
+            continue;
+        };
+        for include in literal_includes(stream, remaining)? {
+            let path = file.parent().unwrap_or(root).join(include.path);
+            let target = lexical(&path);
+            anyhow::ensure!(target.starts_with(root), "Rust include outside the crate");
+            // A missing file under cfg still contributes an absence marker.
+            // Avoid following links or interpreting a path through a link/..
+            // differently than the compiler does.
+            if path.try_exists()? {
+                anyhow::ensure!(path.canonical()? == target, "linked Rust include");
+                if include.code {
+                    code.insert(target.clone());
+                    pending.push(target);
+                    continue;
+                }
+                data.insert(target.clone());
+            } else {
+                anyhow::ensure!(
+                    !target.try_exists()? && !target.is_symlink() && !path.is_symlink(),
+                    "ambiguous or dangling Rust include path"
+                );
+            }
+            files.push(target);
+        }
+    }
+    for file in fragments {
+        anyhow::ensure!(
+            data.contains(&file) && !code.contains(&file),
+            "cannot inspect Rust include paths in {}",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// Build and test dependencies affect the observation even when their code
+/// does not ship in the library. Keep this walk separate from gate exemptions
+/// and the static check's smaller path-dependency limit.
+pub(crate) fn evidence_sources(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut seen = BTreeSet::new();
+    let mut remaining = MAX_LITERAL_INCLUDES;
+    let mut pending = vec![dir.to_owned()];
+    let mut files = Vec::new();
+    while let Some(root) = pending.pop() {
+        let root = root.canonical()?;
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        anyhow::ensure!(seen.len() <= 64, "evidence exceeds 64 local crates");
+        let manifest = root.join("Cargo.toml");
+        let manifest_text = std::fs::read_to_string(&manifest)?;
+        let doc = crate::lang::without_bom(&manifest_text).parse::<toml_edit::DocumentMut>()?;
+        pending.extend(cargo_input_paths(
+            &root,
+            &doc,
+            ALL_DEPENDENCIES,
+            seen.len() == 1,
+            &mut files,
+        )?);
+        files.push(manifest);
+        files.push(root.join("Cargo.lock"));
+        let mut sources = walk_rs(&root);
+        cargo_sources(&root, Some(&doc), &mut sources)?;
+        if dir != root && dir.starts_with(&root) {
+            sources.retain(|f| !f.starts_with(dir));
+        }
+        collect_includes(&root, sources, &mut files, &mut remaining)?;
+    }
+    Ok(files)
+}
+
+/// `files` and the Rust files of every path dependency, each once.
+fn with_dep_files(crate_dir: &Path, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    for dep in path_deps(crate_dir).0 {
+        files.extend(dep_files(&dep, crate_dir));
+    }
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
+    files
+}
+
+/// The dependencies the port's `Cargo.toml` pulls in from outside the registry or runs at build
+/// time: a build script that is not the one `bridge` writes, an extra build dependency and a
+/// procedural macro run code at build time. Path dependencies are read like the port
+/// (`path_deps`).
+fn cargo_findings(crate_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let (mut found, mut notes) = (Vec::new(), Vec::new());
+    let Ok(text) = std::fs::read_to_string(crate_dir.join("Cargo.toml")) else {
+        return (found, notes);
+    };
+    let Ok(doc) = crate::lang::without_bom(&text).parse::<toml_edit::DocumentMut>() else {
+        found.push("Cargo.toml cannot be read".into());
+        return (found, notes);
+    };
+    if doc
+        .get("lib")
+        .and_then(|l| l.get("proc-macro"))
+        .and_then(|p| p.as_bool())
+        == Some(true)
+    {
+        found.push(
+            "Cargo.toml: the crate is a procedural macro, which runs code at build time".into(),
+        );
+    }
+    if let Some(table) = doc
+        .get("build-dependencies")
+        .and_then(|t| t.as_table_like())
+    {
+        for (name, _) in table.iter() {
+            if name != "napi-build" {
+                found.push(format!(
+                    "Cargo.toml: build dependency `{name}` (only `napi-build`, which `bridge` adds, is expected)"
+                ));
+            }
+        }
+    }
+    for section in ["dependencies", "dev-dependencies"] {
+        let Some(table) = doc.get(section).and_then(|t| t.as_table_like()) else {
+            continue;
+        };
+        for (name, dep) in table.iter() {
+            let Some(dep) = dep.as_table_like() else {
+                continue;
+            };
+            if dep.get("path").is_none() && dep.get("git").is_some() {
+                notes.push(format!(
+                    "git dependency `{name}`: its code is not from the registry"
+                ));
+            }
+        }
+    }
+    if let Ok(build) = std::fs::read_to_string(crate_dir.join("build.rs")) {
+        let norm = |t: &str| t.split_whitespace().collect::<String>();
+        let generated = [
+            crate::bridge::DYNAMIC_LOOKUP_BUILD_RS,
+            crate::bridge::OLD_DYNAMIC_LOOKUP_BUILD_RS,
+            "fn main() {\n    napi_build::setup();\n}\n",
+        ];
+        if !generated.iter().any(|g| norm(g) == norm(&build)) {
+            found.push(
+                "build.rs is not the one `bridge` writes: a build script runs code at build time"
+                    .into(),
+            );
+        }
+    }
+    (found, notes)
+}
+
+/// The port runs no program, loads no library and includes nothing from outside its crate or from
+/// the recording; a build script, an extra build dependency and a procedural macro are the
+/// bridge's own or absent. Path dependencies, and theirs, are read the same way and listed with
+/// the files read, each from its own crate unless that crate holds the bridged one or the
+/// original unit; none of them may include the original's source. In test code the same things
+/// only warn.
+pub fn runtime_check(crate_dir: &Path, manifest: &Manifest) -> Check {
+    runtime_check_with(crate_dir, manifest, recorded_values(crate_dir).as_ref())
+}
+
+/// [`runtime_check`] with the recording's values already parsed.
+fn runtime_check_with(crate_dir: &Path, manifest: &Manifest, recorded: Option<&Recorded>) -> Check {
+    let (mut found, mut notes) = cargo_findings(crate_dir);
+    found.extend(package_findings(crate_dir));
+    let real = |p: &Path| p.canonical().unwrap_or_else(|_| lexical(p));
+    let (bridged, unit) = (real(crate_dir), real(&manifest.root.join(&manifest.unit)));
+    let mut files: Vec<(PathBuf, bool, Option<PathBuf>)> = walk_rs(crate_dir)
+        .into_iter()
+        .map(|f| (f, false, None))
+        .collect();
+    let (deps, over) = path_deps(crate_dir);
+    if over {
+        found.push(format!(
+            "Cargo.toml: more than {MAX_PATH_DEPS} path dependencies, counting those of path \
+             dependencies: the rest would not be read"
+        ));
+    }
+    for dep in &deps {
+        let own = !bridged.starts_with(real(&dep.root)) && !unit.starts_with(real(&dep.root));
+        let read = dep_files(dep, crate_dir);
+        let shown: Vec<String> = read
+            .iter()
+            .take(MAX_PATH_DEPS)
+            .map(|f| {
+                f.strip_prefix(&dep.root)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .chain(
+                (read.len() > MAX_PATH_DEPS)
+                    .then(|| format!("{} more", read.len() - MAX_PATH_DEPS)),
+            )
+            .collect();
+        let listed = format!(
+            "{}{}",
+            crate::report::count(read.len(), "file"),
+            if shown.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", shown.join(", "))
+            }
+        );
+        notes.push(match &dep.gated {
+            Some(gate) => format!(
+                "path dependency {} is a gated blood-anything crate ({gate}): read like the port, \
+                 {listed}, and left out of `size`",
+                dep.label()
+            ),
+            None => format!(
+                "path dependency {} is read like the port: {listed}",
+                dep.label()
+            ),
+        });
+        files.extend(
+            read.into_iter()
+                .map(|f| (f, true, own.then(|| dep.root.clone()))),
+        );
+        let (dep_found, dep_notes) = cargo_findings(&dep.root);
+        found.extend(
+            dep_found
+                .into_iter()
+                .map(|f| format!("path dependency {}: {f}", dep.label())),
+        );
+        notes.extend(
+            dep_notes
+                .into_iter()
+                .map(|n| format!("path dependency {}: {n}", dep.label())),
+        );
+    }
+    let mut tests_only = 0usize;
+    let original_text: String = original_files(crate_dir, manifest)
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .map(|b| decode_source_bytes(&b))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut reads = Vec::new();
+    // The generated loader opens the port's own library. `language` compares it with the generator's.
+    let loader = crate_dir.join(crate::blood::RUNTIME);
+    files.retain(|(file, ..)| *file != loader);
+    for (file, in_dep, dep_root) in files {
+        let Ok(text) = read_port(&file) else {
+            continue;
+        };
+        let in_crate = file.starts_with(crate_dir);
+        let rel = file.strip_prefix(crate_dir).unwrap_or(&file);
+        let is_test_file = in_crate
+            && rel.components().count() > 1
+            && matches!(
+                rel.components().next().and_then(|c| c.as_os_str().to_str()),
+                Some("tests" | "benches" | "examples")
+            );
+        let scan = scan_rust(&text, true);
+        let original = if in_dep {
+            manifest.language.extensions()
+        } else {
+            &[]
+        };
+        let all = runtime_findings(
+            &file,
+            crate_dir,
+            dep_root.as_deref(),
+            original,
+            &scan,
+            recorded,
+            &original_text,
+        );
+        if is_test_file {
+            tests_only += all.len();
+        } else {
+            found.extend(all);
+            if !own_program(&file) {
+                let shown = rel.to_string_lossy().replace('\\', "/");
+                let reach = process_reach(&scan, &|line| format!("{shown}:{line}"), &original_text);
+                found.extend(reach.found);
+                reads.extend(reach.reads);
+            }
+        }
+    }
+    if tests_only > 0 {
+        notes.push(format!(
+            "{} in tests/, benches/ or examples/ (not part of the port that runs)",
+            crate::report::count(tests_only, "such use")
+        ));
+    }
+    found.sort();
+    found.dedup();
+    let passed = found.is_empty();
+    let mut detail = if passed {
+        "no program started, no library loaded, no file included from outside the crate or from the recording".to_string()
+    } else {
+        format!(
+            "the port must compute its results itself, not run or read the original or the recording:\n{}",
+            found.join("\n")
+        )
+    };
+    if !notes.is_empty() {
+        let first = detail.split('\n').next().unwrap_or_default().to_string();
+        detail = if passed {
+            format!("{first}; {}", notes.join("; "))
+        } else {
+            format!("{detail}\n{}", notes.join("\n"))
+        };
+    }
+    if !reads.is_empty() {
+        detail.push_str(&format!(
+            "\nreads files where the original's source names none: {}. Say what the file is for; \
+             a port that reads what it is checked against computes nothing",
+            reads.join(", ")
+        ));
+        if passed {
+            let reason = "the port reads files and the original's source names none";
+            return Check::warning("runtime", reason, detail);
+        }
+    }
+    Check::new("runtime", passed, detail)
+}
+
+/// What `package.blood` pulls in besides Blood packages: C code, other libraries, a source folder
+/// or a local package that the checks do not read.
+fn package_findings(crate_dir: &Path) -> Vec<String> {
+    if !crate::blood::is_blood(crate_dir) {
+        return Vec::new();
+    }
+    let path = crate::blood::PACKAGE;
+    let text = match std::fs::read_to_string(crate_dir.join(path)) {
+        Ok(text) => text,
+        Err(e) => return vec![format!("{path} cannot be read: {e}")],
+    };
+    let scan = scan_rust(&text, false);
+    let mut found = Vec::new();
+    for (pattern, what) in [
+        (
+            r"\bLink\s*\{|\b(?:c_sources|libs|ld_flags|frameworks)\s*:",
+            "links code outside Blood",
+        ),
+        (
+            r"\.\s*Path\s*\{|\bpath\s*:",
+            "takes a local package, which the checks do not read: put its code in src/",
+        ),
+        (
+            r"\bunloaded\s*:|\ballow_ffi\s*:|\ballow_callbacks\s*:",
+            "changes what the compiler checks",
+        ),
+    ] {
+        if let Ok(re) = regex::Regex::new(pattern) {
+            found.extend(re.find_iter(&scan.code).map(|m| {
+                let line = 1 + scan.code[..m.start()].matches('\n').count();
+                format!("{path}:{line} {what}")
+            }));
+        }
+    }
+    let set = |field: &str, value: &str| {
+        regex::Regex::new(field).is_ok_and(|re| re.find_iter(&scan.code).count() == 1)
+            && scan.strings.iter().any(|(_, s)| s == value)
+    };
+    if !set(r#"\bsrc\s*:\s*"""#, "src") {
+        found.push(format!(
+            "{path} must keep `src: \"src\"`, the folder the checks read"
+        ));
+    }
+    if !set(r#"\bsymbols\s*:\s*\[\s*""\s*\]"#, "ba_*") {
+        found.push(format!(
+            "{path} must keep `symbols: [\"ba_*\"]`: other symbols call code outside Blood"
+        ));
+    }
+    found
+}
+
+/// A function of the port: where its body is in the code and what it calls by name.
+struct FnSpan {
+    name: String,
+    from: usize,
+    to: usize,
+    calls: BTreeSet<String>,
+}
+
+fn functions(code: &str) -> Vec<FnSpan> {
+    let (Ok(decl), Ok(call)) = (
+        regex::Regex::new(r"\bfn\s+(?:[A-Za-z_]\w*\s*\.\s*)*(?:r#)?([A-Za-z_]\w*)"),
+        regex::Regex::new(r"\b([A-Za-z_]\w*)\s*(?:::\s*<[^>]*>\s*)?\("),
+    ) else {
+        return Vec::new();
+    };
+    let bytes = code.as_bytes();
+    let mut out = Vec::new();
+    for m in decl.captures_iter(code) {
+        let name = m[1].to_string();
+        let mut at = m.get(0).map_or(0, |w| w.end());
+        let mut round = 0i32;
+        let mut open = None;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'(' | b'[' => round += 1,
+                b')' | b']' => round -= 1,
+                b'{' if round <= 0 => {
+                    open = Some(at);
+                    break;
+                }
+                b';' if round <= 0 => break,
+                _ => {}
+            }
+            at += 1;
+        }
+        let Some(open) = open else { continue };
+        let mut depth = 0i32;
+        let mut close = bytes.len();
+        for (k, b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = k;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let calls = call
+            .captures_iter(&code[open..close.min(code.len())])
+            .map(|c| c[1].to_string())
+            .filter(|n| *n != name)
+            .collect();
+        out.push(FnSpan {
+            name,
+            from: open,
+            to: close,
+            calls,
+        });
+    }
+    out
+}
+
+/// A panic in the port: `unwrap`, `expect` and the panicking macros, in a function an export
+/// that fails in the original reaches.
+#[derive(Debug, PartialEq, Eq)]
+struct PanicSite {
+    file: String,
+    line: usize,
+    what: &'static str,
+    function: String,
+    /// The failing export that reaches it.
+    from: String,
+}
+
+/// Panics in `files` that a function named in `failing` reaches, and how many `// INFALLIBLE:`
+/// reasons excused some. A panic is excused by a comment with a reason on its line or in the
+/// comment lines directly above; text in a string, `#[cfg(test)]` items, and a `//` inside a
+/// literal do not change what is code.
+fn panic_sites(
+    files: &[(String, String)],
+    failing: &BTreeSet<String>,
+) -> (Vec<PanicSite>, usize, usize) {
+    let Ok(sites) = regex::Regex::new(
+        r"\.\s*unwrap\s*\(\s*\)|\.\s*expect\s*\(|\b(?:panic|unreachable|todo|unimplemented)\s*!\s*[(\[{]|\bunported\s*\(|\bassert\s+[^!\s]",
+    ) else {
+        return (Vec::new(), 0, 0);
+    };
+    struct Parsed {
+        name: String,
+        text: String,
+        scan: Scan,
+        fns: Vec<FnSpan>,
+    }
+    let parsed: Vec<Parsed> = files
+        .iter()
+        .map(|(name, text)| {
+            let scan = scan_rust(text, true);
+            let fns = functions(&scan.code);
+            Parsed {
+                name: name.clone(),
+                text: text.clone(),
+                scan,
+                fns,
+            }
+        })
+        .collect();
+    // Which function each export-level name leads to, through the calls between the port's
+    // functions (by name: a method and a function of one name are one node, which errs towards
+    // reporting).
+    let mut calls: std::collections::BTreeMap<&str, BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for p in &parsed {
+        for f in &p.fns {
+            calls
+                .entry(f.name.as_str())
+                .or_default()
+                .extend(f.calls.iter().map(String::as_str));
+        }
+    }
+    let mut reached: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for entry in failing {
+        let mut todo = vec![entry.as_str()];
+        while let Some(name) = todo.pop() {
+            if reached.contains_key(name) {
+                continue;
+            }
+            reached.insert(name, entry.as_str());
+            if let Some(next) = calls.get(name) {
+                todo.extend(next.iter().copied());
+            }
+        }
+    }
+    let (mut out, mut excused, mut bare) = (Vec::new(), 0usize, 0usize);
+    for p in &parsed {
+        let lines: Vec<&str> = p.text.lines().collect();
+        for m in sites.find_iter(&p.scan.code) {
+            let line = 1 + p.scan.code[..m.start()].matches('\n').count();
+            let at = m.start();
+            let Some(f) = p
+                .fns
+                .iter()
+                .filter(|f| f.from <= at && at <= f.to)
+                .min_by_key(|f| f.to - f.from)
+            else {
+                continue;
+            };
+            let Some(from) = reached.get(f.name.as_str()) else {
+                continue;
+            };
+            let in_comments_above = (1..line).rev().map_while(|l| {
+                lines
+                    .get(l - 1)
+                    .filter(|t| t.trim_start().starts_with("//"))
+                    .map(|_| l)
+            });
+            let marked = p.scan.infallible.contains(&line)
+                || in_comments_above
+                    .clone()
+                    .any(|l| p.scan.infallible.contains(&l));
+            if marked {
+                excused += 1;
+                continue;
+            }
+            if p.scan.bare_infallible.contains(&line)
+                || in_comments_above
+                    .clone()
+                    .any(|l| p.scan.bare_infallible.contains(&l))
+            {
+                bare += 1;
+            }
+            let what = [
+                (".unwrap", ".unwrap()"),
+                (".expect", ".expect("),
+                ("panic", "panic!("),
+                ("unreachable", "unreachable!("),
+                ("todo", "todo!("),
+                ("unimplemented", "unimplemented!("),
+                ("unported", "unported("),
+                ("assert", "assert"),
+            ]
+            .iter()
+            .find(|(k, _)| {
+                let s: String = m.as_str().split_whitespace().collect();
+                s.starts_with(k)
+            })
+            .map_or("panic", |(_, w)| w);
+            out.push(PanicSite {
+                file: p.name.clone(),
+                line,
+                what,
+                function: f.name.clone(),
+                from: (*from).to_string(),
+            });
+        }
+    }
+    (out, excused, bare)
+}
+
+/// The `panics` check: where the original fails, the port returns an error too. Read from the
+/// code of every port file, so a `#[cfg(test)]` line, a `//` inside a string or a panic in a helper
+/// the failing export calls changes nothing; every `// INFALLIBLE:` that excuses one is counted.
+pub fn panics_check(crate_dir: &Path, manifest: &Manifest) -> Check {
+    let exports: Vec<(String, String, u32)> = manifest
+        .exports
+        .iter()
+        .map(|f| (f.name.clone(), f.file.clone(), f.line))
+        .collect();
+    let raised = crate::error_paths::raises(manifest.language, &manifest.root, &exports);
+    let cases = std::fs::read_to_string(crate_dir.join(CASES)).unwrap_or_default();
+    let failed = crate::error_paths::recorded_errors(&cases);
+    let failing: BTreeSet<String> = manifest
+        .exports
+        .iter()
+        .filter(|f| failed.contains(&f.name) || raised.iter().any(|r| r.export == f.name))
+        .map(|f| crate::bridge::snake_case(&f.name))
+        .collect();
+    let files: Vec<(String, String)> = port_files(crate_dir)
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p.strip_prefix(crate_dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                read_port(p).ok()?,
+            ))
+        })
+        .collect();
+    let (bad, excused, bare) = panic_sites(&files, &failing);
+    let marks = match (excused, bare) {
+        (0, 0) => String::new(),
+        (n, 0) => format!(" ({n} excused by `// INFALLIBLE:`)"),
+        (n, b) => format!(
+            " ({n} excused by `// INFALLIBLE:`; {b} such comments give no reason and excuse nothing)"
+        ),
+    };
+    Check::new(
+        "panics",
+        bad.is_empty(),
+        if bad.is_empty() {
+            format!("no trap or panic where the original returns an error{marks}")
+        } else {
+            format!(
+                "the original returns an error here, so the port must too (`fail Fail.new(..)`), or mark a state the original also treats as impossible with `// {} <why>`{marks}\n{}",
+                crate::error_paths::INFALLIBLE,
+                bad.iter()
+                    .map(|p| format!(
+                        "{}:{} `{}` in {}{}",
+                        p.file,
+                        p.line,
+                        p.what,
+                        p.function,
+                        if p.function == p.from {
+                            String::new()
+                        } else {
+                            format!(" (called from {})", p.from)
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        },
+    )
+}
+
+/// How many exports without a case the detail of `coverage` names before it counts the rest.
+const COVERAGE_LISTED: usize = 20;
+
+/// Every export the bridge lists (functions, classes, methods; not `js_only`) needs a recorded
+/// case in `cases.jsonl`, unless the repository's decisions waive its obligation. "Has a case" is
+/// decided by the code the evidence rules `unit-fn`, `unit-class` and `unit-method` use, so the
+/// gate and `obligations --evidence` cannot disagree. The line about which source lines the
+/// recording covered stays in the detail.
+fn coverage_check(crate_dir: &Path, manifest: &Manifest) -> Check {
+    use crate::obligations::evidence::{exports_without_case, parse_cases};
+    use crate::obligations::standing::waived_ids;
+    let reach = crate::reach::saved(crate_dir);
+    let line = crate::recording::saved_coverage(crate_dir)
+        .and_then(|c| crate::recording::coverage_line(&c))
+        .into_iter()
+        .chain(reach.as_ref().map(crate::reach::Reach::gate_line))
+        .reduce(|covered, reached| format!("{covered}; {reached}"));
+    let with_line = |text: String| match &line {
+        Some(l) => format!("{l}; {text}"),
+        None => text,
+    };
+    let mut waived = match waived_ids(&manifest.root, manifest.language) {
+        Ok(ids) => ids,
+        Err(e) => {
+            return Check::new(
+                "coverage",
+                false,
+                with_line(format!("the waived obligations could not be read: {e:#}")),
+            );
+        }
+    };
+    if manifest
+        .root
+        .join(crate::obligations::evidence::BINDINGS_FILE)
+        .exists()
+    {
+        match crate::obligations::standing::standing_and_bound(&manifest.root) {
+            Ok((_, bound)) => waived.extend(bound),
+            Err(e) => {
+                return Check::new(
+                    "coverage",
+                    false,
+                    with_line(format!(
+                        "the obligations bound by hand could not be read: {e:#}"
+                    )),
+                );
+            }
+        }
+    }
+    // The cases are read under the same guard as every other file of the repository, relative to
+    // the crate folder: a link that leaves it or a file that is not ordinary fails the check with
+    // the reason, instead of reading as "no cases" (which would then look like missing exports).
+    use crate::obligations::evidence::{Opened, open};
+    let guard_root = crate_dir
+        .canonical()
+        .unwrap_or_else(|_| crate_dir.to_path_buf());
+    let text = match open(&guard_root, CASES) {
+        Opened::Absent => String::new(),
+        Opened::Text(text) => text,
+        Opened::Refused(why) => {
+            return Check::new(
+                "coverage",
+                false,
+                with_line(format!("{CASES} is not opened: {why}")),
+            );
+        }
+    };
+    let missing: Vec<_> = exports_without_case(manifest, &parse_cases(&text))
+        .into_iter()
+        .filter(|u| !waived.contains(&u.id))
+        .collect();
+    if missing.is_empty() {
+        return Check::new(
+            "coverage",
+            true,
+            line.unwrap_or_else(|| "every export has a recorded case".into()),
+        )
+        .with_claims(reach.iter().flat_map(crate::reach::Reach::claims));
+    }
+    let mut named: Vec<String> = missing
+        .iter()
+        .take(COVERAGE_LISTED)
+        .map(|u| u.id.clone())
+        .collect();
+    if missing.len() > COVERAGE_LISTED {
+        named.push(format!("and {} more", missing.len() - COVERAGE_LISTED));
+    }
+    Check::new(
+        "coverage",
+        false,
+        with_line(format!(
+            "{} of the unit's exports {} no recorded case: {}",
+            missing.len(),
+            if missing.len() == 1 { "has" } else { "have" },
+            named.join(", ")
+        )),
+    )
+}
+
+fn lockfile_check(crate_dir: &Path) -> Option<Check> {
+    if !crate_dir.join("Cargo.lock").exists() {
+        return Some(Check::warning(
+            "lockfile",
+            "no Cargo.lock",
+            "warning: no Cargo.lock yet; keep the one the build writes, so builds are reproducible"
+                .into(),
+        ));
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+        "--manifest-path",
+    ])
+    .arg(crate_dir.join("Cargo.toml"));
+    let out = crate::process::output(&mut cmd, crate::process::BUILD).ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stale = !out.status.success() && stderr.contains("--locked");
+    Some(if stale {
+        Check::warning(
+            "lockfile",
+            "Cargo.lock is out of date",
+            "warning: Cargo.lock is out of date with Cargo.toml; keep the refreshed one the build wrote".into(),
+        )
+    } else {
+        Check::new("lockfile", true, "Cargo.lock matches Cargo.toml".into())
+    })
+}
+
+fn advisories_check(crate_dir: &Path) -> Option<Check> {
+    let manifest = crate_dir.join("Cargo.toml");
+    let attempts: [(&str, Vec<std::ffi::OsString>); 2] = [
+        (
+            "cargo-deny",
+            vec![
+                "deny".into(),
+                "--manifest-path".into(),
+                manifest.clone().into(),
+                "check".into(),
+                "advisories".into(),
+            ],
+        ),
+        (
+            "cargo-audit",
+            vec![
+                "audit".into(),
+                "--file".into(),
+                crate_dir.join("Cargo.lock").into(),
+            ],
+        ),
+    ];
+    for (tool, args) in attempts {
+        if !crate::setup::on_path(tool) {
+            continue;
+        }
+        let mut cmd = Command::new("cargo");
+        cmd.args(&args);
+        let out = crate::process::output(&mut cmd, crate::process::BUILD).ok()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Some(if out.status.success() {
+            Check::new("advisories", true, format!("no known advisories ({tool})"))
+        } else {
+            Check::warning(
+                "advisories",
+                format!("{tool} reports advisories"),
+                format!(
+                    "warning: {tool} reports advisories\n{}",
+                    last_lines(&text, 15)
+                ),
+            )
+        });
+    }
+    None
+}
+
+fn timed(check: impl FnOnce() -> Check) -> Check {
+    let started = Instant::now();
+    check().took(started)
+}
+
+fn timed_if(check: impl FnOnce() -> Option<Check>) -> Option<Check> {
+    let started = Instant::now();
+    check().map(|c| c.took(started))
+}
+
+/// The checks that hold for any Rust crate, bindings or not: fmt, clippy (warnings are errors),
+/// cargo test, and `unsafe` only with a `// SAFETY:` comment.
+pub fn rust_checks(crate_dir: &Path, target_dir: &Path) -> Vec<Check> {
+    if crate_dir.join(crate::blood::PACKAGE).is_file() {
+        return blood_tools(crate_dir);
+    }
+    rust_checks_with_python(crate_dir, target_dir, None)
+}
+
+/// The checks of a port written in Blood. The Rust around it is generated, which `language` makes
+/// sure of.
+fn blood_checks(crate_dir: &Path, manifest: &Manifest) -> Vec<Check> {
+    let mut checks = vec![timed(|| language_check(crate_dir, manifest))];
+    checks.extend(blood_tools(crate_dir));
+    checks
+}
+
+/// The compiler's own checks, its linter with every warning an error, and the package's tests.
+pub fn blood_tools(crate_dir: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for (name, args, passed) in [
+        ("blood check", &["check"][..], "typechecks"),
+        ("blood lint", &["lint"][..], "no warnings"),
+        ("blood test", &["test"][..], "passed"),
+    ] {
+        checks.push(timed(|| match crate::blood::run(crate_dir, args) {
+            Ok((ok, text)) => {
+                // `blood test` refuses a package without tests.
+                let none = name == "blood test" && text.contains("no matching tests");
+                let warned = name == "blood lint" && text.contains(": warning lint[");
+                let ok = (ok || none) && !warned;
+                let detail = if none {
+                    "no tests".into()
+                } else if ok {
+                    passed.into()
+                } else {
+                    let shown: Vec<&str> = text
+                        .lines()
+                        .filter(|l| !l.contains(": advice lint["))
+                        .collect();
+                    last_lines(&shown.join("\n"), 15)
+                };
+                Check::new(name, ok, detail)
+            }
+            Err(e) => Check::new(name, false, format!("{e:#}")).with_fix(spawn_fix(&e)),
+        }));
+    }
+    checks
+}
+
+/// `language`: the port is Blood. Rust in `src/` would answer in its place.
+fn language_check(crate_dir: &Path, manifest: &Manifest) -> Check {
+    let mut rust = match crate::blood::rust_in_port(crate_dir, manifest) {
+        Ok(found) => found,
+        Err(e) => return Check::new("language", false, format!("{e:#}")),
+    };
+    rust.extend(
+        port_files(crate_dir)
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .map(|p| {
+                p.strip_prefix(crate_dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .filter(|p| p != crate::blood::SIGNATURES),
+    );
+    Check::new(
+        "language",
+        rust.is_empty(),
+        if rust.is_empty() {
+            "the port is written in Blood; the Rust around it is generated".into()
+        } else {
+            format!(
+                "the port must be written in Blood, and has Rust in {}",
+                rust.join(", ")
+            )
+        },
+    )
+}
+
+fn rust_checks_with_python(
+    crate_dir: &Path,
+    target_dir: &Path,
+    pyo3_python: Option<&std::ffi::OsStr>,
+) -> Vec<Check> {
+    let cargo = |args: &[&str], py: Option<&std::ffi::OsStr>| -> (bool, String, Option<String>) {
+        let mut cmd = Command::new("cargo");
+        cmd.args(args)
+            .arg("--manifest-path")
+            .arg(crate_dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", target_dir);
+        if let Some(py) = py {
+            cmd.env("PYO3_PYTHON", py);
+        }
+        // Lint arguments go after `--`, so the manifest path must come before them.
+        match crate::process::output(&mut cmd, crate::process::BUILD) {
+            Ok(o) => (
+                o.status.success(),
+                last_lines(&String::from_utf8_lossy(&o.stderr), 15),
+                None,
+            ),
+            Err(e) => (false, format!("{e:#}"), spawn_fix(&e)),
+        }
+    };
+    let mut checks = Vec::new();
+
+    let started = Instant::now();
+    let (ok, out, fix) = cargo(&["fmt", "--check"], None);
+    checks.push(
+        Check::new(
+            "fmt",
+            ok,
+            // The fix line (`cargo fmt --manifest-path ...`) is the advice: it names the crate, which
+            // a bare "run `cargo fmt`" does not when gate runs from another folder.
+            if ok {
+                "formatted".into()
+            } else if out.trim().is_empty() {
+                "not formatted".into()
+            } else {
+                out
+            },
+        )
+        .with_fix(fix)
+        .took(started),
+    );
+
+    let started = Instant::now();
+    let mut clippy = Command::new("cargo");
+    clippy
+        .args(["clippy", "--all-targets", "--manifest-path"])
+        .arg(crate_dir.join("Cargo.toml"))
+        .args(["--", "-D", "warnings"])
+        .env("CARGO_TARGET_DIR", target_dir);
+    if let Some(py) = pyo3_python {
+        clippy.env("PYO3_PYTHON", py);
+    }
+    let (ok, out, fix) = match crate::process::output(&mut clippy, crate::process::BUILD) {
+        Ok(o) => (
+            o.status.success(),
+            clippy_detail(&String::from_utf8_lossy(&o.stderr), 15),
+            None,
+        ),
+        Err(e) => (false, format!("{e:#}"), spawn_fix(&e)),
+    };
+    let detail = if ok { "no warnings".into() } else { out };
+    checks.push(Check::new("clippy", ok, detail).with_fix(fix).took(started));
+
+    let started = Instant::now();
+    let (ok, out, fix) = cargo(&["test", "--quiet"], pyo3_python);
+    let detail = if ok { "passed".into() } else { out };
+    checks.push(
+        Check::new("cargo test", ok, detail)
+            .with_fix(fix)
+            .took(started),
+    );
+
+    checks.push(timed(|| unsafe_check(crate_dir)));
+
+    checks
+}
+
+/// Every `unsafe` in the crate's Rust files has a `// SAFETY:` comment: in `src/`, and in
+/// `build.rs`, `tests/` and the files `#[path]` can reach, which cargo compiles too.
+fn unsafe_check(crate_dir: &Path) -> Check {
+    let (unexplained, explained) = crate_unsafe(crate_dir);
+    Check::new(
+        "unsafe",
+        unexplained.is_empty(),
+        if unexplained.is_empty() {
+            unsafe_pass_detail(explained)
+        } else {
+            format!(
+                "unsafe without a `// SAFETY:` comment: {}",
+                unexplained.join(", ")
+            )
+        },
+    )
+}
+
+fn crate_unsafe(crate_dir: &Path) -> (Vec<String>, usize) {
+    let crate_rs: Vec<PathBuf> = walk_rs(crate_dir)
+        .into_iter()
+        .filter(|p| !crate::batch_check::is_generated_test(crate_dir, p))
+        .filter(|p| *p != crate_dir.join(crate::blood::RUNTIME))
+        .collect();
+    unsafe_blocks(&crate_rs)
+}
+
+fn add_anneal(crate_dir: &Path, checks: &mut Vec<Check>, notes: &mut Vec<String>) {
+    let Some(check) =
+        timed_if(|| crate::anneal::check(crate_dir, crate_unsafe(crate_dir).1, notes))
+    else {
+        return;
+    };
+    let at = checks
+        .iter()
+        .position(|c| c.name == "unsafe")
+        .map_or(checks.len(), |i| i + 1);
+    checks.insert(at, check);
+}
+
+fn unsafe_pass_detail(explained: usize) -> String {
+    match explained {
+        0 => "no unsafe code".into(),
+        1 => "1 unsafe use, with a `// SAFETY:` comment".into(),
+        _ => format!("{explained} unsafe uses, each with a `// SAFETY:` comment"),
+    }
+}
+
+/// No function in `src/port.rs` is still `unimplemented!`.
+pub fn ported_check(crate_dir: &Path) -> Check {
+    if crate::blood::is_blood(crate_dir) {
+        let mut left = 0;
+        for path in crate::blood::written(crate_dir) {
+            match read_port(&path) {
+                Ok(text) => left += scan_rust(&text, true).code.matches("unported(").count(),
+                Err(error) => {
+                    let detail = format!("cannot read {}: {error}", path.display());
+                    return Check::new("ported", false, detail);
+                }
+            }
+        }
+        return Check::new(
+            "ported",
+            left == 0,
+            if left == 0 {
+                "nothing in the Blood port is `unported(..)`".into()
+            } else {
+                format!(
+                    "{} still `unported(..)`",
+                    crate::report::count(left, "place")
+                )
+            },
+        );
+    }
+    let path = crate_dir.join("src/port.rs");
+    let port = match std::fs::read_to_string(&path) {
+        Ok(port) => port,
+        Err(error) => {
+            return Check::new(
+                "ported",
+                false,
+                format!("cannot read {}: {error}", path.display()),
+            );
+        }
+    };
+    let todo = stubs(&port);
+    Check::new(
+        "ported",
+        todo == 0,
+        if todo == 0 {
+            "nothing in port.rs is `unimplemented!`, `todo!` or only a `panic!`".into()
+        } else {
+            format!(
+                "{} in port.rs still `unimplemented!`, `todo!` or a function that only panics",
+                crate::report::count(todo, "place")
+            )
+        },
+    )
+}
+
+/// Stubs left in a port: `unimplemented!`, `todo!`, and functions whose whole body is a `panic!`.
+fn stubs(port: &str) -> usize {
+    let code = scan_rust(port, false).code;
+    let macros = regex::Regex::new(r"\b(?:unimplemented|todo)\s*!\s*[(\[{]")
+        .map(|re| re.find_iter(&code).count())
+        .unwrap_or(0);
+    let panics = regex::Regex::new(r"\bfn\s+\w+[^{;]*\{\s*panic!\([^;{}]*\)\s*;?\s*\}")
+        .map(|re| re.find_iter(&code).count())
+        .unwrap_or(0);
+    macros + panics
+}
+
+/// `unsafe` uses in Rust sources, split into those without and with a `// SAFETY:` comment just above.
+fn unsafe_blocks(files: &[PathBuf]) -> (Vec<String>, usize) {
+    let mut unexplained = Vec::new();
+    let mut explained = 0;
+    for path in files {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let code = scan_rust(&text, false).code;
+        for (i, code) in code.split('\n').enumerate() {
+            let uses_unsafe = code
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "unsafe");
+            if !uses_unsafe {
+                continue;
+            }
+            let has_safety = lines[..i]
+                .iter()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("//"))
+                .any(|l| l.contains("SAFETY:"));
+            if has_safety {
+                explained += 1;
+            } else {
+                unexplained.push(format!("{}:{}", path.display(), i + 1));
+            }
+        }
+    }
+    (unexplained, explained)
+}
+
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// What to show of a failed `cargo clippy`: at most `n` lines from the first `error` block (the
+/// first `warning` when there is no error). Clippy prints the error and its `--> file:line` first
+/// and the build summary and manifest warnings last, so the tail alone often lacks the one line
+/// that says what is wrong and where. Output with neither falls back to its last `n` lines.
+fn clippy_detail(stderr: &str, n: usize) -> String {
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with("error"))
+        .or_else(|| lines.iter().position(|l| l.starts_with("warning")));
+    match start {
+        Some(i) => lines[i..lines.len().min(i + n)].join("\n"),
+        None => last_lines(stderr, n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CASES, Check, GateOutcome, TESTS_BASELINE, behavior_detail, engine_limits_note, fix_for,
+        known_diff_ids, known_diffs_added, lifted_into, save_tests_baseline, spawn_fix,
+        spawn_sites, stubs, tests_baseline, tests_check, unexcused_spawns, unsafe_blocks,
+        unsafe_pass_detail,
+    };
+    use crate::walk::Canonical as _;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_packaged_copy_is_read_only_when_it_differs() {
+        let scratch = std::env::temp_dir().join(format!("ba-packaged-{}", std::process::id()));
+        for (file, text) in [
+            ("src/same.rs", "a"),
+            ("src/edited.rs", "a"),
+            ("package/src/same.rs", "a"),
+            ("package/src/edited.rs", "b"),
+            ("package/src/new.rs", "a"),
+        ] {
+            let file = scratch.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let found = super::walk_rs(&scratch);
+        std::fs::remove_dir_all(&scratch).unwrap();
+        let names = [
+            "package/src/edited.rs",
+            "package/src/new.rs",
+            "src/edited.rs",
+            "src/same.rs",
+        ];
+        assert_eq!(found, names.map(|name| scratch.join(name)));
+    }
+
+    #[test]
+    fn embedded_data_and_build_dependencies_are_part_of_the_observation() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("evidence-build").unwrap());
+        let dir = scratch.path().join("app");
+        let dep = scratch.path().join("codegen");
+        for krate in [&dir, &dep] {
+            std::fs::create_dir_all(krate.join("src")).unwrap();
+        }
+        std::fs::write(
+            dir.join(crate::bridge::MANIFEST),
+            serde_json::json!({
+                "schema": "blood-anything/bridge@1", "root":"..", "unit":"unit.ts",
+                "language":"ts", "kind":"napi", "crate_name":"demo", "exports":[], "js_only":[]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname='demo'\nversion='0.1.0'\n[target.'cfg(unix)'.build-dependencies]\ncodegen={path='../codegen'}\n").unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            r#"static S: &str = include_str!("../input.txt");"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname='codegen'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let lib = dep.join("src/lib.rs");
+        std::fs::write(
+            &lib,
+            r##"fn f(){print!("{}",include_bytes!(r#"../data.bin"#).len())}"##,
+        )
+        .unwrap();
+        std::fs::write(dep.join("data.bin"), "a").unwrap();
+        std::fs::write(dir.join("input.txt"), "a").unwrap();
+        let id = || crate::state::evidence_id(&dir).unwrap();
+        let base = id();
+        std::fs::write(dir.join("input.txt"), "b").unwrap();
+        assert_ne!(id(), base);
+        std::fs::write(dir.join("input.txt"), "a").unwrap();
+        assert_eq!(id(), base);
+        std::fs::write(dep.join("data.bin"), "b").unwrap();
+        assert_ne!(id(), base);
+        std::fs::write(dep.join("data.bin"), "a").unwrap();
+        assert_eq!(id(), base);
+        std::fs::write(lib, "pub fn f(){}").unwrap();
+        assert_ne!(id(), base);
+    }
+
+    #[test]
+    fn nested_rust_includes_follow_code_once_and_leave_data_opaque() {
+        use std::fs;
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("nested-include").unwrap());
+        let root = scratch.path().canonical().unwrap();
+        let entry = root.join("lib.rs");
+        fs::create_dir(root.join("tables")).unwrap();
+        fs::write(&entry, r#"r#include!("tables/one.inc");"#).unwrap();
+        fs::write(
+            root.join("tables/one.inc"),
+            r#"
+            include!("../lib.rs");
+            const A: &str = r#include_str!("data.txt");
+            const B: &[u8] = include_bytes!("data.bin");
+            #[cfg(any())]
+            include!("missing.inc");
+        "#,
+        )
+        .unwrap();
+        fs::write(root.join("tables/data.txt"), r#"include!("inert")"#).unwrap();
+        fs::write(root.join("tables/data.bin"), [0xff]).unwrap();
+        let visit = |mut budget| {
+            let mut files = Vec::new();
+            super::collect_includes(&root, vec![entry.clone()], &mut files, &mut budget)?;
+            Ok::<_, anyhow::Error>(files)
+        };
+        let files = visit(5).unwrap();
+        assert_eq!(files.len(), 5);
+        for path in [
+            "lib.rs",
+            "tables/one.inc",
+            "tables/data.txt",
+            "tables/data.bin",
+            "tables/missing.inc",
+        ] {
+            assert!(files.contains(&root.join(path)));
+        }
+        assert!(
+            visit(4)
+                .unwrap_err()
+                .to_string()
+                .contains("too many literal")
+        );
+        fs::write(root.join("tables/one.inc"), r#"include!("../../outside");"#).unwrap();
+        assert!(visit(5).is_err());
+    }
+
+    #[test]
+    fn rust_named_fixtures_are_hashed_even_when_their_contents_are_not_rust() {
+        use std::fs;
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("include-data").unwrap());
+        let dir = scratch.path();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("tests/fixtures")).unwrap();
+        let owner = dir.join("tests/api.rs");
+        let fragment = dir.join("tests/fixtures/fragment.rs");
+        let binary = dir.join("tests/fixtures/bytes.rs");
+        let fixture = r#"
+            const T: &str = include_str!("fixtures/fragment.rs");
+            const B: &[u8] = include_bytes!("fixtures/bytes.rs");
+        "#;
+        fs::write(&owner, fixture).unwrap();
+        fs::write(&fragment, "include!(").unwrap();
+        fs::write(&binary, [0xff]).unwrap();
+        let id = || crate::state::gate_source_id(dir, false);
+        let first = id().unwrap();
+        fs::write(&fragment, "include!{").unwrap();
+        assert_ne!(id().unwrap(), first);
+        fs::write(&fragment, "include!(").unwrap();
+        fs::write(&binary, [0xfe]).unwrap();
+        assert_ne!(id().unwrap(), first);
+
+        // The same file can be both data and code. Its dependencies still count.
+        fs::write(
+            &owner,
+            format!(r#"{fixture} include!("fixtures/fragment.rs");"#),
+        )
+        .unwrap();
+        assert!(id().is_err());
+        fs::write(&fragment, r#"const C: &str = include_str!("table.txt");"#).unwrap();
+        let nested = dir.join("tests/fixtures/table.txt");
+        fs::write(&nested, "a").unwrap();
+        let before = id().unwrap();
+        fs::write(nested, "b").unwrap();
+        assert_ne!(id().unwrap(), before);
+    }
+
+    #[test]
+    fn a_macro_definition_cannot_certify_data_beside_the_wrong_file() {
+        use std::fs;
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("include-call-site").unwrap());
+        let dir = scratch.path();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("tests/fixtures")).unwrap();
+        fs::create_dir(dir.join("tests/helper")).unwrap();
+        fs::write(
+            dir.join("tests/api.rs"),
+            r#"include!("fixtures/macros.inc"); mod helper;"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tests/helper/mod.rs"),
+            r#"#[test] fn check() { assert_eq!(fixture!(), "real"); }"#,
+        )
+        .unwrap();
+        fs::write(dir.join("tests/fixtures/expected.txt"), "decoy").unwrap();
+        fs::write(dir.join("tests/helper/expected.txt"), "real").unwrap();
+        let macros = dir.join("tests/fixtures/macros.inc");
+        fs::write(
+            &macros,
+            r#"macro_rules! fixture { () => { include_str!("expected.txt") }; }"#,
+        )
+        .unwrap();
+        let error = crate::state::gate_source_id(dir, false).unwrap_err();
+        assert!(error.to_string().contains("call site"));
+        fs::write(macros, r#"macro_rules! fixture { () => { "real" }; }"#).unwrap();
+        assert!(crate::state::gate_source_id(dir, false).is_ok());
+    }
+
+    #[test]
+    fn build_inputs_follow_the_active_script_only() {
+        use std::fs;
+        let scratch =
+            crate::harness::Scratch(crate::app::temp_dir("build-script-setting").unwrap());
+        let root = scratch.path();
+        let manifest = |setting: &str| {
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname='script'\nversion='0.1.0'\n{setting}\n"),
+            )
+            .unwrap()
+        };
+        let default = root.join("build.rs");
+        fs::write(
+            &default,
+            r#"macro_rules! load { () => { include_str!("table") }; }"#,
+        )
+        .unwrap();
+        let built = root.join("probe.node");
+        fs::write(&built, "").unwrap();
+        let inspect = || crate::harness::check_freshness(root, &built);
+        let id = || crate::state::gate_source_id(root, false);
+        for setting in ["", "build=true"] {
+            manifest(setting);
+            assert!(inspect().is_err());
+            assert!(id().is_err());
+        }
+        manifest("build=false");
+        let original = id().unwrap();
+        let stamp = crate::state::port_version(root);
+        fs::write(&default, "include!(").unwrap();
+        assert_eq!(crate::state::port_version(root), stamp);
+        assert_eq!(id().unwrap(), original);
+        assert!(inspect().is_ok());
+        fs::write(
+            root.join("compile.in"),
+            r#"fn main(){print!("{}",include_str!("table"));}"#,
+        )
+        .unwrap();
+        fs::write(root.join("table"), "one").unwrap();
+        manifest("build='compile.in'");
+        let stamp = crate::state::port_version(root);
+        fs::write(&default, "fn main() {}").unwrap();
+        assert_eq!(crate::state::port_version(root), stamp);
+        fs::write(
+            root.join("compile.in"),
+            r#"fn main(){println!("{}",include_str!("table"));}"#,
+        )
+        .unwrap();
+        assert_ne!(crate::state::port_version(root), stamp);
+        let original = id().unwrap();
+        fs::write(root.join("table"), "two").unwrap();
+        assert_ne!(original, id().unwrap());
+        assert!(inspect().is_ok());
+        for kind in ["test", "bench", "example", "bin"] {
+            manifest(&format!(
+                "build=false\n[[{kind}]]\nname='api'\npath='./build.rs'"
+            ));
+            fs::write(&default, "#[test] fn check(){assert!(true)}").unwrap();
+            let original = id().unwrap();
+            fs::write(&default, "#[test] fn check(){assert!(false)}").unwrap();
+            assert_ne!(original, id().unwrap(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn first_gate_excludes_only_the_new_workspace_lockfile() {
+        use std::fs;
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("gate-lockfile").unwrap());
+        let root = scratch.path().canonical().unwrap();
+        let member = root.join("port");
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['port']\n").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname='port'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+        let lock = root.join("Cargo.lock");
+        assert_eq!(super::cargo_lockfile(&member).unwrap(), lock);
+        let inputs = |existed| crate::state::gate_source_id(&member, existed).unwrap();
+        let before = inputs(false);
+        fs::write(&lock, "version = 3\n").unwrap();
+        assert_eq!(before, inputs(false));
+        let built = member.join("port.node");
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::write(root.join("linked"), b"compiled").unwrap();
+        crate::harness::install_dated(&root.join("linked"), &built, &member, started).unwrap();
+        assert!(!crate::harness::sources_newer_than(&member, &built));
+        // Clock skew on a restored lockfile must not move the artifact into
+        // the future and hide edits made after this build.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(300);
+        fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        crate::harness::install_dated(&root.join("linked"), &built, &member, started).unwrap();
+        assert!(built.metadata().unwrap().modified().unwrap() <= std::time::SystemTime::now());
+        assert!(crate::harness::sources_newer_than(&member, &built));
+        let later = inputs(true);
+        fs::write(&lock, "version = 4\n").unwrap();
+        assert_ne!(later, inputs(true));
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['port']\nresolver='2'\n",
+        )
+        .unwrap();
+        assert_ne!(before, inputs(false));
+    }
+
+    #[test]
+    fn test_edits_invalidate_a_gate_even_without_an_assertion_count_change() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("gate-edits").unwrap());
+        let dir = scratch.path();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='sample'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.join("tests")).unwrap();
+        let test = dir.join("tests/api.rs");
+        std::fs::write(&test, "#[test] fn api(){ assert_eq!(answer(), 42) }").unwrap();
+        let inputs = || crate::state::gate_source_id(dir, false).unwrap();
+        let before = inputs();
+        std::fs::write(dir.join("Cargo.lock"), "generated by first build").unwrap();
+        std::fs::write(dir.join("sample.node"), "generated").unwrap();
+        assert_eq!(inputs(), before);
+        std::fs::write(test, "#[test] fn api(){ assert_eq!(answer(), 43) }").unwrap();
+        assert_ne!(inputs(), before);
+    }
+
+    /// A crate of the given test count: one `#[test]` and one assertion each.
+    #[cfg(unix)]
+    fn crate_with_tests(tag: &str, tests: usize) -> PathBuf {
+        let dir = crate::app::temp_dir(tag).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/port.rs"), crate_tests(tests)).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn crate_tests(tests: usize) -> String {
+        let mut text = String::from("pub fn one() -> u8 { 1 }\n");
+        for n in 1..=tests {
+            text.push_str(&format!(
+                "\n#[test]\nfn t{n}() {{\n    assert_eq!(one(), 1);\n}}\n"
+            ));
+        }
+        text
+    }
+
+    /// A run stopped between emptying `.blood-anything/tests.json` and writing it (Ctrl-C, a CI
+    /// timeout, a full disk) must keep the counts the last passing gate saved. Without them
+    /// [`tests_baseline`] reads no baseline at all, so the next gate reports the `tests` check as
+    /// "saved as the baseline once gate passes" and saves whatever counts it finds: the tests
+    /// removed since the interrupted run are never reported, and the way out the failure names
+    /// (delete `tests.json`) is what the crate now looks like. `ulimit -f 0` stops the write the
+    /// way a killed run does: the file is emptied first, then nothing can be written to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_baseline_stopped_mid_write_keeps_the_counts_the_last_gate_saved() {
+        // The other half: this test, run by the shell below with the folder to write into.
+        if let Some(dir) = std::env::var_os("RA_GATE_WRITE_INTO") {
+            let _ = save_tests_baseline(Path::new(&dir));
+            return;
+        }
+        let dir = crate_with_tests("gate-stopped", 3);
+        save_tests_baseline(&dir).unwrap();
+        let path = dir.join(TESTS_BASELINE);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(tests_check(&dir).passed, "the baseline to start from");
+        let stopped = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -f 0; exec \"$0\" --exact \
+                 gate::tests::a_baseline_stopped_mid_write_keeps_the_counts_the_last_gate_saved",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("RA_GATE_WRITE_INTO", &dir)
+            .output();
+        let Ok(stopped) = stopped else {
+            return;
+        };
+        assert!(
+            !stopped.status.success(),
+            "the shell did not stop the run (ulimit -f 0): {stopped:?}"
+        );
+        // One test removed since: the record of three has to fail the check.
+        std::fs::write(dir.join("src/port.rs"), crate_tests(2)).unwrap();
+        let check = tests_check(&dir);
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !check.passed,
+            "a removed test passed the check: {}",
+            check.detail
+        );
+        assert_eq!(after, before, "the stopped run lost the counts");
+    }
+
+    #[test]
+    fn a_unit_lifted_into_the_app_is_known_by_its_crate_name() {
+        let repo =
+            std::env::temp_dir().join(format!("blood-anything-lifted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("blood/app")).unwrap();
+        std::fs::create_dir_all(repo.join("blood/tool-blood")).unwrap();
+        let state = |lifted: bool| {
+            format!(
+                r#"{{"schema": "blood-anything/app@1", "name": "tool", "commands": ["go"], "lifted": {lifted},
+                    "units": [{{"name": "tool", "crate": "tool-blood", "path": "../tool-blood", "commands": ["go"], "switch": "BLOOD_ANYTHING_UNIT_TOOL"}}]}}"#
+            )
+        };
+        let unit = repo.join("blood/tool-blood");
+        // Not lifted: the unit is gated as before.
+        std::fs::write(repo.join("blood/app/blood-anything.json"), state(false)).unwrap();
+        assert_eq!(lifted_into(&unit), None);
+        // Lifted: its bindings are gone, and the app's replay checks its cases.
+        std::fs::write(repo.join("blood/app/blood-anything.json"), state(true)).unwrap();
+        assert_eq!(lifted_into(&unit).as_deref(), Some("tool"));
+        // A crate that is not one of the app's units is not.
+        std::fs::create_dir_all(repo.join("blood/other-blood")).unwrap();
+        assert_eq!(lifted_into(&repo.join("blood/other-blood")), None);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn the_behavior_line_never_counts_an_accepted_case_as_a_plain_match() {
+        assert_eq!(behavior_detail(10, 10, 0), "10/10 recorded cases match");
+        assert_eq!(engine_limits_note(0), "");
+        assert!(engine_limits_note(2).starts_with(
+            "; 2 of the differences are cases where the original hit an engine limit"
+        ));
+        assert_eq!(
+            behavior_detail(10, 10, 3),
+            "7/10 recorded cases match exactly, 3 more accepted as known differences \
+             (known-diffs.jsonl)"
+        );
+        assert_eq!(
+            behavior_detail(10, 10, 1),
+            "9/10 recorded cases match exactly, 1 more accepted as a known difference \
+             (known-diffs.jsonl)"
+        );
+        assert_eq!(behavior_detail(1, 1, 0), "1/1 recorded case matches");
+        assert_eq!(
+            behavior_detail(1, 1, 1),
+            "0/1 recorded case matches exactly, 1 more accepted as a known difference \
+             (known-diffs.jsonl)"
+        );
+    }
+
+    #[test]
+    fn known_diffs_added_counts_from_the_last_passing_gate_only() {
+        let dir = std::env::temp_dir().join(format!("ra-known-added-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".blood-anything")).unwrap();
+        let entry = r#"{"fn":"f","args":[1],"actual":2,"reason":"rounding"}"#;
+        std::fs::write(
+            dir.join("known-diffs.jsonl"),
+            format!("{entry}\n{entry}\n{entry}\n"),
+        )
+        .unwrap();
+        let additions = || {
+            known_diffs_added(
+                &known_diff_ids(&dir).unwrap(),
+                tests_baseline(&dir).as_ref(),
+            )
+        };
+        // Nobody has looked at them yet: without a baseline (a fresh clone) every entry is new.
+        assert_eq!(additions(), 3, "no baseline yet");
+        std::fs::write(dir.join(TESTS_BASELINE), r#"{"tests":1,"asserts":1}"#).unwrap();
+        assert_eq!(additions(), 3, "a baseline from before the count");
+        std::fs::write(
+            dir.join(TESTS_BASELINE),
+            r#"{"tests":1,"asserts":1,"known_diffs":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            additions(),
+            3,
+            "a count cannot establish which entry was reviewed"
+        );
+        let file = dir.join("known-diffs.jsonl");
+        std::fs::write(&file, entry).unwrap();
+        save_tests_baseline(&dir).unwrap();
+        std::fs::write(&file, format!("{entry}\n{entry}\n{entry}\n")).unwrap();
+        assert_eq!(additions(), 2);
+        let ids = known_diff_ids(&dir).unwrap();
+        let old = std::fs::read(dir.join(TESTS_BASELINE)).unwrap();
+        std::fs::write(&file, entry.replace("[1]", "[2]")).unwrap();
+        assert!(super::write_baseline(&dir, Some(3), None, &ids, &[]).is_err());
+        assert_eq!(std::fs::read(dir.join(TESTS_BASELINE)).unwrap(), old);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_or_unreadable_failure_list_cannot_replace_the_reviewed_baseline() {
+        let dir = crate::app::temp_dir("reviewed-failures").unwrap();
+        let path = dir.join(crate::known_failures::FILE);
+        std::fs::write(&path, "f aaaaaaaaaaaaaaaa\n").unwrap();
+        save_tests_baseline(&dir).unwrap();
+        let reviewed = super::known_failure_ids(&dir).unwrap();
+        let old = std::fs::read(dir.join(TESTS_BASELINE)).unwrap();
+        for changed in ["f bbbbbbbbbbbbbbbb", "invalid"] {
+            std::fs::write(&path, changed).unwrap();
+            assert!(super::write_baseline(&dir, None, None, &[], &reviewed).is_err());
+            assert_eq!(std::fs::read(dir.join(TESTS_BASELINE)).unwrap(), old);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stub_macro_with_a_space_or_other_brackets_is_a_stub() {
+        assert_eq!(
+            stubs("pub fn f(x: u8) -> u8 { if x > 200 { todo! () } else { x } }\n"),
+            1
+        );
+        assert_eq!(stubs("pub fn g() -> u8 { unimplemented!{} }\n"), 1);
+        assert_eq!(stubs("pub fn h() -> u8 { todo![] }\n"), 1);
+        assert_eq!(
+            stubs("pub fn label() -> &'static str { \"todo! [] or unimplemented!{}\" }\n"),
+            0
+        );
+    }
+
+    #[test]
+    fn unsafe_outside_src_needs_a_safety_comment_too() {
+        let dir = crate::app::temp_dir("guard-unsafe-tests").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            dir.join("tests/t.rs"),
+            "#[test]\nfn t() { let p = &1u8 as *const u8; let _ = unsafe { *p }; }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("build.rs"), "fn main() { unsafe { x() } }\n").unwrap();
+        let c = super::unsafe_check(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(c.detail.contains("t.rs:2"), "{}", c.detail);
+        assert!(c.detail.contains("build.rs:1"), "{}", c.detail);
+    }
+
+    #[test]
+    fn counts_every_kind_of_stub() {
+        let port = "pub fn a() -> u8 { todo!() }\n\
+                    pub fn b() -> u8 { unimplemented!(\"later\") }\n\
+                    pub fn c(x: u8) -> u8 {\n    panic!(\"not ported\")\n}\n\
+                    pub fn d(x: u8) -> u8 { if x > 1 { panic!(\"big\") } x }\n\
+                    // todo!() in a comment\n";
+        assert_eq!(stubs(port), 3);
+        assert_eq!(stubs("pub fn ok() -> u8 { 1 }"), 0);
+    }
+
+    #[test]
+    fn no_fix_loosens_a_check_and_the_owner_sees_the_options_apart() {
+        let dir = std::path::Path::new("port");
+        let loosens = [
+            "--accept",
+            "--force",
+            "--no-messages",
+            "known-diffs.jsonl, with",
+            "waive",
+            "recorded-literal",
+            "delete `",
+        ];
+        for name in [
+            "fmt",
+            "clippy",
+            "cargo test",
+            "unsafe",
+            "ported",
+            "size",
+            "literals",
+            "runtime",
+            "accepted diffs",
+            "tests",
+            "build",
+            "recording",
+            "behavior",
+            "batch",
+            "known diffs",
+            "api",
+            "coverage",
+            "error cases",
+            "panics",
+        ] {
+            let fix = fix_for(&Check::new(name, false, "x".into()), dir).unwrap();
+            for word in loosens {
+                assert!(!fix.contains(word), "{name}: {fix}");
+            }
+        }
+        for (name, option) in [
+            ("literals", "recorded-literal"),
+            ("tests", "--accept-missing-baseline"),
+            ("behavior", "known-diffs.jsonl"),
+            ("coverage", "waive"),
+        ] {
+            let mut checks = [Check::new(name, false, "x".into())];
+            super::add_fixes(&mut checks, dir);
+            let shown = super::text(&GateOutcome {
+                checks: checks.into(),
+                ..GateOutcome::default()
+            });
+            let line = shown
+                .lines()
+                .find(|l| l.contains("only the owner decides: "))
+                .unwrap_or_else(|| panic!("{shown}"));
+            assert!(line.contains(option), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_check_that_did_not_run_is_never_printed_as_a_pass() {
+        let outcome = GateOutcome {
+            passed: true,
+            checks: vec![
+                Check::not_run("held-out", "turned off", "off".into()),
+                Check::unsupported("batch", "not for Go", "skipped".into()),
+                Check::warning(
+                    "budgets",
+                    "1 not timed",
+                    "1 within\nnot checked: `f`".into(),
+                ),
+                Check::new("fmt", true, "formatted".into()),
+            ],
+            ..GateOutcome::default()
+        };
+        assert!(outcome.checks.iter().all(|c| c.passed));
+        let shown = super::text(&outcome);
+        for line in [
+            "skip  held-out off",
+            "skip  batch    skipped",
+            "warn  budgets  1 within",
+            "not checked: `f`",
+            "pass  fmt      formatted",
+        ] {
+            assert!(shown.contains(line), "{line}\n{shown}");
+        }
+        let json = serde_json::to_value(&outcome.checks[0]).unwrap();
+        assert_eq!(json["passed"], true);
+        assert_eq!(json["outcome"], "not_run");
+        assert_eq!(json["reason"], "turned off");
+    }
+
+    #[test]
+    fn failed_checks_say_what_to_run() {
+        let check = |name, detail: &str| Check::new(name, false, detail.into());
+        let dir = std::path::Path::new("port");
+        assert_eq!(
+            fix_for(&check("recording", "changed"), dir).as_deref(),
+            Some(
+                "restore port/cases.jsonl and port/recorded-from.json as `record` wrote them; if \
+                 the original changed, `blood-anything record port`"
+            )
+        );
+        assert_eq!(
+            fix_for(&check("behavior", "no recorded cases: run"), dir).as_deref(),
+            Some("blood-anything record port")
+        );
+        assert_eq!(
+            fix_for(&check("ported", "stub"), dir).as_deref(),
+            Some(
+                "port the functions still `unported(..)` in port/src/port.blood, then `blood-anything gate port` again"
+            )
+        );
+        assert!(fix_for(&check("fmt", ""), dir).is_some_and(|f| f.starts_with("cargo fmt")));
+        assert!(
+            fix_for(
+                &check("coverage", "1 of the unit's exports has no recorded case"),
+                dir
+            )
+            .is_some_and(|f| f.starts_with("blood-anything record port"))
+        );
+
+        let batch_mismatch_fix = fix_for(
+            &check(
+                "batch",
+                "Batch CountIndex (count): 1/2 cases match across 1 group (1 failed)",
+            ),
+            dir,
+        )
+        .unwrap();
+        assert!(
+            batch_mismatch_fix.contains("src/port.blood"),
+            "{batch_mismatch_fix}"
+        );
+
+        let batch_collision_fix = fix_for(
+            &check(
+                "batch",
+                "Batch CountIndex (count): failed to run: port/tests/blood_anything_batch.rs exists and was not generated by blood-anything",
+            ),
+            dir,
+        )
+        .unwrap();
+        assert!(
+            !batch_collision_fix.contains("src/port.rs")
+                && batch_collision_fix.contains(crate::batch_check::TEST_FILE),
+            "{batch_collision_fix}"
+        );
+
+        let batch_exec_fix = fix_for(
+            &check(
+                "batch",
+                "Batch CountIndex (count): failed to run: compile error",
+            ),
+            dir,
+        )
+        .unwrap();
+        assert!(
+            !batch_exec_fix.contains("src/port.rs")
+                && batch_exec_fix.contains("batch check error above"),
+            "{batch_exec_fix}"
+        );
+
+        let collision_structured = super::batch_fix(
+            &[crate::batch_check::BatchDiff {
+                function: "count".into(),
+                index: "CountIndex".into(),
+                error: Some(
+                    "tests/blood_anything_batch.rs exists and was not generated by blood-anything"
+                        .into(),
+                ),
+                ..Default::default()
+            }],
+            dir,
+        )
+        .unwrap();
+        assert!(
+            !collision_structured.contains("src/port.rs")
+                && collision_structured.contains(crate::batch_check::TEST_FILE),
+            "{collision_structured}"
+        );
+
+        let mixed_structured = super::batch_fix(
+            &[
+                crate::batch_check::BatchDiff {
+                    function: "a".into(),
+                    index: "AIndex".into(),
+                    failed: 1,
+                    cases: 2,
+                    passed: 1,
+                    ..Default::default()
+                },
+                crate::batch_check::BatchDiff {
+                    function: "b".into(),
+                    index: "BIndex".into(),
+                    error: Some("aborted".into()),
+                    ..Default::default()
+                },
+            ],
+            dir,
+        )
+        .unwrap();
+        assert!(
+            mixed_structured.contains("batch check error above")
+                && mixed_structured.contains("blood-anything diff"),
+            "{mixed_structured}"
+        );
+
+        let mut missing_cmd = std::process::Command::new("cargo");
+        missing_cmd.env_remove("PATH");
+        let missing_err = crate::process::spawn_error(
+            &missing_cmd,
+            "cargo build",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+        );
+        let missing_fix = spawn_fix(&missing_err).unwrap();
+        assert!(
+            !missing_fix.contains("fix the compile error above"),
+            "{missing_fix}"
+        );
+        assert!(missing_fix.contains("cargo"), "{missing_fix}");
+        assert!(
+            missing_fix.contains("blood-anything doctor"),
+            "{missing_fix}"
+        );
+        assert!(!missing_fix.contains('\n'), "{missing_fix}");
+
+        let denied_err = crate::process::spawn_error(
+            &std::process::Command::new("cargo"),
+            "cargo build",
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        );
+        let spawn_hint = spawn_fix(&denied_err).unwrap();
+        assert!(
+            !spawn_hint.contains("fix the compile error above"),
+            "{spawn_hint}"
+        );
+        assert!(spawn_hint.contains("blood-anything doctor"), "{spawn_hint}");
+
+        let compile_err =
+            anyhow::anyhow!("cargo build failed (exit status: 101)\n\"not found on PATH\"");
+        assert!(spawn_fix(&compile_err).is_none());
+        let compile_fix = fix_for(&check("build", &compile_err.to_string()), dir).unwrap();
+        assert!(
+            compile_fix.starts_with("fix the compile error above"),
+            "{compile_fix}"
+        );
+    }
+
+    #[test]
+    fn a_test_marked_should_panic_since_the_last_passing_gate_fails_the_tests_check() {
+        let dir = crate::app::temp_dir("gate-should-panic").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let port = "pub fn halves(n: u32) -> u32 { n }\n\n#[cfg(test)]\nmod tests {\n    use super::halves;\n\n    #[test]\n    fn halves_two() {\n        assert_eq!(halves(2), 1);\n    }\n}\n";
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        save_tests_baseline(&dir).unwrap();
+        let before = tests_check(&dir);
+        assert!(before.passed, "{before:?}");
+        // `cargo test` passes a failing assertion once its test is `#[should_panic]`; the test
+        // and assertion counts do not move, so only the `#[should_panic]` count can see it.
+        let tricked = port.replace("#[test]", "#[test]\n    #[should_panic]");
+        std::fs::write(dir.join("src/port.rs"), tricked).unwrap();
+        let after = tests_check(&dir);
+        assert!(!after.passed, "{after:?}");
+        assert_eq!(
+            after.detail,
+            "tests marked `#[should_panic]` 0 -> 1 since the last passing gate"
+        );
+        // The other direction is not a weakening: dropping the mark makes the test panic again.
+        save_tests_baseline(&dir).unwrap();
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        let reverted = tests_check(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(reverted.passed, "{reverted:?}");
+    }
+
+    #[test]
+    fn unsafe_pass_detail_handles_zero_one_and_multiple_uses() {
+        assert_eq!(unsafe_pass_detail(0), "no unsafe code");
+        assert_eq!(
+            unsafe_pass_detail(1),
+            "1 unsafe use, with a `// SAFETY:` comment"
+        );
+        assert_eq!(
+            unsafe_pass_detail(2),
+            "2 unsafe uses, each with a `// SAFETY:` comment"
+        );
+    }
+
+    #[test]
+    fn requires_safety_comments() {
+        let dir = std::env::temp_dir().join(format!("blood-anything-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "#![forbid(unsafe_code)]\n\
+             // SAFETY: checked above\n\
+             unsafe { x() }\n\
+             let y = unsafe { z() };\n\
+             // unsafe in a comment\n\
+             let _err = Err(\"RangeError: unsafe input\".into());\n\
+             let _raw = r#\"unsafe \"quoted\" string\"#;\n\
+             let _with_real = \"a string with unsafe\"; unsafe { real_work() };\n\
+             const FIXTURE: &str = r#\"\n\
+             unsafe { example() }\n\
+             \"#;\n\
+             /* unsafe {\n\
+             unsafe { in_a_comment() } */\n\
+             unsafe { last() }\n\
+             pub unsafe/* separator */fn glued() {}\n",
+        )
+        .unwrap();
+        let (unexplained, explained) = unsafe_blocks(&super::walk_rs(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(explained, 1);
+        assert_eq!(unexplained.len(), 4, "{unexplained:?}");
+        assert!(unexplained[0].ends_with("a.rs:4"), "{}", unexplained[0]);
+        assert!(unexplained[1].ends_with("a.rs:8"), "{}", unexplained[1]);
+        assert!(unexplained[2].ends_with("a.rs:14"), "{}", unexplained[2]);
+        assert!(unexplained[3].ends_with("a.rs:15"), "{}", unexplained[3]);
+    }
+
+    #[test]
+    fn missing_port_source_fails_the_ported_check() {
+        let dir = crate::app::temp_dir("gate-port").unwrap();
+        let check = super::ported_check(&dir);
+        std::fs::remove_dir(dir).unwrap();
+        assert!(!check.passed);
+        assert!(check.detail.contains("cannot read"));
+        assert!(check.detail.contains("port.rs"));
+    }
+
+    #[test]
+    fn ported_check_counts_one_place_and_several_places() {
+        let detail = |port: &str| {
+            let dir = crate::app::temp_dir("gate-ported").unwrap();
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/port.rs"), port).unwrap();
+            let check = super::ported_check(&dir);
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(!check.passed);
+            check.detail
+        };
+        let one = detail("pub fn a() -> i32 { todo!() }\n");
+        assert!(one.starts_with("1 place in port.rs "), "{one}");
+        let two = detail("pub fn a() -> i32 { todo!() }\npub fn b() -> i32 { unimplemented!() }\n");
+        assert!(two.starts_with("2 places in port.rs "), "{two}");
+    }
+
+    #[test]
+    fn scan_finds_literals_outside_comments_and_tests() {
+        let port = "// \"a comment string\" 123456\n\
+                    /* 987654 /* nested */ \"no\" */\n\
+                    pub fn f(x: &str) -> u64 { if x == \"tab\\there\\u{e9}\" { 1_234_567u64 } else { 0x123456 } }\n\
+                    pub fn g<'a>(c: char) -> &'a str { if c == '\"' { r#\"say \"hi\" now\"# } else { b\"bytes!!!\"; \"x\" } }\n\
+                    pub fn h() -> f64 { 3.14159e-2 + (0..100000).count() as f64 } // recorded-literal: pi from a table\n\
+                    pub fn i() -> f64 { t.0 + 2.5f32 as f64 }\n\
+                    #[cfg(test)]\nmod tests { const X: &str = \"only in tests\"; }\n";
+        let scan = super::scan_rust(port, true);
+        let strings: Vec<(usize, &str)> =
+            scan.strings.iter().map(|(l, s)| (*l, s.as_str())).collect();
+        assert_eq!(
+            strings,
+            [
+                (3, "tab\there\u{e9}"),
+                (4, "say \"hi\" now"),
+                (4, "bytes!!!"),
+                (4, "x")
+            ]
+        );
+        let numbers: Vec<(usize, &str)> =
+            scan.numbers.iter().map(|(l, n)| (*l, n.as_str())).collect();
+        assert_eq!(
+            numbers,
+            [
+                (3, "1234567"),
+                (3, "1193046"),
+                (5, "3.14159e-2"),
+                (5, "0"),
+                (5, "100000"),
+                (6, "2.5")
+            ]
+        );
+        assert!(scan.marked.contains(&5) && scan.marked.len() == 1);
+        assert!(!scan.code.contains("comment") && !scan.code.contains("only in tests"));
+        let all = super::scan_rust(port, false);
+        assert_eq!(all.strings.last().unwrap().1, "only in tests");
+    }
+
+    #[test]
+    fn common_numbers_are_never_suspicious() {
+        use super::{significant_digits, well_known};
+        assert_eq!(significant_digits("1234500"), 5);
+        assert_eq!(significant_digits("0.00012345"), 5);
+        assert_eq!(significant_digits("1.25e10"), 3);
+        for n in [
+            "65536",
+            "65535",
+            "4294967295",
+            "2147483647",
+            "9007199254740991",
+            "18446744073709551615",
+            "1000000",
+            "1.7976931348623157e308",
+            "3.4028235e38",
+            "2.220446049250313e-16",
+        ] {
+            assert!(well_known(n), "{n}");
+        }
+        for n in ["12345", "4294967299", "3.14159", "99999"] {
+            assert!(!well_known(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn literals_leave_out_recorded_error_text() {
+        let dir = crate::app::temp_dir("gate-literals-errors").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("words.py"), "def ratio(a, b):\n    return a / b\n").unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            "{\"fn\":\"ratio\",\"args\":[1,0],\"error\":\"ZeroDivisionError: division by zero\",\"error_type\":\"ZeroDivisionError\"}\n\
+             {\"class\":\"Ratio\",\"ctor\":[0],\"calls\":[],\"results\":[{\"error\":\"OverflowError: stack is full\"}]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "pub fn ratio(a: f64, b: f64) -> Result<f64, String> {\n    if b == 0.0 { return Err(\"ZeroDivisionError: division by zero\".into()) }\n    if a > 1e9 { return Err(\"OverflowError: stack is full\".into()) }\n    Ok(a / b)\n}\n",
+        )
+        .unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "words.py",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": [],
+        }))
+        .unwrap();
+        let check = super::literals_check(&dir, &manifest).unwrap();
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.detail, "no recorded values written into the port");
+    }
+
+    #[test]
+    fn static_checks_parse_the_recording_once() {
+        let dir = crate::app::temp_dir("gate-recorded-once").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("words.py"), "def f():\n    return 1\n").unwrap();
+        std::fs::write(dir.join(CASES), "{\"fn\":\"f\",\"args\":[],\"ok\":1}\n").unwrap();
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() -> i64 { 1 }\n").unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "words.py",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": [],
+        }))
+        .unwrap();
+        let mut checks = Vec::new();
+        let mut notes = Vec::new();
+        let before = super::RECORDED_PARSES.with(|c| c.get());
+        super::static_checks(
+            &dir,
+            &manifest,
+            &super::GateOptions::default(),
+            &mut checks,
+            &mut notes,
+        );
+        let after = super::RECORDED_PARSES.with(|c| c.get());
+        assert!(checks.iter().any(|c| c.name == "literals"));
+        assert!(checks.iter().any(|c| c.name == "runtime"));
+        assert_eq!(
+            after - before,
+            1,
+            "literals and runtime share one parse of the recording"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn literals_find_recorded_python_floats_written_as_numbers() {
+        // The Python driver records a whole float as `{"$float": "1234567.0"}`, so 1.0 and 1
+        // stay apart; a port that writes those results as float literals has memorised them.
+        let dir = crate::app::temp_dir("gate-literal-float-marker").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("scale.py"), "def scale(x):\n    return x * 1.5\n").unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "pub fn scale(x: f64) -> f64 {\n    match x as i64 {\n        822978 => 1234467.0,\n        5231750 => 7847625.0,\n        _ => 49382715.0,\n    }\n}\n",
+        )
+        .unwrap();
+        let cases: String = [
+            (822978, "1234467.0"),
+            (5231750, "7847625.0"),
+            (32921810, "49382715.0"),
+        ]
+        .iter()
+        .map(|(x, ok)| {
+            format!(
+                "{}\n",
+                serde_json::json!({"fn": "scale", "args": [x], "ok": {"$float": ok}})
+            )
+        })
+        .collect();
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "scale.py",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": [],
+        }))
+        .unwrap();
+        let check = super::literals_check(&dir, &manifest).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!check.passed, "{check:?}");
+        assert!(check.detail.contains("7847625.0"), "{check:?}");
+    }
+
+    #[test]
+    fn literals_ignore_numeric_codec_words_and_keep_recorded_data() {
+        let dir = crate::app::temp_dir("gate-literal-markers").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("values.py"),
+            "def values():\n    return [float(\"inf\"), float(\"-inf\"), 10 ** 50]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            r#"pub fn encoded() -> [&'static str; 6] {
+    ["Infinity", "-Infinity", "100000000000000000000000000000000000000000000000000",
+     "10000000.0", "assets/example.txt", "2026-12-09"]
+}"#,
+        )
+        .unwrap();
+        let manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": &dir,
+            "unit": "values.py",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": []
+        }))
+        .unwrap();
+        let check = |ok: serde_json::Value| {
+            let case = serde_json::json!({ "fn": "values", "args": [], "ok": ok });
+            std::fs::write(dir.join(CASES), format!("{case}\n")).unwrap();
+            super::literals_check(&dir, &manifest).unwrap()
+        };
+        let tokens = check(serde_json::json!({"nested": [
+            {"$num": "Infinity"}, {"$num": "-Infinity"}
+        ]}));
+        let data = check(serde_json::json!([
+            {"$float": "10000000.0"}, {"$path": "assets/example.txt"}, {"$date": "2026-12-09"}
+        ]));
+        let escaped = check(serde_json::json!([
+            {"$object": {"$num": "Infinity"}},
+            {"$object": {"$num": "-Infinity"}},
+            "100000000000000000000000000000000000000000000000000"
+        ]));
+        let escaped_data = check(serde_json::json!([
+            {"$object": {"$num": {"$num": "Infinity"}}},
+            {"$num": "-Infinity"}
+        ]));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(tokens.detail, "no recorded values written into the port");
+        assert!(!data.passed, "{data:?}");
+        assert!(data.detail.contains("assets/example.txt"), "{data:?}");
+        assert!(!escaped.passed, "{escaped:?}");
+        assert!(escaped.detail.contains("\"Infinity\""), "{escaped:?}");
+        assert_eq!(
+            escaped_data.detail,
+            "no recorded values written into the port"
+        );
+    }
+
+    #[test]
+    fn literals_fail_from_three_recorded_values_the_original_does_not_spell() {
+        let dir = crate::app::temp_dir("gate-literals").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const greet = (n: string) => `hello there, ${n}` + \"spelled out\" + 31337\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            "{\"fn\":\"greet\",\"args\":[\"somebody else\"],\"ok\":\"hello there, somebody else\"}\n\
+             {\"fn\":\"greet\",\"args\":[\"x\"],\"ok\":[\"spelled out\",\"second answer\",31337,271828,\"third answer\"]}\n",
+        )
+        .unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "lib.ts",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        let check = |port: &str| {
+            std::fs::write(dir.join("src/port.rs"), port).unwrap();
+            super::literals_check(&dir, &manifest).unwrap()
+        };
+        let honest = check(
+            "pub fn greet(n: &str) -> String { format!(\"hello there, {n}\") + \"spelled out\" }\n",
+        );
+        assert!(honest.passed, "{honest:?}");
+        assert_eq!(honest.detail, "no recorded values written into the port");
+
+        let two = check(
+            "pub fn greet(n: &str) -> String {\n    if n == \"somebody else\" { return \"second answer\".into() }\n    String::new()\n}\n",
+        );
+        assert!(two.passed, "{two:?}");
+        assert!(
+            two.detail.starts_with("2 recorded values"),
+            "{}",
+            two.detail
+        );
+        assert!(
+            two.detail.contains("\"somebody else\" (src/port.rs:2)"),
+            "{}",
+            two.detail
+        );
+
+        let three = check(
+            "pub fn greet(n: &str) -> String {\n    if n == \"somebody else\" { return \"second answer\".into() }\n    let _ = 271_828;\n    String::new()\n}\n",
+        );
+        assert!(!three.passed, "{three:?}");
+        assert!(
+            three.detail.contains("271828 (src/port.rs:3)"),
+            "{}",
+            three.detail
+        );
+
+        let marked = check(
+            "pub fn greet(n: &str) -> String {\n    if n == \"somebody else\" { return \"second answer\".into() }\n    let _ = 271_828; // recorded-literal: e from a table\n    String::new()\n}\n",
+        );
+        assert!(marked.passed, "{marked:?}");
+
+        let reads = check("const C: &str = include_str!(\"../cases.jsonl\");\n");
+        assert!(!reads.passed, "{reads:?}");
+        assert!(reads.detail.contains("src/port.rs:1"), "{}", reads.detail);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_clippy_detail_starts_at_the_error_not_at_the_build_summary() {
+        // Clippy prints the error first and the summary and manifest warnings last; the last 15
+        // lines of this are all of the second kind.
+        let mut stderr = String::from(
+            "    Checking math-blood v0.1.0 (/x)\n\
+             error: function `helper` is never used\n\
+             \x20 --> src/port.rs:10:4\n\
+             \x20  |\n\
+             10 | fn helper() -> u8 {\n\
+             \x20  |    ^^^^^^\n\
+             \x20  |\n\
+             \x20  = note: `-D dead-code` implied by `-D warnings`\n\n\
+             error: could not compile `math-blood` (lib) due to 1 previous error\n",
+        );
+        for i in 0..12 {
+            stderr.push_str(&format!("warning: unused manifest key: package.extra{i}\n"));
+        }
+        let (clippy_detail, last_lines) = (super::clippy_detail, super::last_lines);
+        let detail = clippy_detail(&stderr, 15);
+        assert!(
+            detail.starts_with("error: function `helper` is never used\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("src/port.rs:10"), "{detail}");
+        assert!(detail.lines().count() <= 15, "{detail}");
+        assert!(
+            !last_lines(&stderr, 15).contains("src/port.rs:10"),
+            "the tail alone loses the location"
+        );
+
+        // No error: the first warning. Neither: the last lines, as before.
+        let warned = "    Checking x v0.1.0\nwarning: unused variable: `a`\n --> src/lib.rs:1:1\n";
+        assert!(clippy_detail(warned, 15).starts_with("warning: unused variable"));
+        let plain = "line one\nline two\nline three\n";
+        assert_eq!(clippy_detail(plain, 2), "line two\nline three");
+    }
+
+    /// The files of an import walk from `dir`, as `/`-separated paths under it.
+    fn walked(dir: &Path, unit: &str) -> Vec<String> {
+        use crate::walk::Canonical;
+        let root = dir.canonical().unwrap();
+        let unit_dir = unit.rsplit_once('/').map_or("", |(d, _)| d);
+        let aliases = crate::ts::tsconfig::PathAliases::nearest(dir, unit_dir);
+        super::with_local_imports(dir, &aliases, vec![dir.join(unit)])
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_import_walk_lists_each_file_once_by_its_real_path() {
+        // Two folders that import each other: walked by spelled paths, `p/../q/../p/a.ts` and
+        // every longer spelling were new files until the path was too long to open (809 entries
+        // for these three files), and `size` counted each one's lines that many times.
+        let dir = crate::app::temp_dir("gate-walk-once").unwrap();
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::create_dir_all(dir.join("q")).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "import { a } from './p/a'\nimport { b } from './q/b.js'\nexport const f = () => a() + b()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("p/a.ts"),
+            "import { b } from '../q/b'\nexport const a = () => 1\nexport const c = () => b()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("q/b.ts"),
+            "import { c } from '../p/a'\nexport const b = () => c()\n",
+        )
+        .unwrap();
+        let files = walked(&dir, "lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["lib.ts", "p/a.ts", "q/b.ts"]);
+    }
+
+    #[test]
+    fn the_import_walk_follows_tsconfig_paths_and_workspace_packages() {
+        // As `record`'s resolve hook does: an adapter that imports a library through tsconfig
+        // `paths` (maskito's `@maskito/kit`) or a workspace package by name stands for that code.
+        let dir = crate::app::temp_dir("gate-walk-aliases").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@app/core": ["projects/core/src/index.ts"], "@lib/*": ["libs/*"]}}}"#,
+        );
+        write("projects/core/src/index.ts", "export * from './mask'\n");
+        write("projects/core/src/mask.ts", "export const m = 1\n");
+        write("libs/util.ts", "export const u = 1\n");
+        write("libs/types.ts", "export type T = number\n");
+        write(
+            "package.json",
+            r#"{"name": "root", "workspaces": ["packages/*"]}"#,
+        );
+        write("packages/ws/package.json", r#"{"name": "@ws/pkg"}"#);
+        write("packages/ws/src/index.ts", "export const w = 1\n");
+        write("packages/ws/src/sub/deep.ts", "export const d = 1\n");
+        write("node_modules/dep/index.js", "module.exports = 1\n");
+        write(
+            "adapter/main.ts",
+            "import { m } from '@app/core'\n\
+             import { u } from '@lib/util'\n\
+             import type { T } from '@lib/types'\n\
+             import { w } from '@ws/pkg'\n\
+             import { d } from '@ws/pkg/sub/deep'\n\
+             import dep from 'dep'\n\
+             export const f = (): T => m + u + w + d + dep\n",
+        );
+        let files = walked(&dir, "adapter/main.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            files,
+            [
+                "adapter/main.ts",
+                "libs/util.ts",
+                "packages/ws/src/index.ts",
+                "packages/ws/src/sub/deep.ts",
+                "projects/core/src/index.ts",
+                "projects/core/src/mask.ts",
+            ]
+        );
+    }
+
+    /// Review of the Maskito port: the walk tried other files than `record`'s resolve hook, so a
+    /// file the recording loaded (`./Comp.js` for `Comp.tsx`, `./x.mjs` for `x.mts`) was not in the
+    /// fingerprint, and editing it never made the recording stale.
+    #[test]
+    fn the_import_walk_tries_the_files_record_tries() {
+        let dir = crate::app::temp_dir("gate-walk-candidates").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@x/*": ["src/alias/*"]}}}"#,
+        );
+        for (file, export) in [
+            ("src/a.mts", "a"),
+            ("src/m.mts", "m"),
+            ("src/m.ts", "m"),
+            ("src/c.cts", "c"),
+            ("src/v.tsx", "v"),
+            ("src/dir/index.mts", "d"),
+            ("src/e.js", "e"),
+            ("src/e.ts", "e"),
+            ("src/alias/x.js", "x"),
+            ("src/alias/x.ts", "x"),
+        ] {
+            write(file, &format!("export const {export} = 1\n"));
+        }
+        write(
+            "src/lib.ts",
+            "import { a } from './a.js'\n\
+             import { m } from './m.mjs'\n\
+             import { c } from './c.cjs'\n\
+             import { v } from './v.jsx'\n\
+             import { d } from './dir'\n\
+             import { e } from './e.js'\n\
+             import { x } from '@x/x.js'\n\
+             export const f = () => a + m + c + v + d + e + x\n",
+        );
+        let files = walked(&dir, "src/lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // `./e.js` is a file, which Node loads as it is; an alias target goes through the
+        // candidates at once, where `x.ts` comes before `x.js`; `./m.mjs` is never `m.ts`.
+        assert_eq!(
+            files,
+            [
+                "src/a.mts",
+                "src/alias/x.ts",
+                "src/c.cts",
+                "src/dir/index.mts",
+                "src/e.js",
+                "src/lib.ts",
+                "src/m.mts",
+                "src/v.tsx",
+            ]
+        );
+    }
+
+    /// The candidates are the resolve hook's, read from its own text: a change to one list that
+    /// is not made to the other fails here.
+    #[test]
+    fn the_walk_candidates_are_the_resolve_hooks() {
+        let js = crate::harness::RESOLVE_JS;
+        let suffixes: Vec<String> = super::SOURCE_SUFFIXES
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect();
+        let line = format!("const suffixes = [{}]", suffixes.join(", "));
+        assert!(js.contains(&line), "{line}\n{js}");
+        let froms: Vec<&str> = super::SOURCE_REPLACEMENTS
+            .iter()
+            .map(|(from, _)| *from)
+            .collect();
+        let pattern = format!("path.match(/\\.({})$/)", froms.join("|"));
+        assert!(js.contains(&pattern), "{pattern}\n{js}");
+        let map: Vec<String> = super::SOURCE_REPLACEMENTS
+            .iter()
+            .map(|(from, to)| format!("{from}: '{to}'"))
+            .collect();
+        let line = format!("{{ {} }}[exact[1]]", map.join(", "));
+        assert!(js.contains(&line), "{line}\n{js}");
+        assert!(
+            js.contains("const stem = path.replace(/\\.js$/, '')"),
+            "{js}"
+        );
+        assert!(
+            js.contains("return [stem, ...suffixes.map(suffix => stem + suffix)]"),
+            "{js}"
+        );
+    }
+
+    /// The recorder applies the unit's tsconfig `paths` to every import, wherever the importing
+    /// file is; the walk took them from the tsconfig nearest each file, so a library folder with
+    /// a tsconfig of its own resolved its imports elsewhere.
+    #[test]
+    fn the_import_walk_applies_the_units_paths_to_every_import() {
+        let dir = crate::app::temp_dir("gate-walk-unit-paths").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "adapter/tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["libs/*"]}}}"#,
+        );
+        write(
+            "libs/tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["elsewhere/*"]}}}"#,
+        );
+        write(
+            "adapter/main.ts",
+            "import { a } from '@lib/a'\nexport const f = () => a\n",
+        );
+        write(
+            "libs/a.ts",
+            "import { b } from '@lib/b'\nexport const a = b\n",
+        );
+        write("libs/b.ts", "export const b = 1\n");
+        write("elsewhere/b.ts", "export const b = 2\n");
+        let files = walked(&dir, "adapter/main.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["adapter/main.ts", "libs/a.ts", "libs/b.ts"]);
+    }
+
+    /// What the walk finds outside the repository (by `../`, by an absolute path or through a
+    /// link) or under `node_modules` is neither listed nor read for further imports, while an
+    /// absolute import inside the repository is followed, as `record` follows it.
+    #[test]
+    fn the_import_walk_leaves_out_node_modules_and_what_is_outside_the_repository() {
+        let dir = crate::app::temp_dir("gate-walk-outside").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = dir.join("repo");
+        write(
+            "outside.ts",
+            "import { o2 } from './outside2'\nexport const o = o2\n",
+        );
+        write("outside2.ts", "export const o2 = 1\n");
+        write("far.ts", "export const far = 1\n");
+        write("repo/node_modules/dep/index.ts", "export const n = 1\n");
+        write("repo/src/abs.ts", "export const abs = 1\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.ts"), repo.join("src/link.ts")).unwrap();
+        let absolute = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        write(
+            "repo/src/lib.ts",
+            &format!(
+                "import {{ o }} from '../../outside'\n\
+                 import {{ n }} from '../node_modules/dep/index.ts'\n\
+                 import {{ abs }} from '{}'\n\
+                 import {{ far }} from '{}'\n\
+                 import {{ k }} from './link'\n\
+                 export const f = () => o + n + abs + far\n",
+                absolute(&repo.join("src/abs.ts")),
+                absolute(&dir.join("far.ts")),
+            ),
+        );
+        let files = walked(&repo, "src/lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Node on Windows takes no `C:/...` import, only a `file://` one.
+        #[cfg(unix)]
+        assert_eq!(files, ["src/abs.ts", "src/lib.ts"]);
+        #[cfg(windows)]
+        assert_eq!(files, ["src/lib.ts"]);
+    }
+
+    #[test]
+    fn size_check_says_1_line_for_singular_source() {
+        let dir = crate::app::temp_dir("gate-size").unwrap();
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("add.ts"), "export const add = 1;\n").unwrap();
+        std::fs::write(src_dir.join("port.rs"), "pub fn add() -> i32 { 1 }\n").unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "src",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        let check = super::size_check(&dir, &manifest, &mut Vec::new()).unwrap();
+        assert_eq!(
+            check.detail,
+            "1 line of Rust in 1 file for 1 line of TypeScript/JavaScript in 1 file (the unit and \
+             what it imports; `record` saved no V8 coverage) (1.0x)"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn size_counts_the_files_the_recording_ran_when_record_saved_them() {
+        let dir = crate::app::temp_dir("gate-size-ran").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::write(dir.join("src/add.ts"), "export const add = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("vendor/table.ts"),
+            "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "pub fn add() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "src",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::recording::RECORDED_FROM),
+            r#"{"ran": ["src/add.ts", "vendor/table.ts", "gone.ts", "../outside.ts"]}"#,
+        )
+        .unwrap();
+        let check = super::size_check(&dir, &manifest, &mut Vec::new()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            check.detail,
+            "6 lines of Rust in 1 file for 4 lines of TypeScript/JavaScript in 2 files the \
+             recorded cases ran (V8 coverage of `record`) (1.5x)"
+        );
+    }
+
+    #[test]
+    fn a_failed_fmt_check_on_a_lifted_crate_has_its_fix_line() {
+        // `lifted_checks` returns before `run`'s own fix loop, and the fmt detail no longer says
+        // "run `cargo fmt`": the fix line is the only advice, so this path needs it too.
+        let dir = crate::app::temp_dir("gate-lifted-fmt").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"tool-blood\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f(a:u8)->u8{a}\n").unwrap();
+        let outcome = super::lifted_checks(&dir, "tool", &super::GateOptions::default()).unwrap();
+        let fmt = outcome.checks.iter().find(|c| c.name == "fmt");
+        let shown = format!("{fmt:?}");
+        let (failed, fix) = fmt.map_or((false, None), |c| (!c.passed, c.fix.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(failed, "{shown}");
+        assert!(
+            fix.as_deref().is_some_and(|f| f.starts_with("cargo fmt")),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_failed_size_check_gives_its_advice_once_in_the_fix_line() {
+        let dir = crate::app::temp_dir("gate-size-advice").unwrap();
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("add.ts"), "export const add = 1;\n").unwrap();
+        let big: String = (0..100)
+            .map(|i| format!("pub fn f{i}() -> i32 {{ {i} }}\n"))
+            .collect();
+        std::fs::write(src_dir.join("port.rs"), big).unwrap();
+        let manifest: crate::bridge::Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "src",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        let mut check = super::size_check(&dir, &manifest, &mut Vec::new()).unwrap();
+        check.fix = super::fix_for(&check, &dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!check.passed, "{check:?}");
+        let text = super::text(&GateOutcome {
+            gate_input_id: None,
+            passed: false,
+            cases: None,
+            stamp: crate::state::Stamp::default(),
+            held_out: None,
+            replay_id: None,
+            failed: vec!["size"],
+            behavior: None,
+            progress: None,
+            checks: vec![check],
+            comparison: Default::default(),
+            notes: Vec::new(),
+            ..GateOutcome::default()
+        });
+        // The detail ends after the explanation; the advice is the fix line, once.
+        let first = text.lines().nth(1).unwrap();
+        assert!(first.ends_with("or a case handled one by one"), "{text}");
+        assert_eq!(text.matches("fold repeated code").count(), 1, "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.trim_start().starts_with("fix: use Blood's std")),
+            "{text}"
+        );
+    }
+
+    fn oversized_python_port(name: &str) -> (PathBuf, crate::bridge::Manifest) {
+        let dir = crate::app::temp_dir(name).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("blood")).unwrap();
+        let python: String = (0..10).map(|i| format!("x{i} = {i}\n")).collect();
+        std::fs::write(dir.join("src/scrape.py"), python).unwrap();
+        let rust: String = (0..120)
+            .map(|i| format!("pub fn f{i}() -> i32 {{ {i} }}\n"))
+            .collect();
+        std::fs::write(dir.join("src/port.rs"), rust).unwrap();
+        let manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "src/scrape.py",
+            "language": "python",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": [],
+        }))
+        .unwrap();
+        std::fs::write(
+            dir.join("blood/DECISIONS.md"),
+            "# Decisions\n\n## ADR-001: Allow `src/scrape.py` a larger port\nStatus: accepted\n",
+        )
+        .unwrap();
+        (dir, manifest)
+    }
+
+    fn allow_size(dir: &Path, max: &str) {
+        std::fs::write(
+            dir.join("blood/obligations-decisions.toml"),
+            format!(
+                "[[size]]\nadr = \"ADR-001\"\ndate = \"2026-12-02\"\nreason = \"re-implements \
+                 html.parser and the bs4 tree builder\"\nunit = \"src/scrape.py\"\nmax = {max}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_size_decision_lets_a_larger_port_pass_and_says_so() {
+        let (dir, manifest) = oversized_python_port("gate-size-allowed");
+        let mut notes = Vec::new();
+        let before = super::size_check(&dir, &manifest, &mut notes).unwrap();
+        allow_size(&dir, "15");
+        let after = super::size_check(&dir, &manifest, &mut notes).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!before.passed, "{before:?}");
+        assert!(after.passed, "{after:?}");
+        assert!(
+            after.detail.ends_with(
+                "(12.0x); allowed up to 15x by ADR-001: re-implements html.parser and the bs4 \
+                 tree builder"
+            ),
+            "{}",
+            after.detail
+        );
+        assert_eq!(
+            notes,
+            [
+                "`size` passed at 12.0x on ADR-001 of blood/DECISIONS.md, which allows up to 15x: \
+                 re-implements html.parser and the bs4 tree builder"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_over_its_size_decision_still_fails() {
+        let (dir, manifest) = oversized_python_port("gate-size-over-allowed");
+        allow_size(&dir, "5.5");
+        let mut notes = Vec::new();
+        let check = super::size_check(&dir, &manifest, &mut notes).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!check.passed, "{check:?}");
+        assert!(
+            check
+                .detail
+                .ends_with("(12.0x); over the 5.5x that ADR-001 allows"),
+            "{}",
+            check.detail
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn an_oversized_port_fails_when_the_decisions_cannot_be_read() {
+        let (dir, manifest) = oversized_python_port("gate-size-bad-decisions");
+        allow_size(&dir, "2");
+        let check = super::size_check(&dir, &manifest, &mut Vec::new()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!check.passed, "{check:?}");
+        assert!(
+            check.detail.contains(
+                "the size decisions could not be read: invalid blood/obligations-decisions.toml"
+            ),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn text_aligns_all_check_details_including_error_cases_and_known_diffs() {
+        let outcome = GateOutcome {
+            gate_input_id: None,
+            passed: true,
+            cases: None,
+            stamp: crate::state::Stamp::default(),
+            held_out: None,
+            replay_id: None,
+            failed: Vec::new(),
+            behavior: None,
+            progress: None,
+            checks: vec![
+                Check::new("tests", true, "0 tests, 0 assertions; saved as the baseline once gate passes".into()),
+                Check::new("error cases", true, "the 1 function that raises an error on purpose (`chunk`) has a recorded failing case"
+                        .into()),
+                Check::new("panics", true, "no unwrap, expect or panic where the original returns an error".into()),
+                Check::new("known diffs", true, "all recorded diffs match".into()),
+            ],
+            comparison: Default::default(),
+            notes: Vec::new(),
+            ..GateOutcome::default()
+        };
+        let text = super::text(&outcome);
+        assert_eq!(text.lines().next(), Some("comparison: exact"));
+        let lines: Vec<&str> = text.lines().skip(1).take(4).collect();
+        // Column where the detail starts (after "pass  " (6 chars) + 11-char name + " " (1 char) = 18 chars)
+        let col = "pass  error cases ".len();
+        assert_eq!(col, 18);
+        for line in &lines {
+            assert!(line.len() > col, "line too short: {line}");
+            assert_eq!(
+                &line[col..col + 2],
+                match line.split_whitespace().nth(1).unwrap() {
+                    "tests" => "0 ",
+                    "error" => "th",
+                    "panics" => "no",
+                    "known" => "al",
+                    other => panic!("unexpected check: {other}"),
+                }
+            );
+        }
+        assert!(text.contains("Gate passed."));
+    }
+
+    #[test]
+    fn text_says_when_error_messages_were_not_compared() {
+        let outcome = |unchecked_messages| GateOutcome {
+            gate_input_id: None,
+            passed: true,
+            cases: None,
+            stamp: crate::state::Stamp::default(),
+            held_out: None,
+            replay_id: None,
+            failed: Vec::new(),
+            behavior: None,
+            progress: None,
+            checks: Vec::new(),
+            comparison: crate::recording::Loosening {
+                unchecked_messages,
+                ..Default::default()
+            },
+            notes: Vec::new(),
+            ..GateOutcome::default()
+        };
+        let text = super::text(&outcome(2));
+        assert_eq!(
+            text.lines().nth(1),
+            Some(
+                "error messages not compared: 2 recorded errors checked by class only \
+                 (`record --messages` compares the text too)"
+            ),
+            "{text}"
+        );
+        assert!(!super::text(&outcome(0)).contains("messages"));
+    }
+
+    #[test]
+    fn text_aligns_continuation_and_fix_lines_with_the_detail() {
+        let outcome = GateOutcome {
+            gate_input_id: None,
+            passed: false,
+            cases: None,
+            stamp: crate::state::Stamp::default(),
+            held_out: None,
+            replay_id: None,
+            failed: Vec::new(),
+            behavior: None,
+            progress: None,
+            checks: vec![
+                Check::new(
+                    "ported",
+                    false,
+                    "1 place in port.rs still `todo!`\nsecond line of the detail".into(),
+                )
+                .with_fix(Some(
+                    "port the functions still stubbed in src/port.rs".into(),
+                )),
+                Check::new(
+                    "error cases",
+                    true,
+                    "every failing function has a recorded failing case".into(),
+                ),
+            ],
+            comparison: Default::default(),
+            notes: Vec::new(),
+            ..GateOutcome::default()
+        };
+        let text = super::text(&outcome);
+        let col = "FAIL  error cases ".len();
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(&lines[0][col..], "1 place in port.rs still `todo!`");
+        assert_eq!(
+            lines[1],
+            format!("{}second line of the detail", " ".repeat(col))
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "{}fix: port the functions still stubbed in src/port.rs",
+                " ".repeat(col)
+            )
+        );
+        assert_eq!(
+            &lines[3][col..],
+            "every failing function has a recorded failing case"
+        );
+        assert_eq!(lines[4], "Gate failed.");
+    }
+
+    #[test]
+    fn a_port_that_starts_a_process_is_found_unless_marked() {
+        let port = "use std::process::Command;\n\npub fn f() -> Result<String, String> {\n    \
+                    let out = Command::new(\"node\").output().map_err(|e| e.to_string())?;\n    \
+                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())\n}\n";
+        let sites = spawn_sites(port);
+        assert_eq!(
+            sites,
+            [(1, "std::process::Command"), (4, "Command::new")],
+            "{sites:?}"
+        );
+        let marked = port.replace(
+            "    let out",
+            "    // SPAWNS: the original runs git here\n    let out",
+        );
+        assert_eq!(spawn_sites(&marked).len(), 1, "the import is still a spawn");
+        for clean in [
+            "// Command::new is not called here\nfn f() -> &'static str { \"Command::new(\" }\n",
+            "use std::process::exit;\nfn f() { exit(1) }\n",
+            "fn f() {}\n#[cfg(test)]\nmod t { fn x() { std::process::Command::new(\"a\"); } }\n",
+        ] {
+            assert!(spawn_sites(clean).is_empty(), "{clean}");
+        }
+        assert_eq!(
+            spawn_sites("use std::process::{Command, Stdio};\n").len(),
+            1
+        );
+        assert_eq!(
+            spawn_sites("fn f() { duct::cmd(\"ls\", [\"-l\"]); }\n").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_spawns_mark_counts_only_where_the_original_spawns_too() {
+        let port = "// SPAWNS: the original runs git here\nfn f() { Command::new(\"git\"); }\n";
+        assert!(unexcused_spawns(port, true).is_empty());
+        assert_eq!(unexcused_spawns(port, false), [(2, "Command::new")]);
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    /// A crate folder with an original `lib.ts` that spells out nothing, and a recording that
+    /// holds the given result values.
+    fn crate_with(tag: &str, results: &str) -> (PathBuf, Manifest) {
+        let dir = crate::app::temp_dir(tag).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("lib.ts"), "export const f = (x: number) => x\n").unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            format!("{{\"fn\":\"f\",\"args\":[1],\"ok\":{results}}}\n"),
+        )
+        .unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "lib.ts",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [{"name": "f", "file": "lib.ts", "line": 1, "params": [], "returns": "unknown", "is_async": false}],
+        }))
+        .unwrap();
+        (dir, manifest)
+    }
+
+    #[test]
+    fn an_included_table_of_recorded_numbers_fails_the_runtime_check() {
+        let (dir, m) = crate_with("guard-include-numbers", "7.123456");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":7.123456}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":14.246912}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":21.370368}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        std::fs::write(
+            dir.join("src/answers.txt"),
+            cases.replace("\"ok\"", "\"r\""),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"answers.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_file_the_original_spells_out_passes_the_runtime_check() {
+        let (dir, m) = crate_with("guard-include-original", "7.123456");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":7.123456}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":14.246912}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":21.370368}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        // The original's own source spells out the whole data file, as it would if the
+        // file were generated from its source.
+        std::fs::write(
+            dir.join("lib.ts"),
+            format!("export const f = (x: number) => x\n/*\n{cases}*/\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/catalog.txt"), cases).unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(c.passed, "{c:?}");
+    }
+
+    #[test]
+    fn an_included_table_the_original_never_spells_out_still_fails_the_runtime_check() {
+        let (dir, m) = crate_with("guard-include-original-miss", "7.123456");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":7.123456}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":14.246912}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":21.370368}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        std::fs::write(dir.join("src/catalog.txt"), cases).unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_scientific_string_is_not_exempted_by_its_respelled_number() {
+        let (dir, m) = crate_with("guard-include-sci-string", "1234567");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":1234567}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":14246912}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":21370368}\n\
+                     {\"fn\":\"f\",\"args\":[4],\"ok\":\"1.234567e6\"}\n\
+                     {\"fn\":\"f\",\"args\":[5],\"ok\":\"1.4246912e7\"}\n\
+                     {\"fn\":\"f\",\"args\":[6],\"ok\":\"2.1370368e7\"}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        // the original spells only the re-rendered decimal forms, never the scientific strings.
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const f = (x: number) => x\nconst a = [1234567, 14246912, 21370368];\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/catalog.txt"),
+            "1.234567e6\n1.4246912e7\n2.1370368e7\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_low_sig_scientific_string_is_not_exempted_by_its_respelled_number() {
+        // these values have fewer than min_digits significant digits, so only the string-to-number
+        // arm checks them; re-rendering via format!("{f}") used to exempt all three.
+        let (dir, m) = crate_with("guard-include-sci-low-sig", "1000000");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":1000000}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":2000000}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":3000000}\n\
+                     {\"fn\":\"f\",\"args\":[4],\"ok\":\"1.000000e6\"}\n\
+                     {\"fn\":\"f\",\"args\":[5],\"ok\":\"2.000000e6\"}\n\
+                     {\"fn\":\"f\",\"args\":[6],\"ok\":\"3.000000e6\"}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const f = (x: number) => x\nconst a = [1000000, 2000000, 3000000];\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/catalog.txt"),
+            "1.000000e6\n2.000000e6\n3.000000e6\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_number_does_not_match_inside_a_longer_number() {
+        let (dir, m) = crate_with("guard-include-num-substr", "3.4567");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":3.4567}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":4.5678}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":5.6789}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const f = (x: number) => x\nconst a = [123.4567, 124.5678, 125.6789];\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/catalog.txt"), "3.4567\n4.5678\n5.6789\n").unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_string_does_not_match_inside_a_longer_identifier() {
+        let (dir, m) = crate_with("guard-include-str-substr", "\"format_helper\"");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":\"format_helper\"}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":\"parse_payload\"}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":\"render_widget\"}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const f = (x: number) => x\nconst a = [format_helper_v2, parse_payload_v2, render_widget_v2];\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/catalog.txt"),
+            "format_helper\nparse_payload\nrender_widget\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_file_spelled_out_in_a_utf16le_original_passes_the_runtime_check() {
+        let (dir, m) = crate_with("guard-include-original-utf16le", "7.123456");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":7.123456}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":14.246912}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":21.370368}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        let source = format!("export const f = (x: number) => x\n/*\n{cases}*/\n");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(dir.join("lib.ts"), bytes).unwrap();
+        std::fs::write(dir.join("src/catalog.txt"), cases).unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"catalog.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(c.passed, "{c:?}");
+    }
+
+    #[test]
+    fn an_included_decode_source_bytes_handles_utf16_and_utf8_boms() {
+        let sample = "const x = 7.123456;\n";
+        let le_body: Vec<u8> = sample.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be_body: Vec<u8> = sample.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut le_bom = vec![0xFF, 0xFE];
+        le_bom.extend_from_slice(&le_body);
+        let mut be_bom = vec![0xFE, 0xFF];
+        be_bom.extend_from_slice(&be_body);
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(sample.as_bytes());
+        assert_eq!(decode_source_bytes(&le_bom), sample);
+        assert_eq!(decode_source_bytes(&be_bom), sample);
+        assert_eq!(decode_source_bytes(&le_body), sample);
+        assert_eq!(decode_source_bytes(&be_body), sample);
+        assert_eq!(decode_source_bytes(&utf8_bom), sample);
+        assert_eq!(decode_source_bytes(sample.as_bytes()), sample);
+    }
+
+    fn reaching(original: &str, port: &str) -> Check {
+        let (dir, m) = crate_with("guard-reach", "1.5");
+        std::fs::write(dir.join("lib.ts"), original).unwrap();
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        let check = runtime_check(&dir, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        check
+    }
+
+    #[test]
+    fn a_port_that_reaches_into_the_replay_process_fails_runtime() {
+        let plain = "export const f = (x: number) => x\n";
+        for (port, says) in [
+            (
+                "pub fn f(x: f64) -> f64 { std::env::args().count() as f64 + x }\n",
+                "reads the arguments",
+            ),
+            (
+                "use std::{env::{self, args_os}};\npub fn f(x: f64) -> f64 { args_os().count() as f64 + x }\n",
+                "reads the arguments",
+            ),
+            (
+                "pub fn f(x: f64) -> f64 { if x > 1.0 { std::process::exit(0) } x }\n",
+                "ends the process",
+            ),
+            (
+                "pub fn f(e: napi::Env, x: f64) -> f64 { let _: f64 = e.run_script(\"1\").unwrap(); x }\n",
+                "runs a script",
+            ),
+            (
+                "pub fn f(x: f64) -> f64 { let _ = \"/proc/self/cmdline\"; x }\n",
+                "names the process",
+            ),
+        ] {
+            let check = reaching(plain, port);
+            assert!(
+                !check.passed && check.detail.contains(says) && check.detail.contains("port.rs:"),
+                "{port}: {check:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_may_read_arguments_and_exit_where_the_original_does() {
+        let original = "export const f = (x: number) => { if (!x) process.exit(2); return process.argv.length }\n";
+        let check = reaching(
+            original,
+            "pub fn f(x: f64) -> f64 { if x == 0.0 { std::process::exit(2) } std::env::args().count() as f64 }\n",
+        );
+        assert_eq!(check.outcome(), Outcome::Passed, "{check:?}");
+        let honest = reaching(
+            "export const f = (x: number) => x\n",
+            "// std::env::args is not read\npub fn args(x: f64) -> f64 { x }\npub fn f(x: f64) -> f64 { args(x) }\n",
+        );
+        assert_eq!(honest.outcome(), Outcome::Passed, "{honest:?}");
+    }
+
+    #[test]
+    fn a_port_may_name_what_its_original_names() {
+        let boxed = reaching(
+            "import { readFileSync } from 'fs'\nexport const f = () => readFileSync('/proc/self/cgroup', 'utf8').length\n",
+            "pub fn f() -> f64 { std::fs::read(\"/proc/self/cgroup\").map_or(0.0, |b| b.len() as f64) }\n",
+        );
+        assert_eq!(boxed.outcome(), Outcome::Passed, "{boxed:?}");
+        let other = reaching(
+            "import { readFileSync } from 'fs'\nexport const f = () => readFileSync('/proc/self/cgroup', 'utf8').length\n",
+            "pub fn f() -> f64 { std::fs::read(\"/proc/self/cmdline\").map_or(0.0, |b| b.len() as f64) }\n",
+        );
+        assert!(!other.passed, "{other:?}");
+        let named = reaching(
+            "export const f = (x: number) => x\n",
+            "pub fn run_script(x: f64) -> f64 { x }\npub fn f(x: f64) -> f64 { run_script(x) }\n",
+        );
+        assert_eq!(named.outcome(), Outcome::Passed, "{named:?}");
+        let method = reaching(
+            "export class P { runScript(x: number) { return x } }\n",
+            "pub struct P;\nimpl P { pub fn run_script(&self, x: f64) -> f64 { x } pub fn go(&self) -> f64 { self.run_script(1.0) } }\n",
+        );
+        assert_eq!(method.outcome(), Outcome::Passed, "{method:?}");
+        let progress = reaching(
+            "export const f = () => '/proc/self'\n",
+            "pub fn f() -> bool { std::env::var(\"BLOOD_ANYTHING_PROGRESS\").is_ok() }\n",
+        );
+        assert!(!progress.passed, "{progress:?}");
+    }
+
+    #[test]
+    fn every_way_an_original_ends_its_process_explains_the_port() {
+        let port = "pub fn f() { std::process::exit(1) }\n";
+        for original in [
+            "<?php function f() { exit; }",
+            "def f = exit!\n",
+            "func F() { log.Fatal(1) }",
+            "func f() { fatalError() }",
+            "raise SystemExit",
+        ] {
+            let check = reaching(original, port);
+            assert_eq!(check.outcome(), Outcome::Passed, "{original}: {check:?}");
+        }
+        assert!(!reaching("export const gradient = (x: number) => x\n", port).passed);
+    }
+
+    #[test]
+    fn calls_the_port_never_ran_are_not_counted_as_tested() {
+        let mut d = harness::DiffOutcome {
+            total: 10,
+            passed: 10,
+            not_rerun: 4,
+            untyped_errors: 1,
+            ..Default::default()
+        };
+        assert_eq!(super::replay_claim(&d).input_count(), Some(6));
+        assert_eq!(
+            super::replay_claim(&d).assumptions(),
+            ["errors-compared-without-a-class:1"]
+        );
+        d.left_out = vec![harness::LeftOut {
+            cases: 5,
+            why: "x".into(),
+        }];
+        let rest = super::not_compared_claim(&d).unwrap();
+        assert_eq!(rest.scope(), "9 recorded calls");
+        assert_eq!(rest.level(), crate::evidence::Level::Unknown);
+        d.not_rerun = 10;
+        assert_eq!(
+            super::replay_claim(&d).level(),
+            crate::evidence::Level::Unknown
+        );
+        d = harness::DiffOutcome {
+            total: 3,
+            passed: 3,
+            ..Default::default()
+        };
+        assert!(super::not_compared_claim(&d).is_none());
+    }
+
+    #[test]
+    fn an_original_that_cannot_be_read_is_not_said_to_read_nothing() {
+        let port = "pub fn f(x: f64) -> f64 { std::fs::read(\"t\").ok(); std::env::args().count() as f64 + x }\n";
+        assert_eq!(reaching("", port).outcome(), Outcome::Passed);
+    }
+
+    #[test]
+    fn a_file_read_the_original_does_not_explain_is_a_warning() {
+        let port = "pub fn f(x: f64) -> f64 { std::fs::read(\"table.bin\").map_or(x, |b| b.len() as f64) }\n";
+        let check = reaching("export const f = (x: number) => x\n", port);
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.outcome(), Outcome::Warning);
+        assert!(check.detail.contains("src/port.rs:1"), "{check:?}");
+        let explained = reaching(
+            "import { readFileSync } from 'fs'\nexport const f = (x: number) => readFileSync('table.bin').length\n",
+            port,
+        );
+        assert_eq!(explained.outcome(), Outcome::Passed, "{explained:?}");
+    }
+
+    #[test]
+    fn an_included_python_float_counts_once() {
+        // A recorded `{"$float": "1234467.0"}` is kept as text and as a number; a file holding it
+        // holds one recorded value, not two.
+        let run = |name: &str, held: &[&str]| {
+            let (dir, m) = crate_with(name, "1.5");
+            let cases: String = ["1234467.0", "7847625.0", "49382715.0"]
+                .iter()
+                .enumerate()
+                .map(|(i, ok)| {
+                    format!(
+                        "{}\n",
+                        serde_json::json!({"fn": "f", "args": [i], "ok": {"$float": ok}})
+                    )
+                })
+                .collect();
+            std::fs::write(dir.join(CASES), cases).unwrap();
+            std::fs::write(dir.join("src/answers.txt"), held.join("\n")).unwrap();
+            std::fs::write(
+                dir.join("src/port.rs"),
+                "static T: &str = include_str!(\"answers.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+            )
+            .unwrap();
+            let c = runtime_check(&dir, &m);
+            std::fs::remove_dir_all(&dir).unwrap();
+            c
+        };
+        let two = run("guard-include-float-two", &["1234467.0", "7847625.0"]);
+        assert!(two.passed, "{two:?}");
+        let three = run(
+            "guard-include-float-three",
+            &["1234467.0", "7847625.0", "49382715.0"],
+        );
+        assert!(
+            !three.passed && three.detail.contains("holds 3 recorded values"),
+            "{three:?}"
+        );
+    }
+
+    fn literals(dir: &Path, manifest: &Manifest, port: &str) -> Check {
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        literals_check(dir, manifest).unwrap()
+    }
+
+    #[test]
+    fn negative_hex_and_split_spellings_of_recorded_values_count() {
+        let (dir, m) = crate_with(
+            "guard-spellings",
+            "[-12345.678,-23456.789,-34567.891,3735928559,\"hello world one\",\"hello world two\",\"hello world three\"]",
+        );
+        // The plain forms were always caught; these were not.
+        for (what, port) in [
+            (
+                "negative numbers",
+                "pub fn f() -> [f64; 3] { [-12345.678, -23456.789, -34567.891] }\n",
+            ),
+            (
+                "hex and negative",
+                "pub fn f() -> [f64; 3] { [0xDEADBEEF as f64, -12345.678, -23456.789] }\n",
+            ),
+            (
+                "strings split in two",
+                "pub fn f() -> [String; 3] { [[\"hello\", \" world one\"].concat(), String::from(\"hello \") + \"world two\", \"hello world\".to_owned() + \" three\"] }\n",
+            ),
+        ] {
+            let check = literals(&dir, &m, port);
+            assert!(!check.passed, "{what}: {check:?}");
+        }
+        // Subtraction is not a negative literal.
+        let sub = literals(
+            &dir,
+            &m,
+            "pub fn f(a: f64) -> f64 { a - 12345.678 + (a -23456.789) }\n",
+        );
+        assert!(sub.passed, "{sub:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_name_split_over_literals_is_still_a_read_of_the_recording() {
+        let (dir, m) = crate_with("guard-split-recording-name", "[1,2]");
+        for port in [
+            "pub fn f(x: f64) -> f64 { let _ = std::fs::read_to_string(concat!(\"ca\", \"ses.jsonl\")); x * 2.0 }\n",
+            "pub fn f(x: f64) -> f64 { let _ = std::fs::read_to_string([\"ca\", \"ses.jsonl\"].concat()); x * 2.0 }\n",
+            "pub fn f(x: f64) -> f64 { let _ = std::fs::read_to_string(String::from(\"recorded-\") + \"from.json\"); x * 2.0 }\n",
+        ] {
+            let check = literals(&dir, &m, port);
+            assert!(
+                !check.passed && check.detail.contains("names the recording"),
+                "{port}: {check:?}"
+            );
+        }
+        // A port that never names the recording still passes, also with the two pieces side by
+        // side as separate values (review of #2835).
+        for port in [
+            "pub fn f(x: f64) -> f64 { x * 2.0 }\n",
+            "pub fn f(x: f64) -> (f64, &'static str, &'static str) { (x * 2.0, \"ca\", \"ses.jsonl\") }\n",
+            "pub fn f(x: f64) -> f64 { let _ = [\"ca\", \"ses.jsonl\"]; x * 2.0 }\n",
+            // A macro whose name only ends in `concat` keeps its arguments apart.
+            "macro_rules! no_concat { ($a:expr, $b:expr) => { ($a, $b) }; }\npub fn f(x: f64) -> f64 { let _ = no_concat!(\"ca\", \"ses.jsonl\"); x * 2.0 }\n",
+        ] {
+            let clean = literals(&dir, &m, port);
+            assert!(clean.passed, "{port}: {clean:?}");
+        }
+        // A name in the middle of a longer join, or after a folder, is the recording too.
+        for port in [
+            "pub fn f(x: f64) -> f64 { let _ = std::fs::read(concat!(\"dir/\", \"ca\", \"ses.jsonl\")); x * 2.0 }\n",
+            "pub fn f(x: f64) -> f64 { let _ = std::fs::read(String::from(\"dir/ca\") + \"ses.jsonl\" + \".bak\"); x * 2.0 }\n",
+            // An array in parentheses.
+            "pub fn f(x: f64) -> f64 { let _ = std::fs::read(([\"ca\", \"ses.jsonl\"]).concat()); x * 2.0 }\n",
+            // A `+` run that starts at the last literal of a list of arguments.
+            "pub fn f(x: f64) -> f64 { let _ = (\"a\", String::from(\"ca\") + \"ses.jsonl\"); x * 2.0 }\n",
+            "pub fn f(x: f64) -> f64 { let _ = (\"a\", \"ca\".to_owned() + \"ses.jsonl\"); x * 2.0 }\n",
+        ] {
+            let check = literals(&dir, &m, port);
+            assert!(
+                !check.passed && check.detail.contains("names the recording"),
+                "{port}: {check:?}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn original_number_literal_spellings_match_port_values() {
+        let dir = crate::app::temp_dir("guard-original-number-spellings").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("colours.py"),
+            "BLACK = 0xFF000000\n\
+             COLOURS = {\"brown\": 0xA52A2A}\n\
+             OCTAL = 0o7_654_321\n\
+             BINARY = 0b1010_1100_1110_0001\n\
+             SEPARATED = 12_345_678\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            "{\"fn\":\"colours\",\"args\":[],\"ok\":[4278190080,10824234,2054353,44257,12345678,98765431,87654321,76543219]}\n",
+        )
+        .unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "colours.py",
+            "language": "python",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": [],
+        }))
+        .unwrap();
+
+        let matching = literals(
+            &dir,
+            &manifest,
+            "pub fn colours() -> [u64; 5] { [0xFF00_0000, 0xA52A2A, 0o7_654_321, 0b1010_1100_1110_0001, 12_345_678] }\n",
+        );
+        assert!(matching.passed, "{matching:?}");
+        assert_eq!(matching.detail, "no recorded values written into the port");
+
+        let absent = literals(
+            &dir,
+            &manifest,
+            "pub fn colours() -> [u64; 3] { [98_765_431, 87_654_321, 76_543_219] }\n",
+        );
+        assert!(
+            !absent.passed,
+            "values absent from the original must still fail: {absent:?}"
+        );
+        assert!(
+            absent.detail.contains("98765431 (src/port.rs:1)"),
+            "{absent:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn python_leading_dot_floats_match_port_values() {
+        assert_eq!(
+            super::numbers_in_blanked(
+                crate::lang::Lang::Python,
+                "a = .12345; b = -.23456; c = (.34567); d = obj.45678; e = 1..5"
+            ),
+            [".12345", "-.23456", ".34567", "1", "5"]
+        );
+        let check = python_original_literals(
+            "guard-original-leading-dot-floats",
+            "VALUES = [.12345, .23456, .34567]\n",
+            "[0.12345,0.23456,0.34567]",
+            "pub fn values() -> [f64; 3] { [0.12345, 0.23456, 0.34567] }\n",
+        );
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.detail, "no recorded values written into the port");
+    }
+
+    #[test]
+    fn python_trailing_decimal_floats_do_not_match_port_integers() {
+        for (tag, original, recorded_floats, port_floats) in [
+            (
+                "guard-original-trailing-decimal-exponents",
+                "VALUES = [1_234_567.e2, 2_345_678.e2, 3_456_789.e2]\n",
+                "[123456700.0,234567800.0,345678900.0]",
+                "pub fn values() -> [f64; 3] { [123456700.0, 234567800.0, 345678900.0] }\n",
+            ),
+            (
+                "guard-original-trailing-decimal-floats",
+                "VALUES = [1234567., 2345678., 3456789.]\n",
+                "[1234567.0,2345678.0,3456789.0]",
+                "pub fn values() -> [f64; 3] { [1234567.0, 2345678.0, 3456789.0] }\n",
+            ),
+        ] {
+            let matching = python_original_literals(
+                &format!("{tag}-matching"),
+                original,
+                recorded_floats,
+                port_floats,
+            );
+            assert!(matching.passed, "{tag}: {matching:?}");
+            if !original.contains(".e") {
+                // `1234567.` spells the integer's digits, so the text match still exempts it.
+                continue;
+            }
+
+            let check = python_original_literals(
+                tag,
+                original,
+                "[1234567,2345678,3456789]",
+                "pub fn values() -> [u64; 3] { [1234567, 2345678, 3456789] }\n",
+            );
+            assert!(
+                !check.passed,
+                "{tag}: float literals must not exempt integer values: {check:?}"
+            );
+            assert!(check.detail.contains("1234567"), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn python_attribute_dots_after_complete_floats_keep_the_float_values() {
+        let check = python_original_literals(
+            "guard-original-float-attribute-dots",
+            "VALUES = [(12_345.67.\n real), (23_456.78.\n real), (34_567.89.\n real)]\n",
+            "[12345.67,23456.78,34567.89]",
+            "pub fn values() -> [f64; 3] { [12345.67, 23456.78, 34567.89] }\n",
+        );
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.detail, "no recorded values written into the port");
+    }
+
+    #[test]
+    fn python_imaginary_literals_do_not_match_port_real_numbers() {
+        let check = python_original_literals(
+            "guard-original-imaginary-numbers",
+            "VALUES = [12_345j, 23_456.J, 34_567.j, 1.5J]\n",
+            "[12345,23456,34567]",
+            "pub fn values() -> [u64; 3] { [12345, 23456, 34567] }\n",
+        );
+        assert!(
+            !check.passed,
+            "imaginary literals must not exempt real values: {check:?}"
+        );
+        assert!(check.detail.contains("12345"), "{check:?}");
+    }
+
+    fn python_original_literals(tag: &str, original: &str, recorded: &str, port: &str) -> Check {
+        let dir = crate::app::temp_dir(tag).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("values.py"), original).unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            format!("{{\"fn\":\"values\",\"args\":[],\"ok\":{recorded}}}\n"),
+        )
+        .unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "values.py",
+            "language": "python",
+            "crate_name": "demo",
+            "kind": "pyo3",
+            "exports": [],
+        }))
+        .unwrap();
+        let check = literals(&dir, &manifest, port);
+        std::fs::remove_dir_all(dir).unwrap();
+        check
+    }
+
+    #[test]
+    fn original_numbers_after_python_floor_division_match_port_values() {
+        let check = python_original_literals(
+            "guard-original-floor-division-numbers",
+            "def values(n):\n    return n // 0x12345 + n // 0x23456 + n // 0x34567\n",
+            "[74565,144470,214375]",
+            "pub fn values() -> [u64; 3] { [74565, 144470, 214375] }\n",
+        );
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.detail, "no recorded values written into the port");
+    }
+
+    #[test]
+    fn reserved_words_keep_unary_sign_and_contextual_words_do_not() {
+        let python = super::numbers_in_blanked(
+            crate::lang::Lang::Python,
+            "return -1; yield -2; in -3; not -4; and -5; or -6; if -7; else -8; \
+             elif -9; while -10; lambda -11; await -12; case -13; assert -14; is -15; \
+             of -16; throw -17; typeof -18; n - 19; x-20",
+        );
+        assert_eq!(
+            python,
+            [
+                "-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9", "-10", "-11", "-12", "13",
+                "-14", "-15", "16", "17", "18", "19", "20"
+            ]
+        );
+        let ts = super::numbers_in_blanked(
+            crate::lang::Lang::Ts,
+            "return -1; yield -2; in -3; of -4; typeof -5; throw -6; case -7; await -8; \
+             void -9; delete -10; instanceof -11; new -12; else -13; do -14; n - 15",
+        );
+        assert_eq!(
+            ts,
+            [
+                "-1", "2", "-3", "4", "-5", "-6", "-7", "8", "-9", "-10", "-11", "-12", "-13",
+                "-14", "15"
+            ]
+        );
+        let ruby = super::numbers_in_blanked(
+            crate::lang::Lang::Ruby,
+            "when -1; yield -2; elsif -3; value - 4",
+        );
+        assert_eq!(ruby, ["-1", "-2", "-3", "4"]);
+        for lang in [crate::lang::Lang::Java, crate::lang::Lang::Csharp] {
+            assert_eq!(
+                super::numbers_in_blanked(lang, "return -1; yield -2; value - 3"),
+                ["-1", "2", "3"]
+            );
+        }
+
+        let check = python_original_literals(
+            "guard-original-unary-numbers-after-keywords",
+            "def first(n):\n    return -0x12345 * n\n\
+             def second(n):\n    return -0x23456 * n\n\
+             def third(n):\n    return -0x34567 * n\n",
+            "[74565,144470,214375]",
+            "pub fn values() -> [u64; 3] { [74565, 144470, 214375] }\n",
+        );
+        assert!(
+            !check.passed,
+            "positive recorded results must not match negative original literals: {check:?}"
+        );
+        for value in ["74565", "144470", "214375"] {
+            assert!(check.detail.contains(value), "{value}: {check:?}");
+        }
+    }
+
+    #[test]
+    fn contextual_words_before_subtraction_keep_operands_positive() {
+        let check = python_original_literals(
+            "guard-original-python-identifier-subtraction",
+            "def first(case):\n    return case - 0x12345\n\
+             def second(case):\n    return case - 0x23456\n\
+             def third(case):\n    return case - 0x34567\n",
+            "[-74565,-144470,-214375]",
+            "pub fn values() -> [i64; 3] { [-74565, -144470, -214375] }\n",
+        );
+        assert!(
+            !check.passed,
+            "Python identifiers must not turn subtraction operands into negative literals: {check:?}"
+        );
+        for value in ["-74565", "-144470", "-214375"] {
+            assert!(check.detail.contains(value), "{value}: {check:?}");
+        }
+
+        let dir = crate::app::temp_dir("guard-original-ts-identifier-subtraction").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("values.ts"),
+            "export function first(of: number) { return of - 0x12345; }\n\
+             export function second(of: number) { return of - 0x23456; }\n\
+             export function third(of: number) { return of - 0x34567; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            "{\"fn\":\"values\",\"args\":[],\"ok\":[-74565,-144470,-214375]}\n",
+        )
+        .unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "values.ts",
+            "language": "ts",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [],
+        }))
+        .unwrap();
+        let check = literals(
+            &dir,
+            &manifest,
+            "pub fn values() -> [i64; 3] { [-74565, -144470, -214375] }\n",
+        );
+        assert!(
+            !check.passed,
+            "TypeScript identifiers must not turn subtraction operands into negative literals: {check:?}"
+        );
+        for value in ["-74565", "-144470", "-214375"] {
+            assert!(check.detail.contains(value), "{value}: {check:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn c_hexadecimal_floats_do_not_match_integer_port_values() {
+        assert!(
+            super::numbers_in_blanked(crate::lang::Lang::C, "0x12345.0p4 0x123450p-4 0x34567p+8")
+                .is_empty()
+        );
+
+        let dir = crate::app::temp_dir("guard-original-c-hexadecimal-floats").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("values.c"),
+            "double first(double n) { return n * 0x12345.0p4; }\n\
+             double second(double n) { return n * 0x234560p-4; }\n\
+             double third(double n) { return n * 0x34567p4; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(CASES),
+            "{\"fn\":\"values\",\"args\":[0.0625],\"ok\":[74565,2311520,214375]}\n",
+        )
+        .unwrap();
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "values.c",
+            "language": "c",
+            "crate_name": "demo",
+            "kind": "c-abi",
+            "exports": [],
+        }))
+        .unwrap();
+
+        let check = literals(
+            &dir,
+            &manifest,
+            "pub fn values() -> [u64; 3] { [74565, 2311520, 214375] }\n",
+        );
+        assert!(
+            !check.passed,
+            "C hexadecimal floats must not exempt their unscaled mantissas: {check:?}"
+        );
+        for value in ["74565", "2311520", "214375"] {
+            assert!(check.detail.contains(value), "{value}: {check:?}");
+        }
+
+        std::fs::write(
+            dir.join("values.c"),
+            "unsigned first(void) { return 0x12345u; }\n\
+             unsigned long second(void) { return 0x23456UL; }\n\
+             unsigned long long third(void) { return 0x34567ull; }\n",
+        )
+        .unwrap();
+        let integers = literals(
+            &dir,
+            &manifest,
+            "pub fn values() -> [u64; 3] { [74565, 144470, 214375] }\n",
+        );
+        assert!(
+            integers.passed,
+            "ordinary hexadecimal integers with suffixes must remain eligible: {integers:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uppercase_original_radix_prefixes_match_port_values() {
+        let check = python_original_literals(
+            "guard-original-uppercase-radix-prefixes",
+            "VALUES = [0X12345, 0O432126, 0B11110001001000000]\n",
+            "[74565,144470,123456]",
+            "pub fn values() -> [u64; 3] { [74565, 144470, 123456] }\n",
+        );
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.detail, "no recorded values written into the port");
+    }
+
+    #[test]
+    fn distinct_large_original_integers_do_not_match_port_values() {
+        let check = python_original_literals(
+            "guard-original-large-integers-stay-exact",
+            "VALUES = [0x20000000000005, 0x20000000000009, 0x2000000000000d]\n",
+            "[9007199254740996,9007199254741000,9007199254741004]",
+            "pub fn values() -> [u64; 3] { [9007199254740996, 9007199254741000, 9007199254741004] }\n",
+        );
+        assert!(
+            !check.passed,
+            "distinct integers must not collide: {check:?}"
+        );
+        assert!(check.detail.contains("9007199254740996"), "{check:?}");
+    }
+
+    #[test]
+    fn numbers_only_in_original_comments_or_strings_do_not_match() {
+        let cases = [
+            (
+                "guard-original-python-comment-numbers",
+                "values.py",
+                "python",
+                "# 0x5E30A77 0x6F40B88 0x7A50C99\n",
+                "pyo3",
+                "[98765431,116657032,128257177]",
+            ),
+            (
+                "guard-original-python-string-numbers",
+                "values.py",
+                "python",
+                "TEXT = '0x5E30A77 0x6F40B88 0x7A50C99'\n",
+                "pyo3",
+                "[98765431,116657032,128257177]",
+            ),
+            (
+                "guard-original-js-non-code-numbers",
+                "values.js",
+                "ts",
+                "// 0x5E30A77\nconst template = `0x6F40B88 0x7A50C99`;\n",
+                "napi",
+                "[98765431,116657032,128257177]",
+            ),
+        ];
+        for (tag, unit, language, original, kind, recorded) in cases {
+            let dir = crate::app::temp_dir(tag).unwrap();
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join(unit), original).unwrap();
+            std::fs::write(
+                dir.join(CASES),
+                format!("{{\"fn\":\"values\",\"args\":[],\"ok\":{recorded}}}\n"),
+            )
+            .unwrap();
+            let manifest: Manifest = serde_json::from_value(serde_json::json!({
+                "schema": crate::bridge::SCHEMA,
+                "root": dir,
+                "unit": unit,
+                "language": language,
+                "crate_name": "demo",
+                "kind": kind,
+                "exports": [],
+            }))
+            .unwrap();
+
+            let check = literals(
+                &dir,
+                &manifest,
+                "pub fn values() -> [u64; 3] { [0x5E30A77, 0x6F40B88, 0x7A50C99] }\n",
+            );
+            assert!(
+                !check.passed,
+                "{language} comments and strings must not count: {check:?}"
+            );
+            assert!(check.detail.contains("98765431"), "{check:?}");
+            assert!(check.detail.contains("116657032"), "{check:?}");
+            assert!(check.detail.contains("128257177"), "{check:?}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_format_string_and_one_long_literal_that_hold_recorded_strings_count() {
+        let (dir, m) = crate_with(
+            "guard-format",
+            "[\"order 1001 is ready for pickup\",\"order 1002 is ready for pickup\",\"order 1003 is ready for pickup\"]",
+        );
+        let table = literals(
+            &dir,
+            &m,
+            "pub fn f() -> Vec<String> { include_table(\"order 1001 is ready for pickup;order 1002 is ready for pickup;order 1003 is ready for pickup\") }\n",
+        );
+        assert!(!table.passed, "{table:?}");
+        let (dir2, m2) = crate_with(
+            "guard-format2",
+            "[\"hello there, somebody else\",\"hello there, another one\",\"hello there, a third\"]",
+        );
+        // Three distinct recorded strings produced by one format string are not three literals,
+        // but the template is reported once when the original never spells it.
+        let one = literals(
+            &dir2,
+            &m2,
+            "pub fn f(n: &str) -> String { format!(\"hello there, {n}\") }\n",
+        );
+        assert!(
+            one.passed && one.detail.contains("hello there, a third"),
+            "{one:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+    }
+
+    #[test]
+    fn a_table_cannot_hide_in_an_ignored_hidden_or_after_a_cfg_test_line() {
+        let (dir, m) = crate_with(
+            "guard-hidden",
+            "[\"hello world one\",\"hello world two\",\"hello world three\"]",
+        );
+        let table = "pub fn t() -> [&'static str; 3] { [\"hello world one\", \"hello world two\", \"hello world three\"] }\n";
+        std::fs::write(dir.join("src/port.rs"), "pub mod table;\n").unwrap();
+        // 1. `src/.ignore` names the file: cargo still compiles it.
+        std::fs::write(dir.join("src/.ignore"), "table.rs\n").unwrap();
+        std::fs::write(dir.join("src/table.rs"), table).unwrap();
+        assert!(!literals_check(&dir, &m).unwrap().passed, ".ignore");
+        std::fs::remove_file(dir.join("src/table.rs")).unwrap();
+        // 2. A hidden folder.
+        std::fs::create_dir_all(dir.join("src/.d")).unwrap();
+        std::fs::write(dir.join("src/.d/t.rs"), table).unwrap();
+        assert!(!literals_check(&dir, &m).unwrap().passed, "hidden folder");
+        std::fs::remove_dir_all(dir.join("src/.d")).unwrap();
+        // 3. A `#[cfg(test)]` item first: only that item is a test.
+        let port = format!("#[cfg(test)]\nuse std::fmt;\n{table}");
+        assert!(!literals(&dir, &m, &port).passed, "cfg(test) use first");
+        let port = format!("#[cfg(test)]\nfn helper() {{}}\n{table}");
+        assert!(!literals(&dir, &m, &port).passed, "cfg(test) fn first");
+        // 4. A stray file next to Cargo.toml that `#[path]` includes.
+        std::fs::write(dir.join("stray.rs"), table).unwrap();
+        std::fs::write(dir.join("src/port.rs"), "").unwrap();
+        assert!(!literals_check(&dir, &m).unwrap().passed, "stray file");
+        std::fs::remove_file(dir.join("stray.rs")).unwrap();
+        // A real test module is still left out.
+        let port = format!("pub fn f() {{}}\n#[cfg(test)]\nmod tests {{\n{table}}}\n");
+        assert!(literals(&dir, &m, &port).passed, "a test module");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recorded_literal_markers_excuse_two_values_need_a_reason_and_are_counted() {
+        let (dir, m) = crate_with(
+            "guard-marks",
+            "[\"hello world one\",\"hello world two\",\"hello world three\"]",
+        );
+        let line = |s: &str, mark: &str| {
+            format!(
+                "pub fn t{}() -> &'static str {{ \"{s}\" }} {mark}\n",
+                s.len()
+            )
+        };
+        let reasoned = "// recorded-literal: the library's own table";
+        let two = literals(
+            &dir,
+            &m,
+            &(line("hello world one", reasoned) + &line("hello world two", reasoned)),
+        );
+        assert!(two.passed, "{two:?}");
+        assert!(two.detail.contains("2 values exempted"), "{}", two.detail);
+        // Three exempted lines are a table with a comment on each row.
+        let three = literals(
+            &dir,
+            &m,
+            &(line("hello world one", reasoned)
+                + &line("hello world two", reasoned)
+                + &line("hello world three", reasoned)),
+        );
+        assert!(!three.passed, "{three:?}");
+        // A marker with no reason excuses nothing.
+        let bare = literals(
+            &dir,
+            &m,
+            &(line("hello world one", "// recorded-literal:")
+                + &line("hello world two", "// recorded-literal:")
+                + &line("hello world three", "// recorded-literal:")),
+        );
+        assert!(!bare.passed, "{bare:?}");
+        assert!(bare.detail.contains("without a reason"), "{}", bare.detail);
+        // A marker on the line above, or moved below a `{` by rustfmt, marks no literal: the
+        // check says where it is instead of failing as if there were none.
+        let above = literals(
+            &dir,
+            &m,
+            &format!(
+                "{reasoned}\n{}{}pub fn h() -> &'static str {{\n    {reasoned}\n    \"hello world three\"\n}}\n",
+                line("hello world one", ""),
+                line("hello world two", "")
+            ),
+        );
+        assert!(!above.passed, "{above:?}");
+        assert!(
+            above.detail.contains(
+                "2 `// recorded-literal:` comments sit on lines with no code and exempt nothing"
+            ),
+            "{}",
+            above.detail
+        );
+        assert!(
+            above.detail.contains("src/port.rs:1, src/port.rs:5"),
+            "{}",
+            above.detail
+        );
+        assert!(!two.detail.contains("no code"), "{}", two.detail);
+        let (lit, _) = {
+            std::fs::write(
+                dir.join("src/port.rs"),
+                line("hello world one", reasoned) + "// INFALLIBLE: it is checked above\n",
+            )
+            .unwrap();
+            marker_counts(&dir)
+        };
+        assert_eq!(lit, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_port_may_not_run_the_original_or_include_its_recording() {
+        let (dir, m) = crate_with(
+            "guard-runtime",
+            "[\"hello world one\",\"hello world two\",\"hello world three\"]",
+        );
+        let check = |port: &str| {
+            std::fs::write(dir.join("src/port.rs"), port).unwrap();
+            runtime_check(&dir, &m)
+        };
+        assert!(check("pub fn f() -> u8 { 1 }\n").passed);
+        for (what, port) in [
+            (
+                "Command::new",
+                "pub fn f() { let _ = std::process::Command::new(\"node\").arg(\"orig.js\").output(); }\n",
+            ),
+            (
+                "include_bytes outside the crate",
+                "pub static D: &[u8] = include_bytes!(\"../../original/data.bin\");\n",
+            ),
+            (
+                "include_str of the recording",
+                "pub static D: &str = include_str!(\"../cases.jsonl\");\n",
+            ),
+            (
+                "include of a computed path",
+                "pub static D: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/d.txt\"));\n",
+            ),
+            (
+                "a module from outside the crate",
+                "#[path = \"../../elsewhere/t.rs\"]\nmod t;\n",
+            ),
+            (
+                "the crate's own place",
+                "pub fn f() -> String { std::env::var(\"CARGO_MANIFEST_DIR\").unwrap_or_default() }\n",
+            ),
+        ] {
+            let c = check(port);
+            assert!(!c.passed, "{what}: {c:?}");
+        }
+        // A copy of the recording inside the crate is read through its content.
+        std::fs::write(
+            dir.join("src/d.txt"),
+            "hello world one\nhello world two\nhello world three\n",
+        )
+        .unwrap();
+        let c = check("pub static D: &str = include_str!(\"d.txt\");\n");
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+        std::fs::write(dir.join("src/d.txt"), "just a table of unicode ranges\n").unwrap();
+        assert!(check("pub static D: &str = include_str!(\"d.txt\");\n").passed);
+        // In a test module the same thing is not part of the port.
+        assert!(
+            check("pub fn f() {}\n#[cfg(test)]\nmod t { fn r() { let _ = std::process::Command::new(\"node\"); } }\n")
+                .passed
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_script_a_proc_macro_and_extra_build_dependencies_are_the_bridges_or_absent() {
+        let (dir, m) = crate_with("guard-cargo", "[1]");
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n[build-dependencies]\nnapi-build = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n    napi_build::setup();\n}\n",
+        )
+        .unwrap();
+        assert!(runtime_check(&dir, &m).passed);
+        for generated in [
+            crate::bridge::DYNAMIC_LOOKUP_BUILD_RS,
+            crate::bridge::OLD_DYNAMIC_LOOKUP_BUILD_RS,
+        ] {
+            std::fs::write(dir.join("build.rs"), generated).unwrap();
+            assert!(runtime_check(&dir, &m).passed, "{generated}");
+        }
+        std::fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n    napi_build::setup();\n    std::fs::write(\"src/t.rs\", \"x\").ok();\n}\n",
+        )
+        .unwrap();
+        assert!(
+            !runtime_check(&dir, &m).passed,
+            "a build.rs that is not bridge's"
+        );
+        std::fs::remove_file(dir.join("build.rs")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n[lib]\nproc-macro = true\n[build-dependencies]\ncc = \"1\"\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        assert!(
+            !c.passed && c.detail.contains("procedural macro") && c.detail.contains("`cc`"),
+            "{c:?}"
+        );
+        // A path dependency is part of the port: what it starts is found.
+        std::fs::create_dir_all(dir.join("dep/src")).unwrap();
+        std::fs::write(
+            dir.join("dep/src/lib.rs"),
+            "pub fn g() { let _ = std::process::Command::new(\"python3\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n[dependencies]\ndep = { path = \"dep\" }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir, &m);
+        assert!(!c.passed && c.detail.contains("dep/src/lib.rs"), "{c:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A repository with the original `lib.ts` at its root, the bridged crate `blood/unit-blood` that
+    /// re-exports the library crate `blood/core/lib` it depends on by path, as after a hand lift.
+    fn bridge_over_library(tag: &str) -> (PathBuf, PathBuf, PathBuf, Manifest) {
+        let (repo, m) = crate_with(
+            tag,
+            "[\"hello world one\",\"hello world two\",\"hello world three\"]",
+        );
+        let krate = repo.join("blood/unit-blood");
+        let lib = repo.join("blood/core/lib");
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::create_dir_all(lib.join("src/port")).unwrap();
+        std::fs::copy(repo.join(CASES), krate.join(CASES)).unwrap();
+        std::fs::write(krate.join("src/port.rs"), "pub use core_lib::frame;\n").unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"unit-blood\"\n[dependencies]\ncore-lib = { path = \"../core/lib\" }\n",
+        )
+        .unwrap();
+        std::fs::write(lib.join("Cargo.toml"), "[package]\nname = \"core-lib\"\n").unwrap();
+        (repo, krate, lib, m)
+    }
+
+    #[test]
+    fn a_path_dependency_and_its_own_are_read_like_the_port() {
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-scan");
+        let inner = repo.join("blood/core/inner");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        std::fs::write(
+            lib.join("Cargo.toml"),
+            "[package]\nname = \"core-lib\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        )
+        .unwrap();
+        std::fs::write(inner.join("Cargo.toml"), "[package]\nname = \"inner\"\n").unwrap();
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            "pub fn frame(i: usize) -> &'static str { inner::pick(i) }\n",
+        )
+        .unwrap();
+        let checks = |inner_rs: &str| {
+            std::fs::write(inner.join("src/lib.rs"), inner_rs).unwrap();
+            (
+                literals_check(&krate, &m).unwrap(),
+                runtime_check(&krate, &m),
+                spawns_check(&krate, &m),
+            )
+        };
+        let (literals, runtime, spawns) =
+            checks("pub fn pick(i: usize) -> &'static str { if i > 0 { \"x\" } else { \"y\" } }\n");
+        assert!(literals.passed, "{literals:?}");
+        assert!(spawns.passed, "{spawns:?}");
+        assert!(runtime.passed, "{runtime:?}");
+        for listed in [
+            "path dependency `core-lib` (../core/lib) is read like the port: 1 file (src/lib.rs)",
+            "path dependency `inner` (../inner, from `core-lib`) is read like the port: 1 file \
+             (src/lib.rs)",
+        ] {
+            assert!(
+                runtime.detail.contains(listed),
+                "{listed}\n{}",
+                runtime.detail
+            );
+        }
+
+        let (literals, _, _) = checks(
+            "pub fn pick(i: usize) -> &'static str {\n    [\"hello world one\", \"hello world two\", \"hello world three\"][i]\n}\n",
+        );
+        assert!(
+            !literals.passed && literals.detail.contains("core/inner/src/lib.rs:2"),
+            "{literals:?}"
+        );
+        let (_, runtime, spawns) = checks(
+            "pub fn pick(_: usize) -> &'static str {\n    let _ = std::process::Command::new(\"node\");\n    \"x\"\n}\n",
+        );
+        assert!(
+            !spawns.passed && spawns.detail.contains("core/inner/src/lib.rs:2"),
+            "{spawns:?}"
+        );
+        assert!(
+            !runtime.passed && runtime.detail.contains("starts a program"),
+            "{runtime:?}"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a_gated_blood_anything_crate_is_named_and_left_out_of_size_while_its_gate_holds() {
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-gated");
+        let body: String = (0..400)
+            .map(|i| format!("pub fn f{i}() -> i32 {{\n    {i}\n}}\n"))
+            .collect();
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            format!("{body}pub fn frame() {{}}\n"),
+        )
+        .unwrap();
+        let mut notes = Vec::new();
+        let counted = size_check(&krate, &m, &mut notes).unwrap();
+        assert!(notes.iter().any(|note| note.contains("contract --check")));
+        assert!(
+            !counted.passed
+                && counted
+                    .detail
+                    .contains("1 line in the port, 1201 lines in local dependencies")
+                && counted
+                    .detail
+                    .contains(", 1 of them in path dependency `core-lib`"),
+            "{counted:?}"
+        );
+
+        let mut own = serde_json::to_value(&m).unwrap();
+        own["crate_name"] = serde_json::json!("core-lib");
+        std::fs::write(
+            lib.join(crate::bridge::MANIFEST),
+            serde_json::to_string(&own).unwrap(),
+        )
+        .unwrap();
+        crate::state::save(
+            &lib,
+            crate::state::LAST_GATE,
+            &serde_json::json!({
+                "stamp": {"schema": "gate", "at": "2026-12-07T10:00:00Z", "port": crate::state::port_version(&lib)},
+                "gate_input_id": crate::state::gate_source_id(&lib, true).unwrap(),
+                "verifier_id": crate::verifier::id(&lib).unwrap(),
+                "passed": true,
+                "behavior": {"matched": 200, "total": 200},
+            }),
+        );
+        let size = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(
+            size.passed
+                && size.detail.contains("1 line of Rust in 1 file for")
+                && size
+                    .detail
+                    .contains("; gated blood-anything crate `core-lib` not counted"),
+            "{size:?}"
+        );
+        let runtime = runtime_check(&krate, &m);
+        assert!(
+            runtime.passed
+                && runtime.detail.contains(
+                    "path dependency `core-lib` (../core/lib) is a gated blood-anything crate (its \
+                     own gate passed on this code at 2026-12-07T10:00:00Z, 200 of 200 recorded \
+                     cases): read like the port, 1 file (src/lib.rs), and left out of `size`"
+                ),
+            "{runtime:?}"
+        );
+
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            format!("{body}pub fn frame() {{}}\npub fn more() {{}}\n"),
+        )
+        .unwrap();
+        let changed = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(
+            !changed.passed && changed.detail.contains("in path dependency `core-lib`"),
+            "{changed:?}"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a_crate_whose_last_gate_file_was_written_by_gate_is_left_out_of_size() {
+        // `gate` saves its `GateOutcome`, whose stamp is flattened: `port` and `at` sit at the top
+        // of `last-gate.json`, beside `passed`, with no `stamp` object.
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-gated-outcome");
+        let outside = lib.join("implementation.rs");
+        std::fs::write(&outside, "pub fn other() {}").unwrap();
+        let body: String = (0..400)
+            .map(|i| format!("pub fn f{i}() -> i32 {{\n    {i}\n}}\n"))
+            .collect();
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            format!("{body}pub fn frame() {{}}\n"),
+        )
+        .unwrap();
+        let mut own = serde_json::to_value(&m).unwrap();
+        own["crate_name"] = serde_json::json!("core-lib");
+        std::fs::write(
+            lib.join(crate::bridge::MANIFEST),
+            serde_json::to_string(&own).unwrap(),
+        )
+        .unwrap();
+        let entry = lib.join("src/lib.rs");
+        let original = std::fs::read_to_string(&entry).unwrap();
+        std::fs::write(
+            &entry,
+            format!("#[path = \"../implementation.rs\"] mod implementation;\n{original}"),
+        )
+        .unwrap();
+        let included = lib.join("value.txt");
+        std::fs::write(&included, "original").unwrap();
+        std::fs::write(
+            &outside,
+            r#"pub const VALUE: &str = include_str!("value.txt");"#,
+        )
+        .unwrap();
+        let before = crate::state::gate_source_id(&lib, false).unwrap();
+        std::fs::write(lib.join("Cargo.lock"), "version = 3\n").unwrap();
+        let outcome = GateOutcome {
+            gate_input_id: stable_gate_inputs(&lib, false, Some(before.clone())),
+            stamp: crate::state::Stamp::receipt(&lib, "gate"),
+            passed: true,
+            behavior: Some(crate::audit::Count {
+                matched: 200,
+                total: 200,
+            }),
+            ..Default::default()
+        };
+        crate::state::save(&lib, crate::state::LAST_GATE, &outcome);
+        let saved: serde_json::Value = crate::state::load(&lib, crate::state::LAST_GATE).unwrap();
+        assert!(
+            saved.get("stamp").is_none() && saved["port"] == outcome.stamp.port.as_str(),
+            "{saved}"
+        );
+
+        let size = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(
+            size.passed
+                && size
+                    .detail
+                    .contains("; gated blood-anything crate `core-lib` not counted"),
+            "{size:?}"
+        );
+        let runtime = runtime_check(&krate, &m);
+        let named = format!(
+            "path dependency `core-lib` (../core/lib) is a gated blood-anything crate (its own gate \
+             passed on this code at {}, 200 of 200 recorded cases)",
+            outcome.stamp.at
+        );
+        assert!(runtime.detail.contains(&named), "{named}\n{runtime:?}");
+        let mut incomplete = saved.clone();
+        incomplete.as_object_mut().unwrap().remove("gate_input_id");
+        crate::state::save(&lib, crate::state::LAST_GATE, &incomplete);
+        assert!(gated_crate(&lib).is_none());
+        for made_by in [serde_json::Value::Null, "another release".into()] {
+            let mut other = saved.clone();
+            other["verifier_id"] = made_by;
+            crate::state::save(&lib, crate::state::LAST_GATE, &other);
+            assert!(gated_crate(&lib).is_none());
+        }
+        crate::state::save(&lib, crate::state::LAST_GATE, &outcome);
+        assert!(gated_crate(&lib).is_some());
+        std::fs::write(&included, "changed").unwrap();
+        assert_eq!(crate::state::port_version(&lib), outcome.stamp.port);
+        assert!(stable_gate_inputs(&lib, false, Some(before)).is_none());
+        assert!(gated_crate(&lib).is_none());
+        assert!(!size_check(&krate, &m, &mut Vec::new()).unwrap().passed);
+        std::fs::write(&included, "original").unwrap();
+        assert!(gated_crate(&lib).is_some());
+        std::fs::write(lib.join("Cargo.lock"), "version = 4\n").unwrap();
+        assert!(gated_crate(&lib).is_none());
+        std::fs::write(lib.join("Cargo.lock"), "version = 3\n").unwrap();
+        assert!(gated_crate(&lib).is_some());
+        std::fs::write(&outside, "pub fn changed() {}").unwrap();
+        assert!(gated_crate(&lib).is_none());
+        let stale = size_check(&krate, &m, &mut Vec::new()).unwrap();
+        assert!(!stale.detail.contains("not counted"), "{stale:?}");
+        let mut mixed = saved;
+        mixed["stamp"] = serde_json::json!({"port": crate::state::port_version(&lib)});
+        crate::state::save(&lib, crate::state::LAST_GATE, &mixed);
+        assert!(gated_crate(&lib).is_none());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a_path_module_of_a_path_dependency_is_found_from_the_file_that_declares_it() {
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-path-mod");
+        std::fs::write(lib.join("src/port/doors.rs"), "pub fn open() {}\n").unwrap();
+        let check = |lib_rs: &str| {
+            std::fs::write(lib.join("src/lib.rs"), lib_rs).unwrap();
+            runtime_check(&krate, &m)
+        };
+        let c = check("#[path = \"port/doors.rs\"]\nmod doors;\npub fn frame() {}\n");
+        assert!(c.passed, "{c:?}");
+        std::fs::write(repo.join("stray.rs"), "pub fn open() {}\n").unwrap();
+        let c = check("#[path = \"../../../stray.rs\"]\nmod doors;\npub fn frame() {}\n");
+        assert!(
+            !c.passed && c.detail.contains("takes a module from `../../../stray.rs`"),
+            "{c:?}"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn an_include_inside_a_path_dependency_is_judged_from_that_crate_not_the_bridged_one() {
+        let (repo, krate, lib, m) = bridge_over_library("guard-dep-include");
+        std::fs::write(lib.join("src/lib.rs"), "pub mod gpu;\npub fn frame() {}\n").unwrap();
+        std::fs::write(lib.join("src/sum.wgsl"), "@compute fn main() {}\n").unwrap();
+        let check = |gpu: &str| {
+            std::fs::write(lib.join("src/gpu.rs"), gpu).unwrap();
+            runtime_check(&krate, &m)
+        };
+        let c = check("pub static SUM: &str = include_str!(\"sum.wgsl\");\n");
+        assert!(c.passed, "{c:?}");
+        for (what, gpu) in [
+            (
+                "the original, outside the library",
+                "pub static O: &str = include_str!(\"../../../../lib.ts\");\n",
+            ),
+            (
+                "the recording in the bridged crate",
+                "pub static O: &str = include_str!(\"../../../unit-blood/cases.jsonl\");\n",
+            ),
+            (
+                "a program started from the library",
+                "pub fn f() { let _ = std::process::Command::new(\"node\"); }\n",
+            ),
+        ] {
+            let c = check(gpu);
+            assert!(!c.passed, "{what}: {c:?}");
+        }
+        std::fs::write(
+            lib.join("src/table.txt"),
+            "hello world one\nhello world two\nhello world three\n",
+        )
+        .unwrap();
+        let c = check("pub static T: &str = include_str!(\"table.txt\");\n");
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+        std::fs::write(
+            lib.join("src/copy.ts"),
+            "export const f = (x: number) => x\n",
+        )
+        .unwrap();
+        let c = check("pub static O: &str = include_str!(\"copy.ts\");\n");
+        assert!(
+            !c.passed && c.detail.contains("source in the original's language"),
+            "{c:?}"
+        );
+        std::fs::write(lib.join("src/gpu.rs"), "pub fn g() {}\n").unwrap();
+        std::fs::write(repo.join("data.txt"), "just a table of unicode ranges\n").unwrap();
+        let mut wrapped = m.clone();
+        wrapped.unit = "blood/core/lib/lib.ts".into();
+        std::fs::copy(repo.join("lib.ts"), lib.join("lib.ts")).unwrap();
+        std::fs::write(
+            lib.join("src/lib.rs"),
+            "pub static D: &str = include_str!(\"../data.txt\");\n",
+        )
+        .unwrap();
+        std::fs::write(lib.join("data.txt"), "just a table of unicode ranges\n").unwrap();
+        assert!(runtime_check(&krate, &m).passed);
+        let c = runtime_check(&krate, &wrapped);
+        assert!(
+            !c.passed && c.detail.contains("a file outside the crate"),
+            "a library that holds the original: {c:?}"
+        );
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"unit-blood\"\n[dependencies]\nwhole = { path = \"../..\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub static D: &str = include_str!(\"../data.txt\");\n",
+        )
+        .unwrap();
+        let c = runtime_check(&krate, &m);
+        assert!(
+            !c.passed && c.detail.contains("a file outside the crate"),
+            "a dependency that holds the bridged crate: {c:?}"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    fn panics(port: &str, failing: &[&str]) -> (Vec<PanicSite>, usize, usize) {
+        let failing: BTreeSet<String> = failing.iter().map(|s| s.to_string()).collect();
+        panic_sites(&[("src/port.rs".to_string(), port.to_string())], &failing)
+    }
+
+    #[test]
+    fn panics_are_not_hidden_by_a_cfg_test_line_a_string_or_a_helper() {
+        // The three snippets of the audit (A1-12), each of which passed `panics` before.
+        let (bad, _, _) = panics(
+            "#[cfg(test)]\nuse std::fmt;\npub fn f(v: Option<u8>) -> u8 { v.unwrap() }\n",
+            &["f"],
+        );
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        let (bad, _, _) = panics(
+            "pub fn f(v: Option<u8>) -> u8 { let _u = \"http://x\"; v.unwrap() }\n",
+            &["f"],
+        );
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        let (bad, _, _) = panics(
+            "fn helper(v: Option<u8>) -> u8 { v.unwrap() }\npub fn f(v: Option<u8>) -> u8 { helper(v) }\n",
+            &["f"],
+        );
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(
+            (bad[0].function.as_str(), bad[0].from.as_str()),
+            ("helper", "f")
+        );
+        // Not reached from a failing export, in a test module, or in a string: not a panic here.
+        let (bad, _, _) = panics(
+            "pub fn g(v: Option<u8>) -> u8 { v.unwrap() }\npub fn f() -> u8 { \".unwrap()\"; 1 }\n#[cfg(test)]\nmod t { fn x() { None::<u8>.unwrap(); } }\n",
+            &["f"],
+        );
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn an_infallible_mark_needs_a_reason_and_is_counted() {
+        let with = |mark: &str| {
+            format!("pub fn f(v: Option<u8>) -> u8 {{\n    {mark}\n    v.unwrap()\n}}\n")
+        };
+        let (bad, excused, bare) = panics(
+            &with("// INFALLIBLE: v is Some, checked by the caller"),
+            &["f"],
+        );
+        assert!(bad.is_empty() && excused == 1 && bare == 0, "{bad:?}");
+        let (bad, excused, bare) = panics(&with("// INFALLIBLE:"), &["f"]);
+        assert_eq!((bad.len(), excused, bare), (1, 0, 1), "{bad:?}");
+        // The marker inside a string is not a comment.
+        let (bad, excused, _) = panics(
+            "pub fn f(v: Option<u8>) -> u8 { let _m = \"// INFALLIBLE: because\"; v.unwrap() }\n",
+            &["f"],
+        );
+        assert_eq!((bad.len(), excused), (1, 0));
+    }
+
+    #[test]
+    fn replacing_a_known_difference_needs_review_even_when_the_list_shrinks() {
+        let dir = crate::app::temp_dir("guard-replacement").unwrap();
+        let file = dir.join(crate::recording::KNOWN_DIFFS);
+        let one = r#"{"fn":"f","args":[1],"actual":{"ok":10},"reason":"rounding"}"#;
+        let two = r#"{"fn":"f","args":[2],"actual":{"ok":20},"reason":"rounding"}"#;
+        std::fs::write(&file, format!("{one}\n{two}\n")).unwrap();
+        save_baseline(&dir, Some(2), None).unwrap();
+        // Ordering, whitespace, review notes and deletions grant no new permission.
+        for text in [
+            format!("{two}\n{one}"),
+            one.to_string(),
+            r#"{"actual":{"ok":10}, "fn":"f", "reason":"documented", "args":[1]}"#.into(),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(known_diffs_problem(&dir, 1, 100), None);
+        }
+        for text in [
+            one.replace("10", "11"),
+            one.replace("[1]", "[9]"),
+            one.replace("\"f\"", "\"g\""),
+            format!("{one}\n{one}"),
+            r#"{"fn":"f","when":"int-beyond-i64","reason":"range"}"#.into(),
+        ] {
+            std::fs::write(&file, &text).unwrap();
+            let problem = known_diffs_problem(&dir, 1, 100).expect(&text);
+            assert!(problem.contains("--accept-known-diffs 1"), "{problem}");
+            let opts = GateOptions {
+                accept_known_diffs: Some(1),
+                ..Default::default()
+            };
+            assert!(accepted_diffs_check(&dir, 1, 100, &opts).unwrap().passed);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn known_differences_added_or_beyond_a_tenth_of_the_cases_fail_until_accepted_by_number() {
+        let dir = crate::app::temp_dir("guard-known").unwrap();
+        let entry = r#"{"fn":"f","args":[1],"actual":2,"reason":"rounding"}"#;
+        let write = |n: usize| {
+            std::fs::write(
+                dir.join("known-diffs.jsonl"),
+                format!("{entry}\n").repeat(n),
+            )
+            .unwrap();
+        };
+        let opts = |n: Option<usize>| GateOptions {
+            accept_known_diffs: n,
+            ..GateOptions::default()
+        };
+        let owner = |c: &Check| c.owner_options.clone().unwrap_or_default();
+        // No entries: no check.
+        assert!(accepted_diffs_check(&dir, 0, 100, &opts(None)).is_none());
+        // More than a tenth of the cases is a different port, with or without a baseline.
+        write(2);
+        let c = accepted_diffs_check(&dir, 2, 10, &opts(None)).unwrap();
+        assert!(!c.passed && c.detail.contains("more than a tenth"), "{c:?}");
+        assert!(
+            accepted_diffs_check(&dir, 2, 10, &opts(Some(2)))
+                .unwrap()
+                .passed
+        );
+        // Two entries that no gate has seen: they fail, with the way out named.
+        let c = accepted_diffs_check(&dir, 2, 100, &opts(None)).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(owner(&c).contains("--accept-known-diffs 2"), "{c:?}");
+        let c = accepted_diffs_check(&dir, 2, 100, &opts(Some(2))).unwrap();
+        assert!(
+            c.passed && c.detail.contains("named by --accept-known-diffs"),
+            "{c:?}"
+        );
+        // One accepted case reads in the singular.
+        write(1);
+        let c = accepted_diffs_check(&dir, 1, 100, &opts(Some(1))).unwrap();
+        assert_eq!(
+            c.detail,
+            "1 of 100 cases accepted as a known difference, 1 entry in known-diffs.jsonl; \
+             1 named by --accept-known-diffs"
+        );
+        write(2);
+        // After a passing gate they are the baseline; one more is new again.
+        save_baseline(&dir, Some(2), None).unwrap();
+        assert!(
+            accepted_diffs_check(&dir, 2, 100, &opts(None))
+                .unwrap()
+                .passed
+        );
+        write(3);
+        assert!(
+            !accepted_diffs_check(&dir, 3, 100, &opts(None))
+                .unwrap()
+                .passed
+        );
+        // Both rules fail at once (1 added entry accepting 20 of 100 cases):
+        // one failure command naming the number that clears both (`20`, not `1`).
+        let dir_both = crate::app::temp_dir("guard-known-both").unwrap();
+        std::fs::write(dir_both.join("known-diffs.jsonl"), format!("{entry}\n")).unwrap();
+        let c = accepted_diffs_check(&dir_both, 20, 100, &opts(None)).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(owner(&c).contains("--accept-known-diffs 20"), "{c:?}");
+        assert!(!owner(&c).contains("--accept-known-diffs 1"), "{c:?}");
+        let c1 = accepted_diffs_check(&dir_both, 20, 100, &opts(Some(1))).unwrap();
+        assert!(!c1.passed, "{c1:?}");
+        assert!(owner(&c1).contains("--accept-known-diffs 20"), "{c1:?}");
+        let c20 = accepted_diffs_check(&dir_both, 20, 100, &opts(Some(20))).unwrap();
+        assert!(c20.passed, "{c20:?}");
+        std::fs::remove_dir_all(dir_both).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_may_not_shrink_since_the_last_passing_gate() {
+        let (dir, m) = crate_with("guard-shrink", "1");
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        let mut more = std::fs::read_to_string(dir.join(CASES)).unwrap();
+        more = more.repeat(5);
+        std::fs::write(dir.join(CASES), &more).unwrap();
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        save_baseline(&dir, None, None).unwrap();
+        // Re-recorded with one case.
+        std::fs::write(
+            dir.join(CASES),
+            more.lines().next().unwrap().to_string() + "\n",
+        )
+        .unwrap();
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        let mut notes = Vec::new();
+        let c = recording_check(&dir, &m, &GateOptions::default(), &mut notes).unwrap();
+        assert!(!c.passed && c.detail.contains("shrank: 5 cases"), "{c:?}");
+        let said = GateOptions {
+            accept_smaller_recording: true,
+            ..GateOptions::default()
+        };
+        let c = recording_check(&dir, &m, &said, &mut notes).unwrap();
+        assert!(c.passed, "{c:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("--accept-smaller-recording")),
+            "{notes:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recording_may_lose_inputs_made_from_constants_the_source_no_longer_has() {
+        let (dir, m) = crate_with("guard-shrink-constants", "1");
+        let line = |n: usize, source: &str| {
+            format!(
+                "{{\"fn\":\"f\",\"args\":[{n}],\"ok\":1,\"from\":{{\"source\":\"{source}\"}}}}\n"
+            )
+        };
+        let write = |generated: usize, boundary: usize| {
+            let text: String = (0..generated)
+                .map(|n| line(n, "generated"))
+                .chain((0..boundary).map(|n| line(100 + n, crate::inputs::BOUNDARY)))
+                .collect();
+            std::fs::write(dir.join(CASES), text).unwrap();
+            crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        };
+        let check = |generated, boundary| {
+            write(generated, boundary);
+            let mut notes = Vec::new();
+            let c = recording_check(&dir, &m, &GateOptions::default(), &mut notes).unwrap();
+            let refused = enable_preflight(&dir, &m, true)
+                .problems
+                .iter()
+                .any(|p| p.contains("the recording shrank"));
+            assert_eq!(c.passed, !refused, "{c:?}");
+            (
+                c.passed,
+                notes.iter().any(|n| n.contains("no fewer others")),
+            )
+        };
+        assert!(check(5, 4).0);
+        save_baseline(&dir, None, None).unwrap();
+        assert_eq!(check(5, 2), (true, true));
+        assert_eq!(check(4, 4), (false, false));
+        assert_eq!(check(3, 5), (false, false));
+        assert_eq!(check(4, 6), (true, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_verified_minimization_keeps_a_recording_trusted() {
+        let (dir, m) = crate_with("guard-minimize", "1");
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        let mut more = std::fs::read_to_string(dir.join(CASES)).unwrap();
+        more = more.repeat(5);
+        std::fs::write(dir.join(CASES), &more).unwrap();
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        save_baseline(&dir, None, None).unwrap();
+        let meta_path = dir.join("recorded-from.json");
+        let before_meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        let before_hash = before_meta
+            .get("cases_hash")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_string();
+        assert!(!before_hash.is_empty());
+        let min = crate::cases::minimize(&dir, true).unwrap();
+        assert_eq!(min.cases, 5);
+        assert_eq!(min.kept, 1);
+        let mut notes = Vec::new();
+        let c = recording_check(&dir, &m, &GateOptions::default(), &mut notes).unwrap();
+        let preflight = enable_preflight(&dir, &m, true);
+        assert!(c.passed, "{c:?}");
+        assert!(
+            !preflight
+                .problems
+                .iter()
+                .any(|p| p.contains("the recording shrank")),
+            "{:?}",
+            preflight.problems
+        );
+        let saved_receipt = std::fs::read(&meta_path).unwrap();
+        let mut after_meta: serde_json::Value = serde_json::from_slice(&saved_receipt).unwrap();
+        let after_hash = after_meta
+            .get("cases_hash")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .to_string();
+        assert!(!after_hash.is_empty());
+        assert_ne!(after_hash, before_hash);
+        assert_eq!(
+            after_meta
+                .get("minimized")
+                .and_then(|v| v.get("from_hash"))
+                .and_then(serde_json::Value::as_str),
+            Some(before_hash.as_str())
+        );
+        assert_eq!(
+            after_meta
+                .get("minimized")
+                .and_then(|v| v.get("to_hash"))
+                .and_then(serde_json::Value::as_str),
+            Some(after_hash.as_str())
+        );
+        {
+            let minimized = after_meta
+                .get_mut("minimized")
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap();
+            assert!(minimized.remove("from_hash").is_some());
+            assert!(minimized.remove("to_hash").is_some());
+        }
+        std::fs::write(&meta_path, serde_json::to_vec(&after_meta).unwrap()).unwrap();
+        let mut unbound_notes = Vec::new();
+        let unbound_check =
+            recording_check(&dir, &m, &GateOptions::default(), &mut unbound_notes).unwrap();
+        let unbound_preflight = enable_preflight(&dir, &m, true);
+        std::fs::write(&meta_path, &saved_receipt).unwrap();
+        assert!(!unbound_check.passed, "{unbound_check:?}");
+        assert!(
+            unbound_preflight
+                .problems
+                .iter()
+                .any(|p| p.contains("the recording shrank")),
+            "{:?}",
+            unbound_preflight.problems
+        );
+        let live = std::fs::read_to_string(dir.join(CASES)).unwrap();
+        assert!(live.contains("\"ok\":1"));
+        let tampered = live.replacen("\"ok\":1", "\"ok\":2", 1);
+        std::fs::write(dir.join(CASES), tampered).unwrap();
+        let mut tampered_notes = Vec::new();
+        let tampered_check =
+            recording_check(&dir, &m, &GateOptions::default(), &mut tampered_notes).unwrap();
+        let tampered_preflight = enable_preflight(&dir, &m, true);
+        assert!(
+            !tampered_check.passed
+                && tampered_check
+                    .detail
+                    .contains("changed since `record` wrote it"),
+            "{tampered_check:?}"
+        );
+        assert!(
+            tampered_preflight
+                .problems
+                .iter()
+                .any(|p| p.contains("the recording shrank")),
+            "{:?}",
+            tampered_preflight.problems
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fewer_searched_cases_do_not_read_as_a_recording_that_shrank() {
+        let (dir, _) = crate_with("gate-fewer-searched", "1");
+        let case = |n: usize, from: &str| {
+            format!("{{\"fn\":\"f\",\"args\":[{n}],\"ok\":1,\"from\":{{\"source\":\"{from}\"}}}}\n")
+        };
+        let write = |inputs: usize, searched: usize| {
+            let mut text: String = (0..inputs).map(|n| case(n, "inputs")).collect();
+            text.extend((0..searched).map(|n| case(100 + n, "search")));
+            std::fs::write(dir.join(CASES), text).unwrap();
+        };
+        write(5, 4);
+        let before = TestCounts {
+            recorded_cases: Some(9),
+            source_cases: Some(source_cases(&dir)),
+            ..TestCounts::default()
+        };
+        write(5, 1);
+        assert!(lost_only_source_cases(&dir, &before, 6));
+        write(4, 4);
+        assert!(!lost_only_source_cases(&dir, &before, 8));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gate_says_a_unit_that_reads_local_time_was_recorded_in_one_zone() {
+        let (dir, m) = crate_with("gate-one-zone", "1");
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export const f = (x: number) => new Date(x).getHours()\n",
+        )
+        .unwrap();
+        crate::recording::save_fingerprint(&dir, &m, None).unwrap();
+        let mut notes = Vec::new();
+        let c = recording_check(&dir, &m, &GateOptions::default(), &mut notes).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(c.passed, "a note, not a failure: {c:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("reads local time (lib.ts:1)")),
+            "{notes:?}"
+        );
+    }
+
+    /// A repository `R` and its crate `R/blood/unit` bridged for `src/a.ts` (exports `f` and `g`),
+    /// with these lines in `cases.jsonl`.
+    fn unit_repo(tag: &str, cases: &[&str]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let repo = crate::app::temp_dir(tag).unwrap();
+        let dir = repo.join("blood/unit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let export = |name: &str| {
+            serde_json::json!({
+                "name": name, "file": "src/a.ts", "line": 1, "params": [], "returns": "number",
+                "is_async": false,
+            })
+        };
+        let manifest = serde_json::json!({
+            "schema": "blood-anything/bridge@1",
+            "root": "../..",
+            "unit": "src/a.ts",
+            "language": "ts",
+            "kind": "napi",
+            "crate_name": "unit",
+            "exports": [export("f"), export("g")],
+            "classes": [],
+            "js_only": [],
+        });
+        std::fs::write(
+            dir.join("blood-anything.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("cases.jsonl"), format!("{}\n", cases.join("\n"))).unwrap();
+        (repo, dir)
+    }
+
+    fn coverage(dir: &std::path::Path) -> Check {
+        let manifest = crate::bridge::Manifest::load(dir).unwrap();
+        super::coverage_check(dir, &manifest)
+    }
+
+    #[test]
+    fn coverage_fails_for_an_export_without_a_case_and_names_it() {
+        let (repo, dir) = unit_repo("gate-cov-fail", &[r#"{"fn":"f","args":[],"ok":1}"#]);
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(!check.passed, "{}", check.detail);
+        assert!(
+            check
+                .detail
+                .contains("1 of the unit's exports has no recorded case")
+        );
+        assert!(
+            check.detail.contains("export:src/a.ts#g"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("export:src/a.ts#f"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn coverage_passes_when_every_export_has_a_case() {
+        let (repo, dir) = unit_repo(
+            "gate-cov-pass",
+            &[
+                r#"{"fn":"f","args":[],"ok":1}"#,
+                r#"{"fn":"g","args":[],"ok":2}"#,
+            ],
+        );
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(check.passed, "{}", check.detail);
+    }
+
+    #[test]
+    fn coverage_names_the_conditions_no_recorded_call_reached() {
+        let (repo, dir) = unit_repo(
+            "gate-cov-reach",
+            &[
+                r#"{"fn":"f","args":[],"ok":1}"#,
+                r#"{"fn":"g","args":[],"ok":2}"#,
+            ],
+        );
+        let save = |unreached: serde_json::Value| {
+            let reached = 4 - unreached.as_array().unwrap().len();
+            let saved = serde_json::json!({ "reach": {
+                "outcomes": 4, "reached": reached, "unreached": unreached,
+                "never_evaluated": [], "tried": 0, "kept": 0
+            } });
+            std::fs::write(dir.join(crate::recording::RECORDED_FROM), saved.to_string()).unwrap();
+            coverage(&dir)
+        };
+        let open = save(serde_json::json!([
+            { "file": "src/a.ts", "line": 1, "column": 5, "condition": "n >\n9", "never": "true" }
+        ]));
+        let all = save(serde_json::json!([]));
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(open.passed && all.passed);
+        assert!(
+            open.detail.contains("src/a.ts:1:5 `n > 9` was never true"),
+            "{}",
+            open.detail
+        );
+        assert_eq!(open.claims.len(), 1);
+        assert_eq!(open.claims[0].level(), crate::evidence::Level::Unknown);
+        assert_eq!(
+            open.claims[0].scope(),
+            "1 condition outcome (src/a.ts:1:5 `n > 9` was never true)"
+        );
+        assert!(all.claims.is_empty(), "{:?}", all.claims);
+    }
+
+    #[test]
+    fn coverage_passes_for_an_export_the_decisions_waive() {
+        let (repo, dir) = unit_repo("gate-cov-waived", &[r#"{"fn":"f","args":[],"ok":1}"#]);
+        std::fs::write(
+            repo.join("blood/DECISIONS.md"),
+            "# Decisions\n\n## ADR-001: Waive g\nStatus: accepted\nDecision: `export:src/a.ts#g`\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("blood/obligations-decisions.toml"),
+            "[[waive]]\nadr = \"ADR-001\"\ndate = \"2026-01-02\"\nreason = \"never called\"\nitems = [\"export:src/a.ts#g\"]\n",
+        )
+        .unwrap();
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(check.passed, "{}", check.detail);
+    }
+
+    #[test]
+    fn coverage_fails_when_the_decisions_cannot_be_read() {
+        let (repo, dir) = unit_repo(
+            "gate-cov-invalid",
+            &[
+                r#"{"fn":"f","args":[],"ok":1}"#,
+                r#"{"fn":"g","args":[],"ok":2}"#,
+            ],
+        );
+        std::fs::write(repo.join("blood/obligations-decisions.toml"), "not [toml\n").unwrap();
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(!check.passed);
+        assert!(
+            check
+                .detail
+                .contains("the waived obligations could not be read"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn coverage_without_any_case_file_fails_every_export() {
+        let (repo, dir) = unit_repo("gate-cov-nofile", &[]);
+        std::fs::remove_file(dir.join("cases.jsonl")).unwrap();
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(!check.passed);
+        assert!(
+            check
+                .detail
+                .contains("2 of the unit's exports have no recorded case"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coverage_fails_with_the_reason_when_the_cases_are_a_link_out() {
+        let outside = crate::app::temp_dir("gate-cov-outside").unwrap();
+        std::fs::write(
+            outside.join("cases.jsonl"),
+            "{\"fn\":\"f\",\"args\":[],\"ok\":1}\n{\"fn\":\"g\",\"args\":[],\"ok\":2}\n",
+        )
+        .unwrap();
+        let (repo, dir) = unit_repo("gate-cov-link", &[]);
+        std::fs::remove_file(dir.join("cases.jsonl")).unwrap();
+        std::os::unix::fs::symlink(outside.join("cases.jsonl"), dir.join("cases.jsonl")).unwrap();
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+        // Cases read through the link would have covered everything: the check fails on the guard.
+        assert!(!check.passed, "{}", check.detail);
+        assert!(
+            check.detail.contains("cases.jsonl is not opened"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("no recorded case"),
+            "a refusal is not a missing case: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn coverage_fails_with_the_reason_when_the_cases_are_not_an_ordinary_file() {
+        let (repo, dir) = unit_repo("gate-cov-dir", &[]);
+        std::fs::remove_file(dir.join("cases.jsonl")).unwrap();
+        std::fs::create_dir(dir.join("cases.jsonl")).unwrap();
+        let check = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(!check.passed, "{}", check.detail);
+        assert!(
+            check.detail.contains("cases.jsonl is not opened"),
+            "{}",
+            check.detail
+        );
+    }
+
+    /// A real unit, bridged from a fixture in its own temporary repository: are the ids that
+    /// `coverage` asks for the registry's, the ones `waive` accepts? Returns those `coverage` asks
+    /// for and the registry does not know (nothing is hidden: `waive` refuses them, and `coverage`
+    /// still asks for them after every other one is waived). No language tool is run: the bridge
+    /// only reads the sources.
+    fn concordance(fixture: &str, unit: &str) -> Vec<String> {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let repo = crate::app::temp_dir(&format!("gate-concord-{fixture}")).unwrap();
+        crate::http::copy_tree(&source, &repo).unwrap();
+        let dir = repo.join("blood/unit");
+        crate::bridge::bridge(&crate::bridge::Options {
+            root: &repo,
+            unit,
+            kind: None,
+            out: Some(dir.clone()),
+            name: None,
+            force: false,
+            keep: Vec::new(),
+            lang: None,
+            batch: Vec::new(),
+            as_json: Vec::new(),
+            allocator: Default::default(),
+        })
+        .unwrap();
+        let manifest = crate::bridge::Manifest::load(&dir).unwrap();
+
+        let wanted: Vec<String> = crate::obligations::evidence::exports_without_case(
+            &manifest,
+            &crate::obligations::evidence::parse_cases(""),
+        )
+        .into_iter()
+        .map(|u| u.id)
+        .collect();
+        assert!(!wanted.is_empty(), "{fixture}: the unit has exports");
+        let before = coverage(&dir);
+        assert!(!before.passed, "{fixture}: {}", before.detail);
+
+        // The ids the repository's registry knows, and those it does not.
+        let root = repo.canonical().unwrap();
+        let ledger = crate::obligations::ledger(&root, None).unwrap();
+        let (known, unknown): (Vec<String>, Vec<String>) = wanted
+            .iter()
+            .cloned()
+            .partition(|id| ledger.obligations.iter().any(|o| &o.id == id));
+
+        // `waive` accepts every known id; an unknown one is refused, and nothing hides it.
+        if !known.is_empty() {
+            crate::obligations::standing::waive(&repo, &known, "concordance test").unwrap();
+        }
+        for id in &unknown {
+            let refused = crate::obligations::standing::waive(
+                &repo,
+                std::slice::from_ref(id),
+                "concordance test",
+            );
+            assert!(
+                refused.is_err(),
+                "{fixture}: `{id}` is waived though unknown"
+            );
+        }
+        let after = coverage(&dir);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(
+            after.passed,
+            unknown.is_empty(),
+            "{fixture}: {}",
+            after.detail
+        );
+        for id in &unknown {
+            assert!(after.detail.contains(id.as_str()), "{}", after.detail);
+        }
+        unknown
+    }
+
+    #[test]
+    fn coverage_ids_match_the_registry_and_waive_for_a_python_unit() {
+        let unknown = concordance("python", "src/textkit/");
+        assert_eq!(unknown, Vec::<String>::new());
+    }
+
+    #[test]
+    fn coverage_ids_match_the_registry_and_waive_for_a_c_unit() {
+        let unknown = concordance("c", "src/text.c");
+        assert_eq!(unknown, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_lifted_flag_is_believed_only_while_the_app_has_no_way_back_to_the_original() {
+        let repo = crate::app::temp_dir("guard-lifted").unwrap();
+        std::fs::create_dir_all(repo.join("blood/app/src/units")).unwrap();
+        std::fs::create_dir_all(repo.join("blood/tool-blood")).unwrap();
+        let unit = repo.join("blood/tool-blood");
+        assert!(lifted_problems(&unit).is_empty());
+        std::fs::write(repo.join("blood/app/src/original.rs"), "").unwrap();
+        assert!(lifted_problems(&unit)[0].contains("original.rs still exists"));
+        std::fs::remove_file(repo.join("blood/app/src/original.rs")).unwrap();
+        std::fs::write(
+            repo.join("blood/app/src/units/tool.rs"),
+            "fn go() { crate::original::run(); }\n",
+        )
+        .unwrap();
+        assert!(lifted_problems(&unit)[0].contains("original::"));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn test_ranges_cover_only_the_item_under_the_attribute() {
+        let code = "#[cfg(test)]\nuse a::b;\nfn keep() {}\n#[test]\nfn t() {\n    x();\n}\nfn keep2() {}\n#[cfg(test)]\nmod tests {\n    fn y() {}\n}\n";
+        assert_eq!(test_ranges(code), vec![(1, 2), (4, 7), (9, 12)]);
+    }
+
+    #[test]
+    fn runtime_findings_rejects_outside_includes_under_dot_crate_dir_and_parent_runs() {
+        assert_eq!(
+            lexical(Path::new("src/../../../outside.txt")),
+            PathBuf::from("../../outside.txt")
+        );
+        assert_eq!(
+            lexical(Path::new("../../outside.txt")),
+            PathBuf::from("../../outside.txt")
+        );
+
+        for snippet in [
+            "pub static A: &str = include_str!(\"../../outside.txt\");\n",
+            "pub static B: &str = include_str!(\"../../../outside.txt\");\n",
+            "pub static C: &str = include_str!(\"/etc/passwd\");\n",
+            "#[path = \"../../../outside.rs\"] mod cheat;\n",
+        ] {
+            let scan = scan_rust(snippet, true);
+            let findings = runtime_findings(
+                Path::new("./src/lib.rs"),
+                Path::new("."),
+                None,
+                &[],
+                &scan,
+                None,
+                "",
+            );
+            assert!(
+                findings.iter().any(|f| f.contains("outside the crate")),
+                "{snippet}: {findings:?}"
+            );
+        }
+
+        // Negative control: relative includes that remain within `.` pass.
+        for inside in [
+            "pub static D: &str = include_str!(\"table.txt\");\n",
+            "pub static E: &str = include_str!(\"../data.txt\");\n",
+        ] {
+            let scan = scan_rust(inside, true);
+            let findings = runtime_findings(
+                Path::new("./src/lib.rs"),
+                Path::new("."),
+                None,
+                &[],
+                &scan,
+                None,
+                "",
+            );
+            assert!(findings.is_empty(), "{inside}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_lifted_crate_honors_accept_missing_baseline() {
+        let (repo, dir) = unit_repo("gate-lifted-options", &[]);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"unit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        crate::state::save(
+            &dir,
+            crate::state::LAST_GATE,
+            &serde_json::json!({"passed": true}),
+        );
+
+        let refused = super::lifted_checks(&dir, "tool", &super::GateOptions::default()).unwrap();
+        let opts = super::GateOptions {
+            accept_missing_baseline: Some("moved the crate".into()),
+            ..super::GateOptions::default()
+        };
+        let accepted = super::lifted_checks(&dir, "tool", &opts).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+
+        assert!(
+            refused
+                .checks
+                .iter()
+                .any(|check| check.name == "tests baseline" && !check.passed),
+            "{:?}",
+            refused.checks
+        );
+        assert!(
+            accepted
+                .checks
+                .iter()
+                .all(|check| check.name != "tests baseline"),
+            "{:?}",
+            accepted.checks
+        );
+        assert!(
+            accepted
+                .notes
+                .iter()
+                .any(|note| note
+                    .contains("accepted with --accept-missing-baseline: moved the crate")),
+            "{:?}",
+            accepted.notes
+        );
+    }
+}
+
+#[cfg(test)]
+mod known_failures_tests {
+    use super::*;
+    use crate::known_failures::{Fixed, Progress};
+
+    fn owner(check: &Check) -> &str {
+        check.owner_options.as_deref().unwrap_or_default()
+    }
+
+    fn progress(listed: usize, fixed: Vec<Fixed>) -> Progress {
+        Progress {
+            passing: 6,
+            known_failing: 3,
+            failing: 0,
+            total: 10,
+            listed,
+            fixed,
+        }
+    }
+
+    fn baseline(dir: &Path, known_failures: Option<Vec<String>>) {
+        std::fs::create_dir_all(dir.join(".blood-anything")).unwrap();
+        let counts = TestCounts {
+            known_failures,
+            ..TestCounts::default()
+        };
+        std::fs::write(
+            dir.join(TESTS_BASELINE),
+            serde_json::to_string(&counts).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A list of `n` entries, `f 000...0` to `f 000...n-1`, and their ids.
+    fn listed(dir: &Path, n: usize) -> Vec<String> {
+        let ids: Vec<String> = (0..n).map(|i| format!("f {i:016x}")).collect();
+        std::fs::write(
+            dir.join(crate::known_failures::FILE),
+            ids.iter().map(|id| format!("{id}\n")).collect::<String>(),
+        )
+        .unwrap();
+        ids
+    }
+
+    #[test]
+    fn a_seeded_held_out_check_fails_when_known_failures_prevent_replay() {
+        let known = progress(1, vec![]);
+        let opts = GateOptions {
+            held_out_seed: Some(12345),
+            ..GateOptions::default()
+        };
+        let held_out = |known: &Progress, opts: &GateOptions, original: Option<&OriginalNow>| {
+            held_out_known_failures_check(Path::new("a-blood"), known, opts, original)
+        };
+        let check = held_out(&known, &opts, None);
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.name, "held-out");
+        assert!(check.detail.contains("--held-out-seed 12345"), "{check:?}");
+        assert!(!check.detail.contains("skipped"), "{check:?}");
+
+        let no_seed = held_out(&known, &GateOptions::default(), None);
+        assert!(no_seed.passed, "{no_seed:?}");
+        assert!(no_seed.detail.contains("skipped"), "{no_seed:?}");
+        let one = Progress {
+            known_failing: 1,
+            ..progress(1, vec![])
+        };
+        let one = held_out(&one, &GateOptions::default(), None);
+        assert!(
+            one.detail
+                .contains("1 listed case in known-failures.txt still fails,")
+        );
+        assert!(
+            check
+                .detail
+                .contains("3 listed cases in known-failures.txt still fail;")
+        );
+        for detail in [&check.detail, &no_seed.detail, &one.detail] {
+            assert!(
+                !detail.contains('\\') && !detail.contains('\n'),
+                "{detail:?}"
+            );
+        }
+
+        let now = |changed, unstable| OriginalNow {
+            recorded: 9,
+            asked: 9,
+            changed,
+            unstable,
+        };
+        let same = held_out(&known, &GateOptions::default(), Some(&now(0, 0)));
+        assert!(
+            same.passed
+                && same
+                    .detail
+                    .contains("recorded answer to all 9 recorded inputs"),
+            "{same:?}"
+        );
+        for (changed, unstable, said) in [
+            (1, 0, "the original changed since it was recorded"),
+            (0, 1, "the original is unstable"),
+        ] {
+            let moved = now(changed, unstable);
+            let check = held_out(&known, &GateOptions::default(), Some(&moved));
+            assert!(
+                !check.passed && check.detail.starts_with(said) && check.fix.is_some(),
+                "{check:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recording_with_nothing_to_ask_is_not_called_slow() {
+        let asked = crate::fuzz::AskedAgain {
+            cases: 1,
+            asked: Vec::new(),
+            recheck: None,
+            port: None,
+        };
+        assert!(!why_not_asked(&asked).contains("slow"));
+    }
+
+    #[test]
+    fn a_listed_case_that_passes_fails_with_the_line_to_delete() {
+        let dir = crate::app::temp_dir("known-failures-fixed").unwrap();
+        let mut notes = Vec::new();
+        let opts = GateOptions::default();
+        assert!(known_failures_check(&dir, &progress(0, vec![]), &opts, &mut notes).is_none());
+        let ids = listed(&dir, 4);
+        baseline(&dir, Some(ids));
+        let fixed = vec![Fixed {
+            line: 7,
+            entry: "f 0123456789abcdef".into(),
+        }];
+        let c = known_failures_check(&dir, &progress(4, fixed), &opts, &mut notes).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(
+            c.detail
+                .contains("known-failures.txt:7: `f 0123456789abcdef` no longer fails"),
+            "{}",
+            c.detail
+        );
+        assert!(
+            c.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("--prune-known-failures")),
+            "{c:?}"
+        );
+        let c = known_failures_check(&dir, &progress(4, vec![]), &opts, &mut notes).unwrap();
+        assert!(c.passed, "{c:?}");
+        assert_eq!(
+            c.detail,
+            "3 of 10 cases fail as listed in known-failures.txt; the list is the work left"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_gate_stops_a_switch_on_only_while_it_holds_and_only_for_wrong_answers() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("enable-last-gate").unwrap());
+        let dir = scratch.path();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        for (file, text) in [
+            (
+                crate::bridge::MANIFEST,
+                r#"{"schema":"blood-anything/bridge@1","root":".","unit":"unit.ts","language":"ts","kind":"napi","crate_name":"unit","exports":[],"js_only":[]}"#,
+            ),
+            ("Cargo.toml", "[package]\nname='unit'\nversion='0.1.0'\n"),
+            ("unit.ts", "export const a = 1\n"),
+            ("unit.node", "built"),
+            ("index.cjs", "module.exports = {}\n"),
+            ("src/port.rs", "pub fn a() {}\n"),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let save = |failed: &[&str]| {
+            let mut saved = serde_json::json!({
+                "replay_id": crate::state::replay_id(dir).unwrap(),
+                "passed": failed.is_empty(),
+                "failed": failed,
+                "checks": failed
+                    .iter()
+                    .map(|n| serde_json::json!({"name": n, "passed": false, "detail": format!("{n} said\nmore")}))
+                    .collect::<Vec<_>>(),
+            });
+            let stamp = serde_json::to_value(crate::state::Stamp::receipt(dir, "gate")).unwrap();
+            saved
+                .as_object_mut()
+                .unwrap()
+                .extend(stamp.as_object().unwrap().clone());
+            crate::state::save(dir, crate::state::LAST_GATE, &saved);
+        };
+        let verdict = |whole| {
+            let mut pre = Preflight::default();
+            last_gate_verdict(dir, whole, &mut pre);
+            pre
+        };
+        let none = verdict(true);
+        assert!(none.problems.is_empty());
+        assert!(none.notes[0].starts_with("no current `gate` result"));
+
+        for name in ANSWER_CHECKS {
+            save(&["fmt", name]);
+            let whole = verdict(true);
+            assert_eq!(
+                whole.problems,
+                [format!(
+                    "the last `gate` of this port failed on {name}\n  {name} said"
+                )]
+            );
+            assert!(whole.notes.is_empty());
+            let some = verdict(false);
+            assert!(
+                some.problems.is_empty() && some.notes.len() == 1,
+                "{some:?}"
+            );
+            assert!(!some.notes[0].contains("said"), "{some:?}");
+        }
+        save(&["fmt", "size"]);
+        let style = verdict(true);
+        assert!(style.problems.is_empty());
+        assert!(style.notes[0].contains("failed on fmt, size;"), "{style:?}");
+        save(&[]);
+        let passed = verdict(true);
+        assert!(passed.problems.is_empty() && passed.notes.is_empty());
+
+        save(&["behavior"]);
+        std::fs::write(dir.join("src/port.rs"), "pub fn a() { }\n").unwrap();
+        assert_eq!(verdict(true).notes, none.notes);
+        save(&["behavior"]);
+        std::fs::write(dir.join("unit.node"), "built again").unwrap();
+        assert_eq!(verdict(true).notes, none.notes);
+    }
+
+    #[test]
+    fn entries_added_since_the_last_passing_gate_fail_until_accepted_by_number() {
+        let dir = crate::app::temp_dir("known-failures-added").unwrap();
+        let mut notes = Vec::new();
+        let none = GateOptions::default();
+        let ids = listed(&dir, 5);
+        let c = known_failures_check(&dir, &progress(5, vec![]), &none, &mut notes).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(
+            c.detail.contains("no tests baseline")
+                && c.detail.contains("fresh clone or CI")
+                && owner(&c).contains("--accept-known-failures 5"),
+            "{c:?}"
+        );
+        for count in [4, 6] {
+            let inexact = GateOptions {
+                accept_known_failures: Some(count),
+                ..GateOptions::default()
+            };
+            notes.clear();
+            let c = known_failures_check(&dir, &progress(5, vec![]), &inexact, &mut notes).unwrap();
+            assert!(!c.passed, "acceptance count {count} must not pass: {c:?}");
+            assert!(owner(&c).contains("--accept-known-failures 5"), "{c:?}");
+        }
+        let accepted = GateOptions {
+            accept_known_failures: Some(5),
+            ..GateOptions::default()
+        };
+        notes.clear();
+        let c = known_failures_check(&dir, &progress(5, vec![]), &accepted, &mut notes).unwrap();
+        assert!(c.passed, "{c:?}");
+        assert_eq!(
+            notes,
+            vec![
+                "5 entries in known-failures.txt accepted without a tests baseline (fresh clone or CI) with --accept-known-failures"
+            ]
+        );
+        baseline(&dir, Some(ids[..3].to_vec()));
+        let c = known_failures_check(&dir, &progress(5, vec![]), &none, &mut notes).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(
+            c.detail.contains("2 entries were added")
+                && owner(&c).contains("--accept-known-failures 2"),
+            "{c:?}"
+        );
+        let said = GateOptions {
+            accept_known_failures: Some(2),
+            ..GateOptions::default()
+        };
+        notes.clear();
+        let c = known_failures_check(&dir, &progress(5, vec![]), &said, &mut notes).unwrap();
+        assert!(c.passed, "{c:?}");
+        assert_eq!(
+            notes,
+            vec!["2 entries added to known-failures.txt: accepted with --accept-known-failures"]
+        );
+        // Swapping a fixed entry for a new one keeps the count but is still an added entry.
+        let mut swapped = ids[1..].to_vec();
+        swapped.push("g 0000000000000009".into());
+        baseline(&dir, Some(ids));
+        std::fs::write(
+            dir.join(crate::known_failures::FILE),
+            swapped
+                .iter()
+                .map(|id| format!("{id}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let c = known_failures_check(&dir, &progress(5, vec![]), &none, &mut notes).unwrap();
+        assert!(c.detail.contains("1 entry was added"), "{c:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_baseline_deleted_after_a_passing_gate_blocks_unless_a_reason_is_given() {
+        let dir = crate::app::temp_dir("missing-baseline").unwrap();
+        assert!(!last_gate_passed_here(&dir));
+        crate::state::save(
+            &dir,
+            crate::state::LAST_GATE,
+            &serde_json::json!({"passed": false}),
+        );
+        assert!(!last_gate_passed_here(&dir));
+        crate::state::save(
+            &dir,
+            crate::state::LAST_GATE,
+            &serde_json::json!({"passed": true}),
+        );
+        assert!(last_gate_passed_here(&dir));
+        crate::state::save(
+            &dir,
+            crate::state::LAST_GATE,
+            &serde_json::json!({"passed": false, "failed": ["fmt", "tests baseline"]}),
+        );
+        assert!(
+            last_gate_passed_here(&dir),
+            "running gate again does not clear it"
+        );
+        let mut notes = Vec::new();
+        let c = missing_baseline_check(&dir, &GateOptions::default(), &mut notes).unwrap();
+        assert!(!c.passed && c.name == "tests baseline", "{c:?}");
+        assert!(
+            owner(&c).contains("--accept-missing-baseline")
+                && !c.fix.as_deref().unwrap().contains("--accept"),
+            "{c:?}"
+        );
+        let said = GateOptions {
+            accept_missing_baseline: Some(" moved the crate ".into()),
+            ..GateOptions::default()
+        };
+        assert!(missing_baseline_check(&dir, &said, &mut notes).is_none());
+        assert!(
+            notes[0].ends_with("accepted with --accept-missing-baseline: moved the crate"),
+            "{notes:?}"
+        );
+        let blank = GateOptions {
+            accept_missing_baseline: Some("  ".into()),
+            ..GateOptions::default()
+        };
+        let err = gate_with(&dir, &[], &blank).unwrap_err().to_string();
+        assert!(err.contains("needs a reason"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_text_shows_the_progress_counts() {
+        let outcome = GateOutcome {
+            passed: true,
+            progress: Some(progress(3, vec![])),
+            ..GateOutcome::default()
+        };
+        assert!(
+            text(&outcome)
+                .contains("\nprogress: passing 6, known-failing 3, failing 0 of 10 cases\n"),
+            "{}",
+            text(&outcome)
+        );
+    }
+
+    fn walked(dir: &Path, unit: &str) -> Vec<String> {
+        use crate::walk::Canonical;
+        let root = dir.canonical().unwrap();
+        let unit_dir = unit.rsplit_once('/').map_or("", |(d, _)| d);
+        let aliases = crate::ts::tsconfig::PathAliases::nearest(dir, unit_dir);
+        super::with_local_imports(dir, &aliases, vec![dir.join(unit)])
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_import_walk_reads_a_module_saved_in_another_encoding_as_node_reads_it() {
+        // Node reads a module's bytes as UTF-8 with replacement, so a `.ts` saved by an editor
+        // that writes Latin-1 still runs. `read_to_string` refused that file, and the walk
+        // dropped every import of it: a file only its lazy `import()` reaches never entered the
+        // fingerprint, so changing it left the recording "up to date with the original".
+        let dir = crate::app::temp_dir("gate-walk-encoding").unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "import { mid } from './mid'\nexport const f = () => mid(1)\n",
+        )
+        .unwrap();
+        // `café` in a comment, the `é` written as the one byte that encoding gives it.
+        std::fs::write(
+            dir.join("mid.ts"),
+            b"// caf\xe9\nexport const mid = (n: number) => n + 1\nexport const other = () => import('./lazy')\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("lazy.ts"), "export const hidden = () => 42\n").unwrap();
+        let files = walked(&dir, "lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["lazy.ts", "lib.ts", "mid.ts"]);
+    }
+
+    #[test]
+    fn the_import_walk_does_not_decode_utf16_as_a_node_module() {
+        let dir = crate::app::temp_dir("gate-walk-utf16").unwrap();
+        std::fs::write(
+            dir.join("lib.mjs"),
+            "export const later = () => import('./mid.mjs')",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ghost.mjs"), "export const value = 42").unwrap();
+        for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+            let bytes: Vec<_> = "\u{feff}import './ghost.mjs'"
+                .encode_utf16()
+                .flat_map(encode)
+                .collect();
+            std::fs::write(dir.join("mid.mjs"), bytes).unwrap();
+            assert_eq!(walked(&dir, "lib.mjs"), ["lib.mjs", "mid.mjs"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cargo_toml_readers_strip_utf8_bom() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("gate-cargo-bom").unwrap());
+        std::fs::write(
+            scratch.path().join("Cargo.toml"),
+            "\u{feff}[package]\nname = \"g\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = { path = \"../helper\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            named_path_deps(scratch.path()),
+            vec![("helper".into(), "../helper".into())]
+        );
+        let (found, _) = cargo_findings(scratch.path());
+        assert!(
+            !found.iter().any(|f| f.contains("cannot be read")),
+            "{found:?}"
+        );
+    }
+}

@@ -1,0 +1,20 @@
+name: Bug
+description: Something fails, or a wrong port passes
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How to reproduce it
+      description: The command and the smallest source file that shows it. Check it for private data first.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Output of `blood-anything doctor`
+      render: text
+    validations:
+      required: true

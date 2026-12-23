@@ -1,0 +1,1330 @@
+{
+  "analyze": {
+    "properties": {
+      "detail": {
+        "enum": [
+          "auto",
+          "summary",
+          "complete"
+        ],
+        "type": "string"
+      },
+      "exclude": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "include": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "lang": {
+        "enum": [
+          "ts",
+          "python",
+          "c",
+          "go",
+          "ruby",
+          "java",
+          "kotlin",
+          "php",
+          "csharp",
+          "powershell",
+          "swift"
+        ],
+        "type": "string"
+      },
+      "package": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "root": {
+        "type": "string"
+      },
+      "whole_app": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "root"
+    ],
+    "type": "object"
+  },
+  "app_drift": {
+    "properties": {
+      "build": {
+        "type": "string"
+      },
+      "repo": {
+        "type": "string"
+      },
+      "timeout": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "app_front_door": {
+    "properties": {
+      "check": {
+        "type": "boolean"
+      },
+      "commands": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "library": {
+        "type": "boolean"
+      },
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "app_lift": {
+    "properties": {
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "app_record": {
+    "properties": {
+      "allow_large_tolerance": {
+        "type": "boolean"
+      },
+      "args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "db_dump": {
+        "type": "string"
+      },
+      "db_reset": {
+        "type": "string"
+      },
+      "dumped": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "effect_env": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "effect_response": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "effects": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "error_bodies": {
+        "enum": [
+          "exact",
+          "status-only"
+        ],
+        "type": "string"
+      },
+      "float_file": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "float_tolerance": {
+        "type": "number"
+      },
+      "fresh": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "http": {
+        "type": "boolean"
+      },
+      "inputs": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "normalize": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "pace": {
+        "type": "integer"
+      },
+      "port": {
+        "type": "integer"
+      },
+      "ready": {
+        "type": "string"
+      },
+      "ready_timeout": {
+        "type": "integer"
+      },
+      "repo": {
+        "type": "string"
+      },
+      "run": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "sandbox": {
+        "type": "boolean"
+      },
+      "stderr": {
+        "enum": [
+          "exact",
+          "status-only"
+        ],
+        "type": "string"
+      },
+      "timeout": {
+        "type": "integer"
+      },
+      "traps": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "app_replay": {
+    "properties": {
+      "build": {
+        "type": "string"
+      },
+      "case": {
+        "type": "string"
+      },
+      "port": {
+        "type": "integer"
+      },
+      "redact": {
+        "type": "boolean"
+      },
+      "repo": {
+        "type": "string"
+      },
+      "timeout": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "app_wire": {
+    "properties": {
+      "check": {
+        "type": "boolean"
+      },
+      "commands": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "repo": {
+        "type": "string"
+      },
+      "routes": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "skip_gate": {
+        "type": "boolean"
+      },
+      "unit": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo",
+      "unit"
+    ],
+    "type": "object"
+  },
+  "bench": {
+    "properties": {
+      "baseline": {
+        "type": "boolean"
+      },
+      "batch_sizes": {
+        "type": "string"
+      },
+      "batch_sweep": {
+        "type": "string"
+      },
+      "counts": {
+        "type": "boolean"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "explain": {
+        "type": "boolean"
+      },
+      "instructions": {
+        "type": "boolean"
+      },
+      "min_ms": {
+        "type": "integer"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "resolve_from": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "bridge": {
+    "properties": {
+      "allocator": {
+        "enum": [
+          "mimalloc",
+          "rusty_alloc"
+        ],
+        "type": "string"
+      },
+      "as_json": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "batch": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "end_state": {
+        "enum": [
+          "replace",
+          "bindings",
+          "scaffold"
+        ],
+        "type": "string"
+      },
+      "force": {
+        "type": "boolean"
+      },
+      "keep": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "kind": {
+        "enum": [
+          "napi",
+          "wasm"
+        ],
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "out": {
+        "type": "string"
+      },
+      "root": {
+        "type": "string"
+      },
+      "unit": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "root",
+      "unit"
+    ],
+    "type": "object"
+  },
+  "build": {
+    "properties": {
+      "abi": {
+        "items": {
+          "enum": [
+            "arm64-v8a",
+            "armeabi-v7a",
+            "x86_64",
+            "x86"
+          ],
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "api": {
+        "type": "integer"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "jni_libs": {
+        "type": "string"
+      },
+      "ndk": {
+        "type": "string"
+      },
+      "profile": {
+        "enum": [
+          "host",
+          "android"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "cases": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "minimize": {
+        "type": "boolean"
+      },
+      "stats": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "confidence": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "intervals": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "coverage": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "intervals": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "diff": {
+    "properties": {
+      "all": {
+        "type": "boolean"
+      },
+      "allow_large_tolerance": {
+        "type": "boolean"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "device": {
+        "type": "string"
+      },
+      "float_tolerance": {
+        "type": "number"
+      },
+      "fn": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "group": {
+        "type": "string"
+      },
+      "ignore_key_order": {
+        "type": "boolean"
+      },
+      "jni_libs": {
+        "type": "string"
+      },
+      "module": {
+        "type": "string"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "profile": {
+        "enum": [
+          "host",
+          "android"
+        ],
+        "type": "string"
+      },
+      "prune_known_failures": {
+        "type": "boolean"
+      },
+      "redact": {
+        "type": "boolean"
+      },
+      "show": {
+        "type": "integer"
+      },
+      "write_known_failures": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "disable": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "drift": {
+    "properties": {
+      "all": {
+        "type": "boolean"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "resolve_from": {
+        "type": "string"
+      },
+      "sandbox": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "enable": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "force": {
+        "type": "boolean"
+      },
+      "only": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "partial": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "explore": {
+    "properties": {
+      "class": {
+        "type": "string"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "depth": {
+        "type": "integer"
+      },
+      "dot": {
+        "type": "string"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "resolve_from": {
+        "type": "string"
+      },
+      "sandbox": {
+        "type": "boolean"
+      },
+      "states": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "fuzz": {
+    "properties": {
+      "cases": {
+        "type": "integer"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "explore_depth": {
+        "type": "integer"
+      },
+      "explore_states": {
+        "type": "integer"
+      },
+      "generator": {
+        "type": "string"
+      },
+      "journal": {
+        "type": "string"
+      },
+      "keep": {
+        "enum": [
+          "mismatches",
+          "all"
+        ],
+        "type": "string"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "resolve_from": {
+        "type": "string"
+      },
+      "sandbox": {
+        "type": "boolean"
+      },
+      "seed": {
+        "type": "integer"
+      },
+      "time": {
+        "type": "number"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "gate": {
+    "properties": {
+      "accept_dropped": {
+        "type": "integer"
+      },
+      "accept_known_diffs": {
+        "type": "integer"
+      },
+      "accept_known_failures": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "accept_missing_baseline": {
+        "type": "string"
+      },
+      "accept_smaller_recording": {
+        "type": "boolean"
+      },
+      "build": {
+        "type": "string"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "held_out_cases": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "held_out_seed": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "history": {
+        "type": "boolean"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "go": {
+    "properties": {
+      "agent": {
+        "type": "string"
+      },
+      "command": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "count": {
+        "type": "integer"
+      },
+      "function": {
+        "type": "string"
+      },
+      "lang": {
+        "enum": [
+          "ts",
+          "python",
+          "go",
+          "java",
+          "ruby"
+        ],
+        "type": "string"
+      },
+      "min_cases": {
+        "type": "integer"
+      },
+      "root": {
+        "type": "string"
+      },
+      "rounds": {
+        "type": "integer"
+      },
+      "stop_on_repeat": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "command",
+      "root"
+    ],
+    "type": "object"
+  },
+  "log": {
+    "properties": {
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "map": {
+    "properties": {
+      "crates": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "mutate": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "limit": {
+        "default": 8,
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "new": {
+    "properties": {
+      "dir": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "dir"
+    ],
+    "type": "object"
+  },
+  "next": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "intervals": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "obligations": {
+    "properties": {
+      "detail": {
+        "enum": [
+          "auto",
+          "summary",
+          "complete"
+        ],
+        "type": "string"
+      },
+      "evidence": {
+        "type": "boolean"
+      },
+      "exclude": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "include": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "lang": {
+        "enum": [
+          "ts",
+          "python",
+          "c",
+          "go",
+          "ruby",
+          "java",
+          "kotlin",
+          "php",
+          "csharp",
+          "powershell",
+          "swift"
+        ],
+        "type": "string"
+      },
+      "package": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "obligations_check": {
+    "properties": {
+      "detail": {
+        "enum": [
+          "auto",
+          "summary",
+          "complete"
+        ],
+        "type": "string"
+      },
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo"
+    ],
+    "type": "object"
+  },
+  "obligations_fallbacks": {
+    "properties": {
+      "inputs": {
+        "type": "string"
+      },
+      "journals": {
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "type": "array"
+      },
+      "repo": {
+        "type": "string"
+      },
+      "write": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "journals",
+      "repo"
+    ],
+    "type": "object"
+  },
+  "package": {
+    "properties": {
+      "bin": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "dry_run": {
+        "type": "boolean"
+      },
+      "fallback": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string"
+      },
+      "original": {
+        "type": "string"
+      },
+      "out": {
+        "type": "string"
+      },
+      "version": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "profile": {
+    "properties": {
+      "command": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "lang": {
+        "enum": [
+          "ts",
+          "python",
+          "c",
+          "go",
+          "ruby",
+          "java",
+          "kotlin",
+          "php",
+          "csharp",
+          "powershell",
+          "swift"
+        ],
+        "type": "string"
+      },
+      "pprof": {
+        "type": "string"
+      },
+      "root": {
+        "type": "string"
+      },
+      "strip_prefix": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "root"
+    ],
+    "type": "object"
+  },
+  "projects": {
+    "properties": {
+      "depth": {
+        "type": "integer"
+      },
+      "folder": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "results": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "target": {
+        "type": "number"
+      }
+    },
+    "required": [
+      "folder"
+    ],
+    "type": "object"
+  },
+  "record": {
+    "properties": {
+      "allow_dropped": {
+        "type": "integer"
+      },
+      "allow_large_tolerance": {
+        "type": "boolean"
+      },
+      "count": {
+        "type": "integer"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "device": {
+        "type": "string"
+      },
+      "explore_depth": {
+        "type": "integer"
+      },
+      "explore_states": {
+        "type": "integer"
+      },
+      "float_tolerance": {
+        "type": "number"
+      },
+      "ignore_key_order": {
+        "type": "boolean"
+      },
+      "inputs": {
+        "type": "string"
+      },
+      "messages": {
+        "type": "boolean"
+      },
+      "module": {
+        "type": "string"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "pin_clock": {
+        "type": "boolean"
+      },
+      "profile": {
+        "enum": [
+          "host",
+          "android"
+        ],
+        "type": "string"
+      },
+      "resolve_from": {
+        "type": "string"
+      },
+      "sandbox": {
+        "type": "boolean"
+      },
+      "test_command": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "refresh": {
+    "properties": {
+      "batch": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "crate": {
+        "type": "string"
+      },
+      "no_batch": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "report": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "min_ms": {
+        "type": "integer"
+      },
+      "node_args": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "out": {
+        "type": "string"
+      },
+      "resolve_from": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "result": {
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "limit": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "match": {
+        "additionalProperties": {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        "type": "object"
+      },
+      "offset": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "pointer": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "type": "object"
+  },
+  "rules": {
+    "properties": {
+      "add": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "root": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "root"
+    ],
+    "type": "object"
+  },
+  "selftest": {
+    "properties": {
+      "keep": {
+        "type": "boolean"
+      },
+      "lang": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "only": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "strict": {
+        "type": "boolean"
+      }
+    },
+    "type": "object"
+  },
+  "shadow": {
+    "properties": {
+      "crate": {
+        "type": "string"
+      },
+      "out": {
+        "type": "string"
+      },
+      "sample": {
+        "type": "number"
+      },
+      "side_effects": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "until": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "crate"
+    ],
+    "type": "object"
+  },
+  "spec_check": {
+    "properties": {
+      "case": {
+        "type": "string"
+      },
+      "dir": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "dir"
+    ],
+    "type": "object"
+  },
+  "worth_it": {
+    "properties": {
+      "command": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "lang": {
+        "enum": [
+          "ts",
+          "python",
+          "go",
+          "java",
+          "ruby"
+        ],
+        "type": "string"
+      },
+      "root": {
+        "type": "string"
+      },
+      "target": {
+        "type": "number"
+      }
+    },
+    "required": [
+      "command",
+      "root"
+    ],
+    "type": "object"
+  }
+}

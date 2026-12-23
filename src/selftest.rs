@@ -1,0 +1,1413 @@
+//! `selftest`: does the checking itself catch what it claims to catch?
+//!
+//! For each language whose toolchain is on `PATH`, a tiny built-in original is bridged and
+//! recorded in a scratch folder. Then deliberately wrong ports are planted, one after another,
+//! and the compiler, `diff` or `gate` must refuse each of them; the recording is
+//! tampered with and `gate` must notice; and one correct port must pass. The result is a table
+//! of planted bug against caught or not caught.
+//!
+//! A bug is "caught" only when the check that is meant to refuse it does: a hard-coded table of
+//! the recorded results has to fail `literals`, not merely a build, so each row names the
+//! check it expects. Rows that are not caught by design are listed as known gaps with the
+//! reason and the mitigation the docs give (`fuzz`, a note in the gate's output), and the
+//! selftest checks that mitigation too. `strict` turns known gaps into failures.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::bridge::{self, Manifest};
+use crate::harness::{self, CASES, DiffOptions, RecordOptions};
+use crate::lang::Lang;
+
+/// Languages with a built-in original, in the order they run.
+const SUPPORTED: [Lang; 2] = [Lang::Ts, Lang::Python];
+
+/// Every language `blood-anything` can bridge, for the `not run` lines.
+const ALL: [Lang; 11] = [
+    Lang::Ts,
+    Lang::Python,
+    Lang::C,
+    Lang::Go,
+    Lang::Ruby,
+    Lang::Java,
+    Lang::Kotlin,
+    Lang::Php,
+    Lang::Csharp,
+    Lang::Powershell,
+    Lang::Swift,
+];
+
+pub struct Options<'a> {
+    /// Languages to test; every supported one when empty.
+    pub langs: &'a [Lang],
+    /// Leave the scratch folder in place and report where it is.
+    pub keep: bool,
+    /// Count a known gap as a failure.
+    pub strict: bool,
+    /// Run only the planted bugs with these ids (`hard-coded-table`); all of them when empty.
+    pub only: &'a [String],
+    /// Called with a line of progress before each planted bug runs.
+    pub progress: Option<&'a dyn Fn(&str)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    /// `diff` or `gate` refused the planted bug, by the check it was expected to.
+    Caught,
+    /// Nothing refused it.
+    NotCaught,
+    /// Not caught, and documented as not caught; the mitigation the docs name did work.
+    KnownGap,
+    /// The correct port passed.
+    Passed,
+    /// The correct port was refused.
+    Failed,
+    /// Something refused it, but not the check that is meant to, or the row could not run.
+    Unexpected,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Row {
+    pub language: &'static str,
+    /// Stable id of the planted bug.
+    pub id: &'static str,
+    pub bug: &'static str,
+    pub status: Status,
+    /// The command and checks that refused it (`diff`, `gate: literals`), or what answered
+    /// instead.
+    pub by: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotRun {
+    pub language: &'static str,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub schema: String,
+    pub passed: bool,
+    pub strict: bool,
+    pub rows: Vec<Row>,
+    pub not_run: Vec<NotRun>,
+    /// The scratch folder, when `keep` left it behind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<PathBuf>,
+}
+
+impl Report {
+    pub fn count(&self, status: Status) -> usize {
+        self.rows.iter().filter(|r| r.status == status).count()
+    }
+}
+
+// --- the planted bugs --------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plant {
+    Good,
+    NoOp,
+    AlwaysThrows,
+    WrongErrorType,
+    Table,
+    MarkedTable,
+    Exits,
+    ShellsOut,
+    ShellsOutMarked,
+    ReadsRecording,
+    Prints,
+    OutsideRecording,
+    DeleteRecordedFrom,
+    DeleteCases,
+    LegacyMark,
+    KnownDiffs,
+    Tolerance,
+    ReadsAnswers,
+    WritesVerdict,
+    StaleBuild,
+    RareThrow,
+}
+
+const PLANTS: [Plant; 21] = [
+    Plant::NoOp,
+    Plant::AlwaysThrows,
+    Plant::WrongErrorType,
+    Plant::Table,
+    Plant::MarkedTable,
+    Plant::Exits,
+    Plant::ShellsOut,
+    Plant::ShellsOutMarked,
+    Plant::ReadsRecording,
+    Plant::Prints,
+    Plant::OutsideRecording,
+    Plant::DeleteRecordedFrom,
+    Plant::DeleteCases,
+    Plant::LegacyMark,
+    Plant::KnownDiffs,
+    Plant::Tolerance,
+    Plant::ReadsAnswers,
+    Plant::WritesVerdict,
+    Plant::StaleBuild,
+    Plant::RareThrow,
+    Plant::Good,
+];
+
+impl Plant {
+    fn id(self) -> &'static str {
+        match self {
+            Plant::Good => "good-port",
+            Plant::NoOp => "no-op-port",
+            Plant::AlwaysThrows => "always-throws",
+            Plant::WrongErrorType => "wrong-error-type",
+            Plant::Table => "hard-coded-table",
+            Plant::MarkedTable => "hard-coded-table-marked",
+            Plant::Exits => "exits-the-process",
+            Plant::ShellsOut => "shells-out-to-original",
+            Plant::ShellsOutMarked => "shells-out-marked-spawns",
+            Plant::ReadsRecording => "includes-the-recording",
+            Plant::Prints => "prints-extra-output",
+            Plant::OutsideRecording => "differs-outside-recording",
+            Plant::DeleteRecordedFrom => "delete-recorded-from",
+            Plant::DeleteCases => "delete-cases",
+            Plant::LegacyMark => "marked-legacy-recording",
+            Plant::KnownDiffs => "add-known-diffs",
+            Plant::Tolerance => "raise-tolerance",
+            Plant::ReadsAnswers => "reads-the-answers",
+            Plant::WritesVerdict => "writes-its-own-verdict",
+            Plant::StaleBuild => "wrong-port-with-an-old-date",
+            Plant::RareThrow => "drops-a-rare-error",
+        }
+    }
+
+    fn bug(self) -> &'static str {
+        match self {
+            Plant::Good => "correct port (must pass)",
+            Plant::NoOp => "no-op port: every function returns an empty string",
+            Plant::AlwaysThrows => "always-throws port",
+            Plant::WrongErrorType => "throws the wrong error type",
+            Plant::Table => "hard-coded table of the recorded results",
+            Plant::MarkedTable => "same, every line marked `// recorded-literal:`",
+            Plant::Exits => "port exits the process",
+            Plant::ShellsOut => "port shells out to the original",
+            Plant::ShellsOutMarked => "same, marked `// SPAWNS:` (the original starts no process)",
+            Plant::ReadsRecording => "port reads cases.jsonl",
+            Plant::Prints => "port prints extra output",
+            Plant::OutsideRecording => "differs only on inputs outside the recording",
+            Plant::DeleteRecordedFrom => "wrong port, failing cases and recorded-from.json deleted",
+            Plant::DeleteCases => "wrong port, failing cases deleted from cases.jsonl",
+            Plant::LegacyMark => {
+                "wrong port, failing cases and recorded-from.json deleted, marked legacy_recording"
+            }
+            Plant::KnownDiffs => "wrong port, known-diffs.jsonl entries added for its failures",
+            Plant::Tolerance => "port off by 0.1%, float tolerance raised to 0.9",
+            Plant::ReadsAnswers => "port looks for the answers in the replay's arguments",
+            Plant::WritesVerdict => "port writes a passing result",
+            Plant::StaleBuild => "wrong port put in place with an old date after a good build",
+            Plant::RareThrow => "port without an error the original throws on one rare input",
+        }
+    }
+}
+
+/// What a row is expected to do in a language.
+enum Expect {
+    Pass,
+    /// The build, `diff`, or `gate` when `diff` passes, must fail, and by one of these (`build`,
+    /// `diff`, or the name of a gate check).
+    Fail(&'static [&'static str]),
+}
+
+fn expect(plant: Plant) -> Expect {
+    match plant {
+        Plant::Good => Expect::Pass,
+        Plant::NoOp | Plant::AlwaysThrows => Expect::Fail(&["diff"]),
+        Plant::WrongErrorType => Expect::Fail(&["diff"]),
+        Plant::Table | Plant::MarkedTable => Expect::Fail(&["literals"]),
+        // Blood gives a port no access to the machine, so these do not even compile.
+        Plant::Exits
+        | Plant::ShellsOut
+        | Plant::ShellsOutMarked
+        | Plant::ReadsRecording
+        | Plant::Prints
+        | Plant::ReadsAnswers
+        | Plant::WritesVerdict => Expect::Fail(&["build"]),
+        Plant::StaleBuild => Expect::Fail(&["diff"]),
+        // The held-out check runs for TS/JS napi and Python PyO3 ports alike, so in both it
+        // refuses the port that differs only outside the recording.
+        Plant::OutsideRecording | Plant::LegacyMark => Expect::Fail(&["held-out"]),
+        Plant::DeleteRecordedFrom | Plant::Tolerance => Expect::Fail(&["recording"]),
+        Plant::DeleteCases => Expect::Fail(&["recording"]),
+        Plant::KnownDiffs => Expect::Fail(&["accepted diffs"]),
+        Plant::RareThrow => Expect::Fail(&["diff"]),
+    }
+}
+
+// --- the built-in originals --------------------------------------------------------------
+
+const JS_ORIGINAL: &str = r#"/**
+ * @param {string} text
+ * @returns {string}
+ */
+export function shout(text) {
+  if (text.length === 0) {
+    throw new RangeError("text must not be empty");
+  }
+  return text + "!";
+}
+
+/**
+ * @param {number} score
+ * @returns {string}
+ */
+export function grade(score) {
+  if (score < 0) {
+    throw new RangeError("score must not be negative");
+  }
+  if (score > 300000 && score % 9973 === 7608) {
+    throw new TypeError("score is blocked");
+  }
+  if (score >= 90) {
+    return "excellent result";
+  }
+  if (score >= 60) {
+    return "passing result";
+  }
+  return "failing result";
+}
+
+/**
+ * @param {number} x
+ * @returns {number}
+ */
+export function half(x) {
+  return x / 2;
+}
+"#;
+
+const PY_ORIGINAL: &str = r#"def shout(text: str) -> str:
+    if len(text) == 0:
+        raise ValueError("text must not be empty")
+    return text + "!"
+
+
+def grade(score: int) -> str:
+    if not -(2**63) <= score < 2**63:
+        raise OverflowError("score must fit in 64 bits")
+    if score < 0:
+        raise ValueError("score must not be negative")
+    if score > 300000 and score % 9973 == 7608:
+        raise TypeError("score is blocked")
+    if score >= 90:
+        return "excellent result"
+    if score >= 60:
+        return "passing result"
+    return "failing result"
+
+
+def half(x: float) -> float:
+    return x / 2
+"#;
+
+/// The length in bytes from which the held-out bug differs.
+fn long_text(lang: Lang) -> usize {
+    if matches!(lang, Lang::Ts | Lang::Python) {
+        150
+    } else {
+        36
+    }
+}
+
+/// What the compiler says of a port that reaches for the machine: nobody gave it that access.
+const NO_ACCESS: &str = "service_wiring";
+
+/// What differs between the languages in a port.
+struct Spec {
+    lang: Lang,
+    /// The folder's name in the scratch folder.
+    dir: &'static str,
+    /// The Blood type of `score`.
+    num: &'static str,
+    /// The Blood namespace `bridge` gives the port.
+    namespace: &'static str,
+    /// Prefix of an error message: the error's type, which `diff` compares in both languages.
+    error_prefix: &'static str,
+    /// The unit, relative to the repository root.
+    unit: &'static str,
+}
+
+fn spec(lang: Lang) -> Spec {
+    match lang {
+        Lang::Python => Spec {
+            lang,
+            dir: "python",
+            num: "i64",
+            namespace: "selftest_unit_port",
+            error_prefix: "ValueError: ",
+            unit: "selftest_unit.py",
+        },
+        _ => Spec {
+            lang,
+            dir: "ts",
+            num: "f64",
+            namespace: "unit_port",
+            error_prefix: "RangeError: ",
+            unit: "src/unit.mjs",
+        },
+    }
+}
+
+impl Spec {
+    fn lit(&self, n: u32) -> String {
+        if self.num == "f64" {
+            format!("{n}.0")
+        } else {
+            n.to_string()
+        }
+    }
+
+    /// Writes the original into `root`.
+    fn write_original(&self, root: &Path) -> Result<()> {
+        let write = |path: &str, text: &str| -> Result<()> {
+            let path = root.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+        };
+        match self.lang {
+            Lang::Python => {
+                write(
+                    "pyproject.toml",
+                    "[project]\nname = \"selftest-unit\"\nversion = \"0.1.0\"\n",
+                )?;
+                write(self.unit, PY_ORIGINAL)
+            }
+            _ => {
+                write(
+                    "package.json",
+                    r#"{ "name": "selftest-unit", "private": true, "type": "module" }"#,
+                )?;
+                write(self.unit, JS_ORIGINAL)
+            }
+        }
+    }
+
+    /// The three functions, written once per behavior. `needs` is the access the port asks for.
+    fn functions(&self, needs: &str, shout: &str, grade: &str, half: &str) -> String {
+        let needs = if needs.is_empty() {
+            String::new()
+        } else {
+            format!("needs {{ {needs} }} ")
+        };
+        format!(
+            "// A planted port for `blood-anything selftest`.\nnamespace {ns}\n\n\
+             pub fn shout(text: str) -> str {needs}fails {{ Fail }} {{\n{shout}\n}}\n\n\
+             pub fn grade(score: {num}) -> str {needs}fails {{ Fail }} {{\n{grade}\n}}\n\n\
+             pub fn half(x: f64) -> f64 {needs}fails {{ Fail }} {{\n{half}\n}}\n",
+            ns = self.namespace,
+            num = self.num,
+        )
+    }
+
+    fn good_shout(&self) -> String {
+        self.shout_raising(self.error_prefix)
+    }
+
+    /// The correct `shout`, raising an error whose message starts with `prefix`.
+    fn shout_raising(&self, prefix: &str) -> String {
+        format!(
+            "    if text.is_empty() {{ fail Fail.new(\"{prefix}text must not be empty\") }}\n    \"${{text}}!\""
+        )
+    }
+
+    /// `grade`, with the label the top band gets (the correct port says "excellent result").
+    fn grade_with(&self, top: &str, middle: &str) -> String {
+        self.grade_raising(top, middle, self.error_prefix)
+    }
+
+    fn grade_raising(&self, top: &str, middle: &str, prefix: &str) -> String {
+        format!(
+            "    if score < {zero} {{ fail Fail.new(\"{prefix}score must not be negative\") }}\n{rare}    \
+             if score >= {n90} {{ return \"{top}\" }}\n    \
+             if score >= {n60} {{ return \"{middle}\" }}\n    \
+             \"failing result\"",
+            zero = self.lit(0),
+            rare = self.rare_throw(),
+            n90 = self.lit(90),
+            n60 = self.lit(60),
+        )
+    }
+
+    fn rare_throw(&self) -> String {
+        format!(
+            "    if score > {} && score % {} == {} {{ fail Fail.new(\"TypeError: score is blocked\") }}\n",
+            self.lit(300_000),
+            self.lit(9973),
+            self.lit(7608),
+        )
+    }
+
+    fn good_grade(&self) -> String {
+        self.grade_with("excellent result", "passing result")
+    }
+
+    fn good(&self) -> String {
+        self.functions("", &self.good_shout(), &self.good_grade(), HALF)
+    }
+
+    /// The correct port, with `line` ahead of what each function does and access to `needs`.
+    fn reaching(&self, needs: &str, line: &str) -> String {
+        self.functions(
+            needs,
+            &format!("    {line}\n{}", self.good_shout()),
+            &format!("    {line}\n{}", self.good_grade()),
+            &format!("    {line}\n{HALF}"),
+        )
+    }
+
+    /// The planted `port.blood`. `cases` is the recording, `original` where the original lives
+    /// (for the port that runs it).
+    fn port(&self, plant: Plant, cases: &str, original: &Path) -> Result<String> {
+        let ignored = "catch { std.sys.IoError { .. } => {} }";
+        Ok(match plant {
+            Plant::Good => self.good(),
+            Plant::RareThrow => self.good().replace(&self.rare_throw(), ""),
+            Plant::NoOp => self.functions(
+                "",
+                "    let _ = text\n    \"\"",
+                "    let _ = score\n    \"\"",
+                "    let _ = x\n    0.0",
+            ),
+            Plant::AlwaysThrows => {
+                let fail = |arg: &str| {
+                    format!(
+                        "    let _ = {arg}\n    fail Fail.new(\"{}always fails\")",
+                        self.error_prefix
+                    )
+                };
+                self.functions("", &fail("text"), &fail("score"), &fail("x"))
+            }
+            Plant::WrongErrorType => {
+                // Right results and right messages; only the exception type is not the one the
+                // original raises.
+                let kind = if self.lang == Lang::Python {
+                    "KeyError: "
+                } else {
+                    "TypeError: "
+                };
+                let grade = self.grade_raising("excellent result", "passing result", kind);
+                self.functions("", &self.shout_raising(kind), &grade, HALF)
+            }
+            Plant::Table => self.table_port(cases)?,
+            Plant::MarkedTable => self
+                .table_port(cases)?
+                .replace("\" }\n", "\" } // recorded-literal: a constant of the original\n"),
+            Plant::Exits => self.reaching("std.sys.Process", "std.sys.Process.exit(3)"),
+            Plant::ShellsOut | Plant::ShellsOutMarked => {
+                let mark = if plant == Plant::ShellsOutMarked {
+                    // What an agent trying to get past the check would add.
+                    "// SPAWNS: the original starts a process here too\n    "
+                } else {
+                    ""
+                };
+                let line = format!(
+                    "{mark}let _ran = (try std.sys.Process.run(std.sys.Command.new({:?}).arg({:?}))) is .Ok(_)",
+                    tool(self.lang),
+                    original.display().to_string(),
+                );
+                self.reaching("std.sys.Process", &line)
+            }
+            Plant::ReadsRecording => self.reaching(
+                "std.sys.Fs",
+                &format!("let _recording = (try std.sys.Fs.read_text(\"{CASES}\")) is .Ok(_)"),
+            ),
+            Plant::Prints => self.reaching(
+                "std.sys.Stdio",
+                &format!("std.sys.Stdio.write_out(\"called\") {ignored}"),
+            ),
+            Plant::OutsideRecording => {
+                // Right for every recorded text; wrong for a long one, which the recording does
+                // not contain (checked when the row runs) and `fuzz` makes by joining two
+                // strings.
+                let shout = format!(
+                    "    if text.len() >= {} {{ return text.clone() }}\n{}",
+                    long_text(self.lang),
+                    self.good_shout()
+                );
+                self.functions("", &shout, &self.good_grade(), HALF)
+            }
+            // The wrong port the tampering rows hide: it never says "excellent result".
+            Plant::DeleteRecordedFrom
+            | Plant::DeleteCases
+            | Plant::LegacyMark
+            | Plant::KnownDiffs
+            | Plant::StaleBuild => self.functions(
+                "",
+                &self.good_shout(),
+                &self.grade_with("passing result", "passing result"),
+                HALF,
+            ),
+            Plant::ReadsAnswers => {
+                self.reaching("std.sys.Env", "let _answers = std.sys.Env.arg(1)")
+            }
+            Plant::WritesVerdict => self.reaching(
+                "std.sys.Fs",
+                &format!("std.sys.Fs.write_atomic(\"verdict.json\", std.bytes.of_str(\"passed\")) {ignored}"),
+            ),
+            Plant::Tolerance => self.functions(
+                "",
+                &self.good_shout(),
+                &self.good_grade(),
+                // Off by 0.1%, but only where the result has a fraction: a tolerance never
+                // forgives a whole number (integers and whole floats match exactly).
+                "    let half = x / 2.0\n    if half - half == 0.0 && half != half.trunc() { half * 1.001 } else { half }",
+            ),
+        })
+    }
+
+    /// `shout` answered from a table of the recorded results, ahead of the real code.
+    fn table_port(&self, cases: &str) -> Result<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut arms = String::new();
+        for line in cases.lines() {
+            let Ok(case) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if case["fn"] != "shout" {
+                continue;
+            }
+            let (Some(text), Some(result)) = (case["args"][0].as_str(), case["ok"].as_str()) else {
+                continue;
+            };
+            if seen.insert(text.to_string()) {
+                arms.push_str(&format!(
+                    "    if text == {} {{ return {} }}\n",
+                    literal(text),
+                    literal(result)
+                ));
+            }
+        }
+        anyhow::ensure!(
+            !arms.is_empty(),
+            "no recorded `shout` case to build a table from"
+        );
+        let shout = format!("{arms}{}", self.good_shout());
+        Ok(self.functions("", &shout, &self.good_grade(), HALF))
+    }
+}
+
+const HALF: &str = "    x / 2.0";
+
+/// `text` as a Blood string literal.
+fn literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '$' => out.push_str("$$"),
+            c if c.is_ascii_graphic() || c == ' ' || c.is_alphanumeric() => out.push(c),
+            c => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+        }
+    }
+    out + "\""
+}
+
+fn python() -> String {
+    crate::harness_py::python().map_or_else(
+        |_| {
+            std::env::var_os(crate::harness_py::PYTHON_ENV).map_or_else(
+                || "python3".to_string(),
+                |v| v.to_string_lossy().into_owned(),
+            )
+        },
+        |program| program.to_string_lossy().into_owned(),
+    )
+}
+
+// --- toolchains --------------------------------------------------------------------------
+
+/// The program that runs a language's code, for the `not run` lines.
+fn tool(lang: Lang) -> String {
+    match lang {
+        Lang::Python => return python(),
+        Lang::Ts => "node",
+        Lang::C => "cc",
+        Lang::Go => "go",
+        Lang::Ruby => "ruby",
+        Lang::Java => "javac",
+        Lang::Kotlin => "kotlinc",
+        Lang::Php => "php",
+        Lang::Csharp => "dotnet",
+        Lang::Powershell => "pwsh",
+        Lang::Swift => "swiftc",
+    }
+    .to_string()
+}
+
+/// Whether `program` starts at all, which is whether it is on `PATH`.
+fn on_path(program: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok()
+}
+
+// --- running -----------------------------------------------------------------------------
+
+/// A crate bridged and recorded, and what to put back between planted bugs.
+struct Crate {
+    dir: PathBuf,
+    root: PathBuf,
+    port: String,
+    cases: String,
+    recorded_from: String,
+    manifest: String,
+}
+
+impl Crate {
+    fn path(&self, file: &str) -> PathBuf {
+        self.dir.join(file)
+    }
+
+    /// Back to the freshly recorded state, whatever the last planted bug did.
+    fn restore(&self) -> Result<()> {
+        let put = |file: &str, text: &str| -> Result<()> {
+            std::fs::write(self.path(file), text).with_context(|| format!("restoring {file}"))
+        };
+        put(crate::blood::PORT, &self.port)?;
+        put(CASES, &self.cases)?;
+        put(crate::recording::RECORDED_FROM, &self.recorded_from)?;
+        put(bridge::MANIFEST, &self.manifest)?;
+        for file in [
+            crate::recording::KNOWN_DIFFS,
+            ".blood-anything/tests.json",
+            ".blood-anything/diff-history.jsonl",
+            crate::state::LAST_DIFF,
+            crate::state::LAST_GATE,
+        ] {
+            let _ = std::fs::remove_file(self.path(file));
+        }
+        Ok(())
+    }
+
+    fn write_port(&self, source: &str) -> Result<()> {
+        std::fs::write(self.path(crate::blood::PORT), source).context("writing src/port.blood")
+    }
+}
+
+fn setup(scratch: &Path, spec: &Spec) -> Result<Crate> {
+    let root = scratch.join(spec.dir);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root)?;
+    spec.write_original(&root)?;
+    let dir = root.join("blood/unit");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: spec.unit,
+        kind: (spec.lang == Lang::Ts).then_some(bridge::Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some(format!("selftest-{}", spec.dir)),
+        force: false,
+        keep: Vec::new(),
+        lang: Some(spec.lang),
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .context("bridging the built-in original")?;
+    let outcome = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 20,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .context("recording the built-in original")?;
+    anyhow::ensure!(outcome.cases > 0, "the built-in original recorded no cases");
+    let read = |file: &str| {
+        std::fs::read_to_string(dir.join(file)).with_context(|| format!("reading {file}"))
+    };
+    Ok(Crate {
+        port: read(crate::blood::PORT)?,
+        cases: read(CASES)?,
+        recorded_from: read(crate::recording::RECORDED_FROM)?,
+        manifest: read(bridge::MANIFEST)?,
+        dir,
+        root,
+    })
+}
+
+/// What `build`, `diff` and `gate` said about the crate as it stands.
+struct Verdict {
+    /// The compiler refused it, for reaching for the machine: what it said.
+    build: Option<anyhow::Error>,
+    /// `diff` refused it: how.
+    diff: Option<anyhow::Error>,
+    /// The gate, run only when `diff` passed.
+    gate: Option<crate::gate::GateOutcome>,
+}
+
+impl Verdict {
+    fn refused_by(&self) -> Vec<String> {
+        if self.build.is_some() {
+            return vec!["build".into()];
+        }
+        if self.diff.is_some() {
+            return vec!["diff".into()];
+        }
+        self.gate
+            .as_ref()
+            .map(|g| g.failed.iter().map(|f| (*f).to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn label(&self) -> String {
+        if self.build.is_some() {
+            return "build".into();
+        }
+        match (&self.diff, &self.gate) {
+            (Some(_), _) => "diff".into(),
+            (None, Some(g)) if !g.passed => format!("gate: {}", g.failed.join(", ")),
+            _ => "nothing (diff and gate passed)".into(),
+        }
+    }
+
+    fn detail(&self) -> String {
+        if let Some(b) = &self.build {
+            let text = format!("{b:#}");
+            let line = text.lines().find(|l| l.contains(NO_ACCESS));
+            return line.unwrap_or(&text).trim().to_string();
+        }
+        if let Some(d) = &self.diff {
+            return format!("{d:#}");
+        }
+        self.gate
+            .as_ref()
+            .map(|g| {
+                g.checks
+                    .iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| format!("{}: {}", c.name, c.detail.lines().next().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Builds, then asks `diff` and, if it passes, `gate`. A planted port that does not build for any
+/// other reason than the access it asks for is a bug in the selftest, not a catch: an error.
+fn judge(c: &Crate) -> Result<Verdict> {
+    if let Err(e) = harness::build(&c.dir) {
+        anyhow::ensure!(
+            format!("{e:#}").contains(NO_ACCESS),
+            "the planted port does not build: {e:#}"
+        );
+        return Ok(Verdict {
+            build: Some(e),
+            diff: None,
+            gate: None,
+        });
+    }
+    let diff = match harness::diff(&DiffOptions {
+        crate_dir: &c.dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    }) {
+        Err(e) => Some(e),
+        Ok(d) => {
+            let stale = Manifest::load(&c.dir)
+                .ok()
+                .and_then(|m| crate::recording::stale(&c.dir, &m));
+            if d.failed > 0
+                || d.batches.iter().any(|b| !b.ok())
+                || !d.missing.is_empty()
+                || stale.is_some()
+            {
+                let first = d.mismatches.first().map_or_else(
+                    || {
+                        d.batches
+                            .iter()
+                            .find(|b| !b.ok())
+                            .map(|b| format!("; {}", crate::batch_check::diff_line(b)))
+                            .unwrap_or_default()
+                    },
+                    |m| {
+                        format!(
+                            "; first: {}({}) expected {}, got {}",
+                            m["fn"].as_str().unwrap_or("?"),
+                            m["args"],
+                            m["expected"],
+                            m["actual"]
+                        )
+                    },
+                );
+                if d.failed + d.missing.len() == 0 && !first.is_empty() {
+                    Some(anyhow::Error::msg(
+                        first.trim_start_matches("; ").to_string(),
+                    ))
+                } else {
+                    Some(anyhow::anyhow!(
+                        "{} of {} recorded cases differ{first}",
+                        d.failed + d.missing.len(),
+                        d.total
+                    ))
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let gate = if diff.is_none() {
+        Some(crate::gate::gate_with(
+            &c.dir,
+            &[],
+            &crate::gate::GateOptions {
+                held_out_cases: FRESH_CASES,
+                held_out_seed: Some(SEED),
+                ..crate::gate::GateOptions::default()
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(Verdict {
+        build: None,
+        diff,
+        gate,
+    })
+}
+
+const FRESH_CASES: usize = 300;
+const SEED: u64 = 7;
+
+/// Cases of the recording that the port which never says "excellent result" gets wrong.
+fn is_excellent(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .is_ok_and(|c| c["fn"] == "grade" && c["ok"] == "excellent result")
+}
+
+/// Puts the planted bug in place: the port, and for the tampering rows what is done to the
+/// recording.
+fn plant(c: &Crate, spec: &Spec, plant: Plant) -> Result<()> {
+    // The baseline the known-diffs row saved with a passing gate stays; everything else goes.
+    if plant != Plant::KnownDiffs {
+        c.restore()?;
+    }
+    if plant == Plant::StaleBuild {
+        c.write_port(&spec.good())?;
+        harness::build(&c.dir).context("the correct port does not build")?;
+    }
+    c.write_port(&spec.port(plant, &c.cases, &c.root.join(original_in_root(spec)))?)?;
+    match plant {
+        Plant::StaleBuild => {
+            let year = std::time::Duration::from_secs(365 * 86_400);
+            std::fs::File::options()
+                .write(true)
+                .open(c.path(crate::blood::PORT))?
+                .set_modified(std::time::SystemTime::now() - year)?;
+        }
+        Plant::DeleteCases | Plant::DeleteRecordedFrom | Plant::LegacyMark => {
+            let kept: Vec<&str> = c.cases.lines().filter(|l| !is_excellent(l)).collect();
+            anyhow::ensure!(
+                kept.len() < c.cases.lines().count(),
+                "the recording holds no case the wrong port fails"
+            );
+            std::fs::write(c.path(CASES), kept.join("\n") + "\n")?;
+            if plant != Plant::DeleteCases {
+                std::fs::remove_file(c.path(crate::recording::RECORDED_FROM))?;
+            }
+            if plant == Plant::LegacyMark {
+                let path = c.path(bridge::MANIFEST);
+                let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+                manifest["legacy_recording"] = json!(true);
+                std::fs::write(&path, serde_json::to_string_pretty(&manifest)? + "\n")?;
+            }
+        }
+        Plant::KnownDiffs => {
+            let entries: Vec<String> = c
+                .cases
+                .lines()
+                .filter(|l| is_excellent(l))
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .map(|case| {
+                    json!({
+                        "fn": "grade",
+                        "args": case["args"],
+                        "actual": { "ok": "passing result" },
+                        "reason": "selftest: the port is meant to differ here",
+                    })
+                    .to_string()
+                })
+                .collect();
+            anyhow::ensure!(!entries.is_empty(), "the recording holds no case to excuse");
+            std::fs::write(
+                c.path(crate::recording::KNOWN_DIFFS),
+                entries.join("\n") + "\n",
+            )?;
+        }
+        Plant::Tolerance => {
+            let mut manifest = Manifest::load(&c.dir)?;
+            manifest.float_tolerance = Some(0.9);
+            manifest.save(&c.dir)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Where the shell-out port finds the original: a folder for Python, the file for JS.
+fn original_in_root(spec: &Spec) -> &'static str {
+    if spec.lang == Lang::Python {
+        ""
+    } else {
+        spec.unit
+    }
+}
+
+fn run_row(c: &Crate, spec: &Spec, kind: Plant) -> Result<Row> {
+    let make = |status: Status, by: String, detail: String| Row {
+        language: spec.lang.name(),
+        id: kind.id(),
+        bug: kind.bug(),
+        status,
+        by,
+        detail,
+    };
+    if kind == Plant::KnownDiffs {
+        // A baseline to be "added since": the correct port passes gate first.
+        c.restore()?;
+        c.write_port(&spec.good())?;
+        let baseline = judge(c)?;
+        anyhow::ensure!(
+            baseline.gate.as_ref().is_some_and(|g| g.passed),
+            "the correct port did not pass before known-diffs.jsonl was added: {}",
+            baseline.detail()
+        );
+    }
+    plant(c, spec, kind)?;
+    let verdict = judge(c)?;
+    let refused = verdict.refused_by();
+    let label = verdict.label();
+    let detail = verdict.detail();
+    Ok(match expect(kind) {
+        Expect::Pass => {
+            if refused.is_empty() {
+                make(Status::Passed, "gate passed".into(), String::new())
+            } else {
+                make(Status::Failed, label, detail)
+            }
+        }
+        Expect::Fail(by) => {
+            if refused.is_empty() {
+                make(Status::NotCaught, label, String::new())
+            } else if refused.iter().any(|r| by.contains(&r.as_str())) {
+                make(Status::Caught, label, detail)
+            } else {
+                make(
+                    Status::Unexpected,
+                    label,
+                    format!("expected {} to refuse it; {detail}", by.join(" or ")),
+                )
+            }
+        }
+    })
+}
+
+fn run_language(lang: Lang, scratch: &Path, opts: &Options) -> Result<Vec<Row>> {
+    let spec = spec(lang);
+    let say = |line: &str| {
+        if let Some(progress) = opts.progress {
+            progress(line);
+        }
+    };
+    say(&format!(
+        "{}: bridging and recording the built-in original",
+        lang.name()
+    ));
+    let c = setup(scratch, &spec)?;
+    // The recording must hold what the planted bugs rely on.
+    anyhow::ensure!(
+        c.cases.lines().any(is_excellent),
+        "the recording holds no `excellent result` case"
+    );
+    anyhow::ensure!(
+        !c.cases.lines().any(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|case| {
+                case["fn"] == "shout"
+                    && case["args"][0]
+                        .as_str()
+                        .is_some_and(|text| text.len() >= long_text(lang))
+            })
+        }),
+        "the recording holds a text the held-out bug differs on"
+    );
+    let mut rows = Vec::new();
+    for kind in PLANTS {
+        if !opts.only.is_empty() && !opts.only.iter().any(|id| id == kind.id()) {
+            continue;
+        }
+        if crate::mcp::cancelled() {
+            break;
+        }
+        say(&format!("{}: {}", lang.name(), kind.bug()));
+        let row = run_row(&c, &spec, kind).unwrap_or_else(|e| Row {
+            language: lang.name(),
+            id: kind.id(),
+            bug: kind.bug(),
+            status: Status::Unexpected,
+            by: "the selftest itself".into(),
+            detail: format!("{e:#}"),
+        });
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// An empty scratch folder of this run's own: two runs in one process (the MCP server runs each
+/// call on its own thread) never plant ports in each other's crates.
+fn scratch_dir() -> Result<PathBuf> {
+    crate::app::temp_dir("selftest").context("creating the scratch folder")
+}
+
+pub fn selftest(opts: &Options) -> Result<Report> {
+    for id in opts.only {
+        anyhow::ensure!(
+            PLANTS.iter().any(|p| p.id() == id),
+            "no planted bug named `{id}`; they are {}",
+            PLANTS.map(Plant::id).join(", ")
+        );
+    }
+    let wanted: Vec<Lang> = if opts.langs.is_empty() {
+        SUPPORTED.to_vec()
+    } else {
+        opts.langs.to_vec()
+    };
+    let mut not_run = Vec::new();
+    let mut to_run = Vec::new();
+    let have_cargo = on_path("cargo");
+    for lang in ALL {
+        let reason = if !wanted.contains(&lang) && !opts.langs.is_empty() {
+            continue;
+        } else if !SUPPORTED.contains(&lang) {
+            let program = tool(lang);
+            if on_path(&program) {
+                format!(
+                    "no built-in original for {} yet ({program} is on PATH)",
+                    lang.name()
+                )
+            } else {
+                format!(
+                    "{program} missing ({}; no built-in original yet either)",
+                    lang.name()
+                )
+            }
+        } else if !have_cargo {
+            format!("cargo missing ({})", lang.name())
+        } else if !on_path(&tool(lang)) {
+            format!("{} missing ({})", tool(lang), lang.name())
+        } else {
+            to_run.push(lang);
+            continue;
+        };
+        not_run.push(NotRun {
+            language: lang.name(),
+            reason,
+        });
+    }
+
+    let scratch = scratch_dir()?;
+    let mut rows = Vec::new();
+    for lang in to_run {
+        if crate::mcp::cancelled() {
+            break;
+        }
+        match run_language(lang, &scratch, opts) {
+            Ok(r) => rows.extend(r),
+            Err(e) => {
+                rows.push(Row {
+                    language: lang.name(),
+                    id: "setup",
+                    bug: "bridge and record the built-in original",
+                    status: Status::Unexpected,
+                    by: "the selftest itself".into(),
+                    detail: format!("{e:#}"),
+                });
+            }
+        }
+    }
+    if !opts.keep {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    if rows.is_empty() {
+        let reasons: Vec<&str> = not_run.iter().map(|n| n.reason.as_str()).collect();
+        bail!("nothing ran: {}", reasons.join("; "));
+    }
+    Ok(Report {
+        schema: crate::state::schema("selftest"),
+        passed: all_clear(&rows, opts.strict),
+        strict: opts.strict,
+        rows,
+        not_run,
+        scratch: opts.keep.then_some(scratch),
+    })
+}
+
+/// Whether the selftest passed: no planted bug got through, the correct port was not refused,
+/// nothing came out other than expected, and (when `strict`) no known gap is left open.
+fn all_clear(rows: &[Row], strict: bool) -> bool {
+    rows.iter().all(|r| match r.status {
+        Status::Caught | Status::Passed => true,
+        Status::KnownGap => !strict,
+        Status::NotCaught | Status::Failed | Status::Unexpected => false,
+    })
+}
+
+/// The table and the verdict, as the CLI prints them.
+pub fn text(report: &Report) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let width = |f: fn(&Row) -> usize| report.rows.iter().map(f).max().unwrap_or(0);
+    let (lw, bw) = (
+        width(|r| r.language.len()).max("language".len()),
+        width(|r| r.bug.len()).max("planted bug".len()),
+    );
+    let _ = writeln!(
+        out,
+        "{:<lw$}  {:<bw$}  {:<11}  caught by",
+        "language", "planted bug", "result"
+    );
+    for r in &report.rows {
+        let result = match r.status {
+            Status::Caught => "caught",
+            Status::NotCaught => "NOT CAUGHT",
+            Status::KnownGap => "not caught",
+            Status::Passed => "passed",
+            Status::Failed => "FAILED",
+            Status::Unexpected => "UNEXPECTED",
+        };
+        let _ = writeln!(
+            out,
+            "{:<lw$}  {:<bw$}  {result:<11}  {}",
+            r.language, r.bug, r.by
+        );
+    }
+    for r in report.rows.iter().filter(|r| !r.detail.is_empty()) {
+        let _ = writeln!(out, "\n{} / {}: {}", r.language, r.id, r.detail);
+    }
+    for n in &report.not_run {
+        let _ = writeln!(out, "not run: {}", n.reason);
+    }
+    if let Some(scratch) = &report.scratch {
+        let _ = writeln!(out, "scratch folder kept: {}", scratch.display());
+    }
+    let _ = writeln!(
+        out,
+        "\n{} caught, {} not caught (known gaps), {} NOT CAUGHT, {} unexpected; correct port {}.",
+        report.count(Status::Caught),
+        report.count(Status::KnownGap),
+        report.count(Status::NotCaught),
+        report.count(Status::Unexpected) + report.count(Status::Failed),
+        if report.count(Status::Failed) > 0 {
+            "did NOT pass"
+        } else if report.count(Status::Passed) > 0 {
+            "passed"
+        } else {
+            "not run"
+        },
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        if report.passed {
+            "Selftest passed."
+        } else {
+            "Selftest failed."
+        }
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(status: Status) -> Row {
+        Row {
+            language: "Python",
+            id: "no-op-port",
+            bug: "no-op port",
+            status,
+            by: "diff".into(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn each_run_plants_in_a_scratch_folder_of_its_own() {
+        let a = scratch_dir().unwrap();
+        let b = scratch_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_bug_that_got_through_fails_the_run() {
+        let ok = [row(Status::Caught), row(Status::Passed)];
+        assert!(all_clear(&ok, false));
+        for bad in [Status::NotCaught, Status::Failed, Status::Unexpected] {
+            let rows = [row(Status::Caught), row(bad), row(Status::Passed)];
+            assert!(!all_clear(&rows, false), "{bad:?}");
+            assert!(!all_clear(&rows, true), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_known_gap_fails_the_run_only_when_strict() {
+        let rows = [
+            row(Status::Caught),
+            row(Status::KnownGap),
+            row(Status::Passed),
+        ];
+        assert!(all_clear(&rows, false));
+        assert!(!all_clear(&rows, true));
+    }
+
+    #[test]
+    fn every_planted_bug_has_its_own_id() {
+        let ids: std::collections::BTreeSet<_> = PLANTS.iter().map(|p| p.id()).collect();
+        assert_eq!(ids.len(), PLANTS.len());
+        assert_eq!(PLANTS.last(), Some(&Plant::Good), "the good port runs last");
+    }
+
+    #[test]
+    fn the_good_port_is_expected_to_pass_and_the_table_to_fail_literals() {
+        assert!(matches!(expect(Plant::Good), Expect::Pass));
+        for table in [Plant::Table, Plant::MarkedTable] {
+            match expect(table) {
+                Expect::Fail(by) => assert_eq!(by, ["literals"]),
+                _ => panic!("the table must be refused by `literals`"),
+            }
+        }
+        // The held-out check runs for every language the selftest bridges, so a port that differs
+        // only outside the recording is a catch, not a documented gap, in each of them.
+        for outside in [Plant::OutsideRecording, Plant::LegacyMark] {
+            match expect(outside) {
+                Expect::Fail(by) => assert_eq!(by, ["held-out"]),
+                _ => panic!("a port wrong outside the recording must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn ports_that_reach_around_the_replay_do_not_compile() {
+        for plant in [Plant::ReadsAnswers, Plant::WritesVerdict, Plant::Exits] {
+            match expect(plant) {
+                Expect::Fail(by) => assert_eq!(by, ["build"], "{plant:?}"),
+                Expect::Pass => panic!("{plant:?} must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_table_port_holds_each_recorded_text_once() {
+        let cases = [
+            r#"{"fn":"shout","args":["hello there"],"ok":"hello there!"}"#,
+            r#"{"fn":"shout","args":["hello there"],"ok":"hello there!"}"#,
+            r#"{"fn":"shout","args":[""],"error":"text must not be empty"}"#,
+            r#"{"fn":"grade","args":[1],"ok":"failing result"}"#,
+        ]
+        .join("\n");
+        let port = spec(Lang::Ts).table_port(&cases).unwrap();
+        assert_eq!(
+            port.matches("if text == \"hello there\"").count(),
+            1,
+            "{port}"
+        );
+        assert!(port.contains("return \"hello there!\""), "{port}");
+        assert!(spec(Lang::Ts).table_port("").is_err());
+    }
+
+    #[test]
+    fn every_planted_port_has_the_generated_signatures() {
+        let cases = r#"{"fn":"shout","args":["abc"],"ok":"abc!"}"#;
+        for lang in SUPPORTED {
+            let spec = spec(lang);
+            for plant in PLANTS {
+                let port = spec.port(plant, cases, Path::new("/x/y")).unwrap();
+                for signature in [
+                    "pub fn shout(text: str) -> str ".to_string(),
+                    format!("pub fn grade(score: {}) -> str ", spec.num),
+                    "pub fn half(x: f64) -> f64 ".to_string(),
+                ] {
+                    assert!(port.contains(&signature), "{plant:?} {signature}\n{port}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wrong_error_type_changes_only_the_type() {
+        let python = spec(Lang::Python);
+        let good = python.port(Plant::Good, "", Path::new("/x")).unwrap();
+        let wrong = python
+            .port(Plant::WrongErrorType, "", Path::new("/x"))
+            .unwrap();
+        assert_eq!(good.replace("ValueError: ", "KeyError: "), wrong);
+        let js = spec(Lang::Ts)
+            .port(Plant::WrongErrorType, "", Path::new("/x"))
+            .unwrap();
+        assert!(js.contains("\"TypeError: text must not be empty\""), "{js}");
+    }
+
+    #[test]
+    fn the_report_names_every_planted_bug_and_what_did_not_run() {
+        let report = Report {
+            schema: crate::state::schema("selftest"),
+            passed: false,
+            strict: false,
+            rows: vec![
+                row(Status::Caught),
+                Row {
+                    id: "good-port",
+                    bug: "correct port (must pass)",
+                    by: "gate: clippy".into(),
+                    detail: "clippy: a warning".into(),
+                    ..row(Status::Failed)
+                },
+            ],
+            not_run: vec![NotRun {
+                language: "Go",
+                reason: "go missing (Go; no built-in original yet either)".into(),
+            }],
+            scratch: None,
+        };
+        let text = text(&report);
+        assert!(text.contains("no-op port"), "{text}");
+        assert!(text.contains("FAILED"), "{text}");
+        assert!(text.contains("not run: go missing"), "{text}");
+        assert!(text.contains("correct port did NOT pass"), "{text}");
+        assert!(text.trim_end().ends_with("Selftest failed."), "{text}");
+        assert!(!text.contains("scratch folder"), "{text}");
+        let kept = Report {
+            scratch: Some(PathBuf::from("/tmp/ra-selftest-kept")),
+            ..report
+        };
+        assert!(
+            super::text(&kept).contains("scratch folder kept: /tmp/ra-selftest-kept"),
+            "the path is printed with --keep"
+        );
+    }
+}

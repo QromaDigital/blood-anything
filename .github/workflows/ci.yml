@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            blood: linux-x86_64
+          - os: macos-latest
+            blood: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      BLOOD_VERSION: 0.0.20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "$archive" -p SHA256SUMS.txt
+          grep "$archive" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$archive"
+          bin=$(dirname "$(find "$PWD" -type f -path '*/bin/blood' | head -1)")
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/blood" --version
+      - run: cargo test --locked --no-fail-fast
+
+  # Blood has no Windows release to install here, so this only shows that the tool builds.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets

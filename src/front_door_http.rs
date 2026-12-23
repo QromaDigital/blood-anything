@@ -1,0 +1,1052 @@
+//! The HTTP front door: an axum server that proxies every route no unit answers to the original
+//! server, which it starts on a port of its own.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail, ensure};
+
+use crate::app;
+use crate::front_door::{KILL_SWITCH_PREFIX, State, ident};
+
+const METHODS: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+
+/// A wired route: `METHOD /path/{param}`, `/path` (any method), or `*` (everything else).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub method: Option<String>,
+    pub path: String,
+}
+
+impl Route {
+    pub fn parse(text: &str) -> Result<Route> {
+        let text = text.trim();
+        if text == "*" {
+            return Ok(Route {
+                method: None,
+                path: "*".to_string(),
+            });
+        }
+        let (method, path) = match text.split_once(' ') {
+            Some((m, p)) => (Some(m.trim().to_ascii_uppercase()), p.trim()),
+            None => (None, text),
+        };
+        if let Some(m) = &method {
+            ensure!(
+                METHODS.contains(&m.as_str()),
+                "route `{text}`: the method must be one of {}",
+                METHODS.join(", ")
+            );
+        }
+        ensure!(
+            path.starts_with('/')
+                && !path.contains(' ')
+                && !path.contains('?')
+                && !path.contains('#'),
+            "route `{text}`: give `METHOD /path` (axum syntax: /users/{{id}}, /files/{{*rest}}), `/path` for any method, or `*`; query strings and fragments are not part of wired route paths"
+        );
+        Ok(Route {
+            method,
+            path: path.to_string(),
+        })
+    }
+
+    pub fn key(&self) -> String {
+        match &self.method {
+            Some(m) => format!("{m} {}", self.path),
+            None => self.path.clone(),
+        }
+    }
+
+    fn has_params(&self) -> bool {
+        self.path.contains('{')
+    }
+}
+
+/// Rejects routes another unit already answers, and a path both for any method and for one.
+pub(crate) fn check_routes(state: &State, unit: &str, routes: &[String]) -> Result<Vec<Route>> {
+    let parsed = routes
+        .iter()
+        .map(|r| Route::parse(r))
+        .collect::<Result<Vec<_>>>()?;
+    let mut all: Vec<(String, Route)> = state
+        .units
+        .iter()
+        .filter(|u| u.name != unit)
+        .flat_map(|u| {
+            u.routes
+                .iter()
+                .filter_map(|r| Route::parse(r).ok())
+                .map(|r| (u.name.clone(), r))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for route in &parsed {
+        for (owner, other) in &all {
+            if let Some((mine, theirs)) = param_clash(&route.path, &other.path) {
+                bail!(
+                    "`{}` has `{mine}` where `{}`, already wired to {owner}, has `{theirs}`: axum refuses two names or kinds of parameter at one place in a path, so name it `{theirs}` too",
+                    route.key(),
+                    other.key()
+                );
+            }
+            if other.path == route.path
+                && (other.method == route.method
+                    || other.method.is_none()
+                    || route.method.is_none())
+            {
+                bail!(
+                    "`{}` overlaps `{}`, already wired to {owner}",
+                    route.key(),
+                    other.key()
+                );
+            }
+        }
+        all.push((unit.to_string(), route.clone()));
+    }
+    Ok(parsed)
+}
+
+/// The segments of `a` and `b`, at the same place after an equal start, that axum refuses to
+/// route together: a parameter and a catch-all (`{id}` and `{*rest}`), or the first parameters
+/// named differently in two paths of the same shape (`/users/{id}` and `/users/{name}`).
+fn param_clash<'a>(a: &'a str, b: &'a str) -> Option<(&'a str, &'a str)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    let mut renamed = None;
+    let param = |seg: &'a str| {
+        let mut at = 0;
+        while let Some(i) = seg[at..].find('{').map(|i| at + i) {
+            if seg[i..].starts_with("{{") {
+                at = i + 2;
+            } else {
+                return Some((&seg[..i], &seg[i..]));
+            }
+        }
+        None
+    };
+    for (x, y) in a.iter().zip(&b) {
+        if x == y {
+            continue;
+        }
+        let (Some((xs, xp)), Some((ys, yp))) = (param(x), param(y)) else {
+            return None;
+        };
+        if xs != ys {
+            return None;
+        }
+        if xp.starts_with("{*") != yp.starts_with("{*") {
+            return Some((x, y));
+        }
+        renamed.get_or_insert((*x, *y));
+    }
+    renamed.filter(|_| a.len() == b.len())
+}
+
+pub(crate) fn cargo_toml(binary: &str, name: &str) -> String {
+    let description = toml_edit::Value::from(format!(
+        "Front door for `{name}`, generated by blood-anything: a Rust host owns the server, the original answers what is not ported yet"
+    ));
+    format!(
+        "[package]\nname = \"{binary}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\
+         description = {description}\n\n\
+         [[bin]]\nname = \"{binary}\"\npath = \"src/main.rs\"\n\n\
+         [dependencies]\n\
+         axum = \"0.8\"\n\
+         reqwest = {{ version = \"0.12.4\", default-features = false }}\n\
+         tokio = {{ version = \"1\", features = [\"macros\", \"net\", \"rt-multi-thread\", \"signal\", \"time\"] }}\n\n\
+         [workspace]\n"
+    )
+}
+
+const SHUTDOWN: &str = "
+/// Ctrl-C or SIGTERM: stop taking requests and finish the open ones.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect(\"a SIGTERM handler\");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+";
+
+const WAIT: &str = "    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect(\"serving\");
+";
+
+/// A response still streaming from the original when shutdown starts gets this long to finish,
+/// so the original is always stopped.
+const DRAINED_WAIT: &str =
+    "    let serving = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+    tokio::select! {
+        served = std::future::IntoFuture::into_future(serving) => served.expect(\"serving\"),
+        () = async {
+            shutdown_signal().await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        } => {}
+    }
+";
+
+fn serve(app: &str) -> String {
+    format!(
+        "    let port = std::env::var(\"PORT\")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
+        .await
+        .expect(\"binding the port\");
+    let listener = listener.tap_io(|tcp| {{
+        let _ = tcp.set_nodelay(true);
+    }});
+    axum::serve(listener, {app})
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect(\"serving\");
+"
+    )
+}
+
+pub(crate) fn main_rs() -> String {
+    format!(
+        "mod original;
+mod units;
+
+use std::net::SocketAddr;
+
+use axum::serve::ListenerExt;
+use original::shutdown_signal;
+
+#[tokio::main]
+async fn main() {{
+    original::report_fallbacks();
+    let original = original::Original::start().await;
+    let app = units::router().with_state(original.clone());
+{}    original.stop();
+}}
+",
+        serve("app").replace(WAIT, DRAINED_WAIT)
+    )
+}
+
+/// `main.rs` of the front door as this version writes it, then as earlier versions did (before
+/// `TCP_NODELAY`): lift recognizes either as untouched.
+pub(crate) fn main_rs_versions() -> Vec<String> {
+    let current = main_rs();
+    let before_drain = current.replace(DRAINED_WAIT, WAIT);
+    let before_nodelay = before_drain
+        .replace(
+            "    let listener = listener.tap_io(|tcp| {\n        let _ = tcp.set_nodelay(true);\n    });\n",
+            "",
+        )
+        .replace("use axum::serve::ListenerExt;\n", "");
+    vec![current, before_drain, before_nodelay]
+}
+
+pub(crate) fn lifted_main_rs() -> String {
+    format!(
+        "mod units;
+
+use std::net::SocketAddr;
+
+use axum::serve::ListenerExt;
+
+#[tokio::main]
+async fn main() {{
+{}}}
+{SHUTDOWN}",
+        serve("units::router()")
+    )
+}
+
+/// `in_root`: the original runs in the repository, as recorded; otherwise in the front door's
+/// own working directory (the recording copies fresh files there).
+pub(crate) fn original_rs(
+    run: &[String],
+    in_root: bool,
+    ready_secs: u64,
+    ready_request: Option<&str>,
+) -> String {
+    let ready = ready_request.map_or("None".to_string(), |r| format!("Some({r:?})"));
+    let words: Vec<String> = run.iter().map(|w| format!("{w:?}")).collect();
+    let cwd = if in_root {
+        ".current_dir(ROOT)
+                "
+    } else {
+        ""
+    };
+    format!(
+        "use std::ffi::OsString;
+use std::io::Write;
+use std::net::{{Ipv6Addr, SocketAddr, TcpListener}};
+use std::path::Path;
+use std::process::{{Child, Command, Stdio}};
+use std::sync::{{Arc, Mutex}};
+use std::time::{{Duration, Instant}};
+
+use axum::body::Body;
+use axum::extract::{{Request, State}};
+use axum::http::{{StatusCode, header}};
+use axum::response::{{IntoResponse, Response}};
+
+const ROOT: &str = match option_env!(\"BLOOD_ANYTHING_REPO\") {{
+    Some(root) => root,
+    None => concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../..\"),
+}};
+const RUN: &[&str] = &[{words}];
+const FALLBACK_LOG: &str = \"{log}\";
+const READY: Option<&str> = {ready};
+
+fn resolve(word: &str, port: u16) -> OsString {{
+    let word = word.replace(\"{{port}}\", &port.to_string());
+    if word.starts_with('-') {{
+        return word.into();
+    }}
+    let path = Path::new(ROOT).join(&word);
+    let looks_like_path = word.contains('/') || word.contains('\\\\') || path.is_file();
+    if looks_like_path && path.exists() {{
+        return std::path::absolute(&path).unwrap_or(path).into_os_string();
+    }}
+    word.into()
+}}
+
+fn log() -> Option<std::fs::File> {{
+    let path = std::env::var_os(FALLBACK_LOG)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}}
+
+/// Tells `blood-anything app replay` this build counts its fallbacks, even when it makes none.
+pub fn report_fallbacks() {{
+    let _ = log();
+}}
+
+/// The original server, started on a free port of its own.
+#[derive(Clone)]
+pub struct Original {{
+    base: String,
+    client: reqwest::Client,
+    child: Arc<Running>,
+}}
+
+/// The original's process and the processes it started, stopped when the last handle goes.
+struct Running(Mutex<Option<Child>>);
+
+impl Running {{
+    fn signal(&self, signal: &str) {{
+        if let Ok(slot) = self.0.lock()
+            && let Some(child) = slot.as_ref()
+        {{
+            #[cfg(unix)]
+            let _ = Command::new(\"kill\")
+                .args([signal, \"--\", &format!(\"-{{}}\", child.id())])
+                .stderr(Stdio::null())
+                .status();
+            #[cfg(windows)]
+            if signal == \"-KILL\" {{
+                let _ = Command::new(\"taskkill\")
+                    .args([\"/T\", \"/F\", \"/PID\", &child.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }}
+        }}
+    }}
+
+    fn exited(&self) -> Option<std::process::ExitStatus> {{
+        let mut slot = self.0.lock().ok()?;
+        slot.as_mut()?.try_wait().ok().flatten()
+    }}
+
+    fn stop(&self) {{
+        self.signal(\"-KILL\");
+        if let Ok(mut slot) = self.0.lock()
+            && let Some(mut child) = slot.take()
+        {{
+            let _ = child.kill();
+            let _ = child.wait();
+        }}
+    }}
+}}
+
+impl Drop for Running {{
+    fn drop(&mut self) {{
+        self.stop();
+    }}
+}}
+
+/// Set by Ctrl-C or SIGTERM, which the original also gets: SIGTERM only while it starts, so
+/// once it serves, the open requests finish before it stops.
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A port free on both loopback addresses.
+fn free_port() -> u16 {{
+    for _ in 0..16 {{
+        let v4 = TcpListener::bind(\"127.0.0.1:0\").expect(\"a free port\");
+        let port = v4.local_addr().expect(\"a free port\").port();
+        match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))) {{
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            _ => return port,
+        }}
+    }}
+    panic!(\"no free loopback port\");
+}}
+
+impl Original {{
+    pub async fn start() -> Self {{
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect(\"an HTTP client\");
+        let (program, rest) = RUN.split_first().expect(\"the original's command\");
+        let mut attempt = 0;
+        'start: loop {{
+            attempt += 1;
+            let port = free_port();
+            let mut command = Command::new(resolve(program, port));
+            command
+                .args(rest.iter().map(|w| resolve(w, port)))
+                .args(std::env::args_os().skip(1))
+                {cwd}.env(\"PORT\", port.to_string())
+                .env_remove(FALLBACK_LOG)
+                .env_remove(journal::ENV)
+                .stdin(Stdio::null());
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            #[cfg(unix)]
+            let (mut interrupt, mut terminate) = {{
+                use tokio::signal::unix::{{SignalKind, signal}};
+                (
+                    signal(SignalKind::interrupt()).expect(\"a SIGINT handler\"),
+                    signal(SignalKind::terminate()).expect(\"a SIGTERM handler\"),
+                )
+            }};
+            let running = Arc::new(Running(Mutex::new(Some(
+                command.spawn().expect(\"starting the original\"),
+            ))));
+            #[cfg(unix)]
+            {{
+                let running = Arc::downgrade(&running);
+                tokio::spawn(async move {{
+                    let signal = tokio::select! {{
+                        _ = interrupt.recv() => \"-INT\",
+                        _ = terminate.recv() => \"-TERM\",
+                    }};
+                    STOPPING.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if (signal == \"-INT\" || !STARTED.load(std::sync::atomic::Ordering::Relaxed))
+                        && let Some(running) = running.upgrade()
+                    {{
+                        running.signal(signal);
+                    }}
+                }});
+            }}
+            let deadline = Instant::now().checked_add(Duration::from_secs({ready_secs}));
+            loop {{
+                let mut up = None;
+                for host in [\"127.0.0.1\", \"[::1]\"] {{
+                    // Each attempt gets only the budget that is left, so a connect that never
+                    // answers still honours `--ready-timeout`.
+                    let left = deadline.map_or(Duration::from_secs(5), |d| {{
+                        d.saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(5))
+                    }});
+                    let answers = if let Some(request) = READY {{
+                        // A framework opens the port before its routes answer, so the configured
+                        // request has to succeed: an open port alone is not ready.
+                        let (method, path) = request.split_once(' ').unwrap_or((\"GET\", request));
+                        let method = reqwest::Method::from_bytes(method.as_bytes())
+                            .unwrap_or(reqwest::Method::GET);
+                        let url = format!(\"http://{{host}}:{{port}}{{path}}\");
+                        left > Duration::ZERO
+                            && tokio::time::timeout(left, client.request(method, url).send())
+                                .await
+                                .is_ok_and(|r| r.is_ok_and(|resp| resp.status().is_success()))
+                    }} else {{
+                        let ip = host.trim_matches(['[', ']']);
+                        left > Duration::ZERO
+                            && tokio::time::timeout(left, tokio::net::TcpStream::connect((ip, port)))
+                                .await
+                                .is_ok_and(|r| r.is_ok())
+                    }};
+                    if answers {{
+                        up = Some(host);
+                        break;
+                    }}
+                }}
+                if STOPPING.load(std::sync::atomic::Ordering::Relaxed) {{
+                    panic!(\"stopped before the original listened on port {{port}}\");
+                }}
+                if let Some(status) = running.exited() {{
+                    let taken = std::net::TcpStream::connect((\"127.0.0.1\", port)).is_ok()
+                        || std::net::TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok();
+                    if taken && attempt < 3 {{
+                        continue 'start;
+                    }}
+                    panic!(\"the original exited ({{status}}) before listening on port {{port}}\");
+                }}
+                if let Some(host) = up {{
+                    STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Original {{
+                        base: format!(\"http://{{host}}:{{port}}\"),
+                        client,
+                        child: running,
+                    }};
+                }}
+                if !deadline.is_none_or(|d| Instant::now() < d) {{
+                    panic!(\"the original did not listen on port {{port}}\");
+                }}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }}
+        }}
+    }}
+
+    pub fn stop(&self) {{
+        self.child.stop();
+    }}
+}}
+
+/// Writes the journal line off the async workers (the file system may be slow) and waits for it
+/// before the answer goes out, so a client that has its answer finds the line written.
+async fn journal_http(
+    method: &str,
+    target: &str,
+    sent: &Option<axum::body::Bytes>,
+    status: Option<u16>,
+) {{
+    if let Some(sent) = sent {{
+        let (method, target, sent) = (method.to_string(), target.to_string(), sent.clone());
+        let _ = tokio::task::spawn_blocking(move || {{
+            journal::record_http(&method, &target, &sent, status);
+        }})
+        .await;
+    }}
+}}
+
+/// Sends the request to the original and passes its answer through. Each call is one fallback.
+pub async fn proxy(State(original): State<Original>, req: Request) -> Response {{
+    let (parts, body) = req.into_parts();
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or(\"/\", |p| p.as_str())
+        .to_string();
+    if let Some(mut file) = log() {{
+        let _ = writeln!(file, \"{{}} {{target}}\", parts.method);
+    }}
+    let Ok(body) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {{
+        return (StatusCode::PAYLOAD_TOO_LARGE, \"front door: request body too large or unreadable\").into_response();
+    }};
+    let method = parts.method.to_string();
+    let sent = journal::enabled().then(|| body.clone());
+    let mut request = original
+        .client
+        .request(parts.method, format!(\"{{}}{{target}}\", original.base))
+        .body(body);
+    let conn_headers: Vec<String> = parts
+        .headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    for (name, value) in &parts.headers {{
+        let lower = name.as_str().to_ascii_lowercase();
+        let hop = matches!(
+            lower.as_str(),
+            \"host\"
+                | \"connection\"
+                | \"keep-alive\"
+                | \"proxy-connection\"
+                | \"proxy-authenticate\"
+                | \"proxy-authorization\"
+                | \"te\"
+                | \"trailer\"
+                | \"transfer-encoding\"
+                | \"upgrade\"
+                | \"content-length\"
+        ) || conn_headers.iter().any(|h| h == &lower);
+        if !hop {{
+            request = request.header(name, value);
+        }}
+    }}
+    match request.send().await {{
+        Ok(answer) => {{
+            let status = answer.status();
+            let conn_headers: Vec<String> = answer
+                .headers()
+                .get_all(header::CONNECTION)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect();
+            let mut response = Response::builder().status(status);
+            for (name, value) in answer.headers() {{
+                let hop = matches!(
+                    name.as_str(),
+                    \"connection\"
+                        | \"keep-alive\"
+                        | \"proxy-connection\"
+                        | \"proxy-authenticate\"
+                        | \"proxy-authorization\"
+                        | \"te\"
+                        | \"trailer\"
+                        | \"transfer-encoding\"
+                        | \"upgrade\"
+                ) || conn_headers.iter().any(|h| h == name.as_str());
+                if !hop {{
+                    response = response.header(name, value);
+                }}
+            }}
+            // The body is streamed through, so the journal notes the status the original
+            // announced: a body that breaks off later reaches the client under that status too.
+            journal_http(&method, &target, &sent, Some(status.as_u16())).await;
+            response
+                .body(Body::new(reqwest::Body::from(answer)))
+                .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+        }}
+        Err(e) => {{
+            journal_http(&method, &target, &sent, None).await;
+            (
+                StatusCode::BAD_GATEWAY,
+                format!(\"front door: the original did not answer: {{e}}\"),
+            )
+                .into_response()
+        }}
+    }}
+}}
+
+#[allow(dead_code)]
+mod journal {{
+{journal}}}
+{SHUTDOWN}",
+        words = words.join(", "),
+        log = app::FALLBACK_ENV,
+        journal = crate::front_door::JOURNAL_RS
+    )
+}
+
+/// Path parameters are read from the URI here rather than by axum's extractors, which answer a
+/// 400 of their own when an escape is not UTF-8: the unit gets every request, as the original does.
+const PATH_PARAMS: &str = concat!("\n", include_str!("path_params.rs"));
+
+fn method_fn(method: &Option<String>) -> String {
+    method
+        .as_deref()
+        .map_or("any".to_string(), str::to_ascii_lowercase)
+}
+
+/// `src/units/mod.rs`: wired routes in front of the original (front door), or alone (lifted).
+pub(crate) fn units_rs(state: &State, lifted: bool) -> String {
+    let mut handlers: Vec<(String, Route, String)> = Vec::new();
+    for unit in &state.units {
+        for text in &unit.routes {
+            if let Ok(route) = Route::parse(text) {
+                handlers.push((ident(&unit.name), route, unit.switch.clone()));
+            }
+        }
+    }
+    let header = if lifted {
+        "//! Written by `blood-anything app lift`: every route is answered in Blood.\n\n"
+    } else {
+        "//! Generated by `blood-anything app wire` from blood-anything.json; it is rewritten on every wire.\n\n"
+    };
+    let mut out = header.to_string();
+    if handlers.is_empty() && !lifted {
+        out += "use axum::Router;\n\nuse crate::original::{self, Original};\n\n\
+                pub fn router() -> Router<Original> {\n    Router::new().fallback(original::proxy)\n}\n";
+        return out;
+    }
+    let state_ty = if lifted { "" } else { "<Original>" };
+    let mut methods: Vec<String> = handlers
+        .iter()
+        .filter(|(_, r, _)| r.path != "*")
+        .map(|(_, r, _)| method_fn(&r.method))
+        .collect();
+    methods.sort();
+    methods.dedup();
+    let any_params = handlers.iter().any(|(_, r, _)| r.has_params());
+    out += "use std::collections::HashMap;\n\nuse axum::Router;\n";
+    out += &format!(
+        "use axum::extract::{{{}Request{}}};\n",
+        "",
+        if lifted { "" } else { ", State" }
+    );
+    out += "use axum::response::Response;\n";
+    if !methods.is_empty() {
+        out += &format!("use axum::routing::{{{}}};\n", methods.join(", "));
+    }
+    if !lifted {
+        out += "\nuse crate::original::{self, Original};\n";
+    }
+    out.push('\n');
+    let mut modules: Vec<&String> = handlers.iter().map(|(m, _, _)| m).collect();
+    modules.sort();
+    modules.dedup();
+    for module in modules {
+        out += &format!("mod {module};\n");
+    }
+    if !lifted {
+        out += &format!(
+            "\n/// `{KILL_SWITCH_PREFIX}<NAME>=original` sends that unit back to the original.\n\
+             fn sent_to_original(unit: &str) -> bool {{\n    \
+                 std::env::var(format!(\"{KILL_SWITCH_PREFIX}{{unit}}\")).is_ok_and(|v| v == \"original\")\n\
+             }}\n"
+        );
+    }
+    if any_params {
+        out += PATH_PARAMS;
+    }
+    let star = handlers.iter().position(|(_, r, _)| r.path == "*");
+    let fallback = match (star, lifted) {
+        (Some(_), _) => Some("fallback"),
+        (None, false) => Some("original::proxy"),
+        (None, true) => None,
+    };
+    let mut by_path: BTreeMap<&str, Vec<(usize, &Route)>> = BTreeMap::new();
+    for (i, (_, route, _)) in handlers.iter().enumerate() {
+        if route.path != "*" {
+            by_path
+                .entry(route.path.as_str())
+                .or_default()
+                .push((i, route));
+        }
+    }
+    out += &format!("\npub fn router() -> Router{state_ty} {{\n    Router::new()\n");
+    for (path, routes) in &by_path {
+        let mut chain: Vec<String> = routes
+            .iter()
+            .map(|(i, r)| format!("{}(route_{i})", method_fn(&r.method)))
+            .collect();
+        let any_method = routes.iter().any(|(_, r)| r.method.is_none());
+        let mut line = chain.remove(0);
+        for c in chain {
+            line += &format!(".{c}");
+        }
+        if !any_method && let Some(f) = fallback {
+            line += &format!(".fallback({f})");
+        }
+        out += &format!("        .route({path:?}, {line})\n");
+    }
+    if let Some(f) = fallback {
+        out += &format!("        .fallback({f})\n");
+    }
+    out += "}\n";
+    for (i, (module, route, switch)) in handlers.iter().enumerate() {
+        let name = if route.path == "*" {
+            "fallback".to_string()
+        } else {
+            format!("route_{i}")
+        };
+        let mut params = Vec::new();
+        if !lifted {
+            params.push("State(original): State<Original>".to_string());
+        }
+        params.push("req: Request".to_string());
+        out += &format!("\nasync fn {name}({}) -> Response {{\n", params.join(", "));
+        if !lifted {
+            let switch = switch.strip_prefix(KILL_SWITCH_PREFIX).unwrap_or(switch);
+            out += &format!(
+                "    if sent_to_original({switch:?}) {{\n        return original::proxy(State(original), req).await;\n    }}\n"
+            );
+        }
+        out += &format!(
+            "    {module}::handle({:?}, {}, req).await\n}}\n",
+            route.key(),
+            if route.has_params() {
+                format!("path_params({:?}, req.uri().path())", route.path)
+            } else {
+                "HashMap::new()".to_string()
+            }
+        );
+    }
+    out
+}
+
+pub(crate) fn glue_rs(crate_name: &str) -> String {
+    let krate = crate_name.replace('-', "_");
+    format!(
+        "//! Glue from the front door to `{crate_name}`: read the request, call `{krate}::port`,\n\
+         //! answer what the original answers (status, headers that matter, body).\n\n\
+         use std::collections::HashMap;\n\n\
+         use axum::extract::Request;\n\
+         use axum::response::Response;\n\n\
+         /// `route` is the route as wired (`GET /users/{{id}}`, or `*`), `params` its path parameters.\n\
+         pub async fn handle(route: &str, params: HashMap<String, String>, req: Request) -> Response {{\n    \
+             unimplemented!(\"glue for `{{route}}` {{params:?}} {{}}: call {krate}::port\", req.uri())\n\
+         }}\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front_door::{AppKind, WiredUnit};
+
+    fn state(routes: &[&str]) -> State {
+        State {
+            schema: String::new(),
+            name: "srv".into(),
+            commands: Vec::new(),
+            units: vec![WiredUnit {
+                name: "api".into(),
+                crate_name: "api-blood".into(),
+                path: "../api-blood".into(),
+                commands: Vec::new(),
+                routes: routes.iter().map(|r| r.to_string()).collect(),
+                switch: "BLOOD_ANYTHING_UNIT_API".into(),
+                unit: None,
+                shadow: None,
+                kept: Vec::new(),
+            }],
+            lifted: false,
+            kind: AppKind::Http,
+            routes: Vec::new(),
+            api: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_front_door_requires_a_reqwest_with_read_timeout() {
+        let run = ["python3".to_string(), "server.py".to_string()];
+        assert!(original_rs(&run, true, 60, None).contains(".read_timeout("));
+        let cargo: toml_edit::DocumentMut = cargo_toml("app", "app").parse().unwrap();
+        let wanted = cargo["dependencies"]["reqwest"]["version"]
+            .as_str()
+            .unwrap();
+        let parts: Vec<u64> = wanted.split('.').map(|p| p.parse().unwrap()).collect();
+        assert!(parts >= vec![0, 12, 4], "{wanted}");
+    }
+
+    #[test]
+    fn generated_servers_send_without_nagle_delays() {
+        for code in [main_rs(), lifted_main_rs()] {
+            assert!(code.contains("tcp.set_nodelay(true)"), "{code}");
+            assert!(code.contains("use axum::serve::ListenerExt;"), "{code}");
+        }
+        let versions = main_rs_versions();
+        assert!(!versions[2].contains("nodelay") && !versions[2].contains("ListenerExt"));
+    }
+
+    #[test]
+    fn shutdown_stops_the_original_after_a_bounded_drain() {
+        let code = main_rs();
+        assert!(code.contains(DRAINED_WAIT), "{code}");
+        assert!(!code.contains(WAIT), "{code}");
+        let code = code.split_once("original.stop();").unwrap().0;
+        assert!(code.contains("tokio::time::sleep"), "{code}");
+        let versions = main_rs_versions();
+        assert!(versions[1].contains(WAIT) && versions[1].contains("set_nodelay"));
+    }
+
+    #[test]
+    fn a_signal_while_the_original_starts_reaches_it_and_stops_the_start() {
+        let run = ["python3".to_string(), "server.py".to_string()];
+        let code = original_rs(&run, true, 60, None);
+        let handlers = code.find("signal(SignalKind::terminate())").unwrap();
+        let spawn = code.find("command.spawn()").unwrap();
+        assert!(handlers < spawn, "{code}");
+        assert!(code.contains("_ = terminate.recv() => \"-TERM\""), "{code}");
+        assert!(
+            code.contains("(signal == \"-INT\" || !STARTED.load("),
+            "a SIGTERM once the original serves must leave it to the drain: {code}"
+        );
+        let stopping = code.find("if STOPPING.load(").unwrap();
+        let exited = code.find("if let Some(status) = running.exited()").unwrap();
+        assert!(stopping < exited, "{code}");
+    }
+
+    #[test]
+    fn the_original_waits_for_the_saved_ready_request() {
+        let run = ["python3".to_string(), "server.py".to_string()];
+        let code = original_rs(&run, true, 60, Some("GET /health"));
+        assert!(
+            code.contains("const READY: Option<&str> = Some(\"GET /health\");"),
+            "{code}"
+        );
+        assert!(code.contains("resp.status().is_success()"), "{code}");
+        assert!(!code.contains("reqwest::Client::new()"), "{code}");
+        let plain = original_rs(&run, true, 60, None);
+        assert!(
+            plain.contains("const READY: Option<&str> = None;"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn proxied_responses_strip_connection_nominated_and_standard_hop_headers() {
+        let run = ["python3".to_string(), "server.py".to_string()];
+        let code = original_rs(&run, true, 60, None);
+        for wanted in [
+            ".headers()",
+            ".get_all(header::CONNECTION)",
+            ".flat_map(|s| s.split(','))",
+            ".map(|h| h.trim().to_ascii_lowercase())",
+            "\"keep-alive\"",
+            "\"proxy-connection\"",
+            "\"proxy-authenticate\"",
+            "\"proxy-authorization\"",
+            "\"te\"",
+            "\"trailer\"",
+            "\"transfer-encoding\"",
+            "\"upgrade\"",
+            "conn_headers.iter().any(|h| h == name.as_str())",
+            "if !hop",
+        ] {
+            assert!(code.contains(wanted), "{wanted} missing from\\n{code}");
+        }
+    }
+
+    #[test]
+    fn the_original_is_stopped_with_its_tree_on_every_exit_and_streams_through() {
+        let run = [
+            "sh".to_string(),
+            "-c".to_string(),
+            "node server.js".to_string(),
+        ];
+        let code = original_rs(&run, true, 60, None);
+        for wanted in [
+            "impl Drop for Running",
+            "process_group(&mut command, 0)",
+            "running.signal(signal)",
+            "for host in [\"127.0.0.1\", \"[::1]\"]",
+            "base: format!(\"http://{host}:{port}\")",
+            "TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))",
+            "if taken && attempt < 3",
+            ".read_timeout(Duration::from_secs(60))",
+            "Body::new(reqwest::Body::from(answer))",
+        ] {
+            assert!(code.contains(wanted), "{wanted} missing from\n{code}");
+        }
+        for gone in [".timeout(Duration::from_secs(60))", "answer.bytes()"] {
+            assert!(!code.contains(gone), "{gone} still in\n{code}");
+        }
+    }
+
+    #[test]
+    fn routes_parse_and_overlaps_are_refused() {
+        assert_eq!(
+            Route::parse("get /div/{a}/{b}").unwrap().key(),
+            "GET /div/{a}/{b}"
+        );
+        assert_eq!(Route::parse("/any").unwrap().method, None);
+        assert!(Route::parse("FETCH /x").is_err());
+        assert!(Route::parse("GET x").is_err());
+        assert!(Route::parse("GET /x?query=value").is_err());
+        assert!(Route::parse("GET /x#section").is_err());
+        assert!(Route::parse("/x#section").is_err());
+        let s = state(&["GET /hello", "*"]);
+        assert!(check_routes(&s, "other", &["POST /hello".into()]).is_ok());
+        assert!(check_routes(&s, "other", &["GET /hello".into()]).is_err());
+        assert!(check_routes(&s, "other", &["/hello".into()]).is_err());
+        assert!(check_routes(&s, "other", &["*".into()]).is_err());
+        assert!(check_routes(&s, "api", &["GET /hello".into()]).is_ok());
+    }
+
+    #[test]
+    fn parameters_are_read_after_a_static_prefix_and_escaped_braces_are_not_parameters() {
+        let params = |route: &str, path: &str| {
+            let mut found: Vec<(String, String)> = crate::path_params::path_params(route, path)
+                .into_iter()
+                .collect();
+            found.sort();
+            found
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(params("/users/{id}", "/users/42"), [pair("id", "42")]);
+        assert_eq!(params("/users/id{id}", "/users/id42"), [pair("id", "42")]);
+        assert_eq!(params("/users/{{id}}", "/users/{id}"), []);
+        assert_eq!(
+            params("/files/{*rest}", "/files/a/b%20c"),
+            [pair("rest", "a/b c")]
+        );
+        assert_eq!(
+            params("/asset_{*rest}", "/asset_x/y"),
+            [pair("rest", "x/y")]
+        );
+        assert_eq!(
+            params("/files/{*rest}.json", "/files/a/b.json"),
+            [pair("rest", "a/b")]
+        );
+    }
+
+    #[test]
+    fn a_parameter_named_differently_at_the_same_place_is_refused() {
+        let s = state(&["GET /users/{id}", "GET /files/{*rest}"]);
+        for clash in [
+            "GET /users/{name}",
+            "DELETE /users/{name}",
+            "GET /users/{*rest}",
+            "/files/{name}",
+        ] {
+            let err = check_routes(&s, "other", &[clash.into()]).unwrap_err();
+            assert!(err.to_string().contains("axum refuses"), "{clash}: {err}");
+        }
+        for fine in [
+            "DELETE /users/{id}",
+            "GET /users/me",
+            "GET /users/{id}/posts",
+            "GET /users/{name}/posts",
+            "GET /files/x/{*rest}",
+            "GET /users/{{id}}",
+            "GET /users/id{id}",
+        ] {
+            assert!(check_routes(&s, "other", &[fine.into()]).is_ok(), "{fine}");
+        }
+        assert!(
+            check_routes(&s, "api", &["GET /a/{x}".into(), "POST /a/{y}".into()]).is_err(),
+            "two routes of one wire"
+        );
+        let s = state(&["GET /cmd/{tool}/{sub}"]);
+        assert!(check_routes(&s, "other", &["GET /cmd/{xxx}/names".into()]).is_ok());
+        assert!(check_routes(&s, "other", &["GET /cmd/{xxx}/{sub}".into()]).is_err());
+        assert!(check_routes(&s, "other", &["GET /cmd/{xxx}/{*rest}".into()]).is_err());
+        let s = state(&["GET /asset_{*rest}"]);
+        assert!(check_routes(&s, "other", &["GET /asset_{id}/foo".into()]).is_err());
+    }
+
+    #[test]
+    fn units_route_with_kill_switches_and_fallback() {
+        let s = state(&["GET /div/{a}/{b}", "POST /div/{a}/{b}", "GET /hello", "*"]);
+        let code = units_rs(&s, false);
+        assert!(
+            code.contains(
+                ".route(\"/div/{a}/{b}\", get(route_0).post(route_1).fallback(fallback))"
+            ),
+            "{code}"
+        );
+        assert!(code.contains("if sent_to_original(\"API\")"), "{code}");
+        assert!(
+            code.contains("api::handle(\"*\", HashMap::new(), req).await"),
+            "{code}"
+        );
+        assert!(
+            code.contains("api::handle(\"GET /div/{a}/{b}\", path_params(\"/div/{a}/{b}\", req.uri().path()), req)"),
+            "{code}"
+        );
+        let lifted = units_rs(&s, true);
+        assert!(!lifted.contains("original"), "{lifted}");
+        assert!(lifted.contains("pub fn router() -> Router {"), "{lifted}");
+        let empty = units_rs(&state(&[]), false);
+        assert!(empty.contains("Router::new().fallback(original::proxy)"));
+        let no_star = units_rs(&state(&["GET /hello"]), true);
+        assert!(!no_star.contains(".fallback("), "{no_star}");
+    }
+}

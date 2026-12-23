@@ -1,0 +1,7 @@
+target/
+*.node
+pkg/
+.blood-anything/
+*.so
+*.pyd
+__pycache__/

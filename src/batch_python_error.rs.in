@@ -1,0 +1,100 @@
+/// Compare what the Python binding actually raised, regardless of whether
+/// the port supplied plain text or a structured payload. The scalar driver's
+/// argument extraction allowance cannot apply to a custom Rust index.
+fn python_error_matches(
+    actual: Option<&serde_json::Value>,
+    wanted: &str,
+    messages: bool,
+    sort_keys: bool,
+) -> bool {
+    use serde_json::Value;
+    let (Some(got), Ok(want)) = (actual, serde_json::from_str::<Value>(wanted)) else {
+        return false;
+    };
+    let same = |a: &Value, b: &Value| {
+        if sort_keys {
+            a == b
+        } else {
+            // Value equality ignores object key order even with preserve_order.
+            matches!(
+                (serde_json::to_vec(a), serde_json::to_vec(b)),
+                (Ok(a), Ok(b)) if a == b
+            )
+        }
+    };
+    if messages {
+        return same(got, &want);
+    }
+    fn kind(error: &Value) -> Option<&str> {
+        error["$error"]["type"]
+            .as_str()
+            .or_else(|| error.as_str()?.split_once(':').map(|(name, _)| name))
+    }
+    kind(got).is_some()
+        && kind(got) == kind(&want)
+        && same(&got["$error"]["args"], &want["$error"]["args"])
+}
+
+/// Keep one interpreter per test thread. A stale binding must fail setup
+/// before the index runs, even if it unexpectedly returns successful values.
+#[allow(dead_code)]
+fn prepare_python_replay() {
+    with_python_replay(|_, _| ());
+}
+
+#[allow(dead_code)]
+fn replay_python_error(err: &str) -> serde_json::Value {
+    use std::io::{BufRead, Write};
+    let error: Option<serde_json::Value> = with_python_replay(|child, reader| {
+        let line = serde_json::to_string(err).ok()?;
+        writeln!(child.stdin.as_mut()?, "{line}").ok()?;
+        let mut answer = String::new();
+        reader.read_line(&mut answer).ok()?;
+        serde_json::from_str(&answer).ok()
+    });
+    error.expect("Python batch error replay failed during comparison")
+}
+
+fn with_python_replay<T>(
+    action: impl FnOnce(
+        &mut std::process::Child,
+        &mut std::io::BufReader<std::process::ChildStdout>,
+    ) -> T,
+) -> T {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, ChildStdout, Command, Stdio};
+    struct Driver(Child, BufReader<ChildStdout>);
+    impl Driver {
+        fn open() -> Option<Self> {
+            let mut child = Command::new(std::env::var_os("BLOOD_ANYTHING_BATCH_PYTHON")?)
+                .arg(std::env::var_os("BLOOD_ANYTHING_BATCH_DRIVER")?)
+                .arg("batch-errors")
+                .env("PYTHONHASHSEED", "0")
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .ok()?;
+            let reader = BufReader::new(child.stdout.take()?);
+            let mut driver = Driver(child, reader);
+            let mut line = String::new();
+            driver.1.read_line(&mut line).ok()?;
+            (line.trim_end() == "ready").then_some(driver)
+        }
+    }
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            self.0.stdin.take();
+            let _ = self.0.wait();
+        }
+    }
+    thread_local! {
+        static DRIVER: std::cell::RefCell<Option<Driver>> = std::cell::RefCell::new(Driver::open());
+    }
+    DRIVER.with_borrow_mut(|driver| {
+        let Driver(child, reader) = driver.as_mut().expect(
+            "Python batch error replay unavailable. Run blood-anything refresh and rebuild with blood-anything build."
+        );
+        action(child, reader)
+    })
+}

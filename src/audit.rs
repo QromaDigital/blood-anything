@@ -1,0 +1,1021 @@
+//! The audit log: what runs in production, and every change to it.
+//!
+//! One JSON line per change in `<repo>/blood/audit.jsonl`, next to the port rules and the map.
+//! `enable`, `disable`, `app wire`, `app lift` and `go` (when it switches a unit on) append an
+//! entry, and so does every `gate`, passed or failed. The file is only ever appended to: nothing
+//! blood-anything does rewrites or trims it. An entry holds the time in UTC, the command, the unit
+//! and crate, what changed, the blood-anything version and the repository's git commit; never a
+//! user name, an email or an absolute path, so it can be committed with the port.
+
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::bridge::Manifest;
+use crate::enable::Switched;
+use crate::front_door::WireOutcome;
+use crate::gate::{GateOutcome, HeldOutCounts};
+use crate::lift::LiftOutcome;
+use crate::walk::Canonical;
+
+pub const FILE: &str = "blood/audit.jsonl";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    /// UTC, to the second: `2026-11-28T10:15:03Z`.
+    pub time: String,
+    /// The blood-anything command that made the change: `enable`, `disable`, `gate`, `app wire`,
+    /// `app lift` or `go`.
+    pub command: String,
+    /// `on`, `off`, `gate`, `wire` or `lift`.
+    pub change: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(rename = "crate", default, skip_serializing_if = "Option::is_none")]
+    pub crate_name: Option<String>,
+    /// The crate folder, relative to the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crate_dir: Option<String>,
+    /// `on`: the functions that run in Blood now. `off`: the ones back in the original.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
+    /// Source files the switch edited, relative to the repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Switched on with `--force`: the recorded cases were not checked first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
+    /// `only` or `partial` when `enable` switched on a subset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// Wired with `--skip-gate`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_gate: bool,
+    /// Recorded cases matched: the last diff (`on`), gate's behavior check (`gate`), or the
+    /// replay (`wire`, `lift`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cases: Option<Count>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateResult>,
+    /// `wire`: the commands or routes the unit answers now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// `lift`: the unit crates that became plain libraries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_out: Option<HeldOutCounts>,
+    /// What the verdict leaned on besides its checks: a loosened comparison, an `--accept-*` flag,
+    /// the `// recorded-literal:` and `// INFALLIBLE:` marks, a legacy recording, a forced switch
+    /// with the checks it skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Count {
+    pub matched: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GateResult {
+    pub passed: bool,
+    pub checks_passed: usize,
+    pub checks: usize,
+    /// The names of the checks that failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Log {
+    pub file: PathBuf,
+    /// Oldest first, as appended.
+    pub entries: Vec<Entry>,
+    /// Lines that are not an entry (a torn write, a hand edit, bytes that are not UTF-8); skipped.
+    pub unreadable: usize,
+}
+
+/// The repository's log; empty, and nothing written, when it has none. A crate folder made by
+/// `bridge` reads its original's repository.
+pub fn read(root: &Path) -> Result<Log> {
+    if !root.exists() {
+        bail!("no folder {}", root.display());
+    }
+    let repo = crate::rules::repo_of(root);
+    let repo = repo.canonical().unwrap_or(repo);
+    let file = repo.join(FILE);
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    let mut entries = Vec::new();
+    let mut unreadable = 0;
+    // A line is read on its own: a write cut short inside a character leaves bytes that are not
+    // UTF-8, and that line is a torn entry like any other, not a log that cannot be read.
+    for line in bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&bytes)
+        .split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+    {
+        match std::str::from_utf8(line) {
+            Ok(line) if line.trim().is_empty() => {}
+            Ok(line) => match serde_json::from_str(line) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => unreadable += 1,
+            },
+            Err(_) => unreadable += 1,
+        }
+    }
+    Ok(Log {
+        file,
+        entries,
+        unreadable,
+    })
+}
+
+/// Appends one line. A file whose last line was torn gets a newline first, so the new entry
+/// stays readable; nothing already in the file changes. The file is locked from that check to the
+/// write, so another process's line cannot come between them.
+pub fn append(repo: &Path, entry: &Entry) -> Result<()> {
+    let path = repo.join(FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    file.write_all(line.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Stamps the entry with the time, the version and the commit, and appends it. The change it
+/// records has already happened, so a log that cannot be written is a warning, not an error.
+fn record(repo: &Path, mut entry: Entry) -> bool {
+    let repo = repo.canonical().unwrap_or_else(|_| repo.to_path_buf());
+    entry.time = utc(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()));
+    entry.version = env!("CARGO_PKG_VERSION").to_string();
+    entry.commit = commit(&repo);
+    if entry.commit.is_some()
+        && let Some(crate_dir) = &entry.crate_dir
+    {
+        let paths: Vec<&str> = std::iter::once(crate_dir.as_str())
+            .chain(entry.unit.as_deref())
+            .filter(|p| repo.join(p).exists())
+            .collect();
+        entry.dirty = (!paths.is_empty()).then(|| dirty(&repo, &paths)).flatten();
+    }
+    let appended = append(&repo, &entry);
+    if let Err(e) = &appended {
+        eprintln!("warning: the audit log was not written: {e:#}");
+    }
+    appended.is_ok()
+}
+
+pub(crate) fn commit(repo: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let hash = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (hash.len() >= 40 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+}
+
+fn dirty(repo: &Path, paths: &[&str]) -> Option<bool> {
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(repo)
+        .args(["status", "--porcelain", "--untracked-files=normal", "--"])
+        .args(paths)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(!out.stdout.is_empty())
+}
+
+/// `secs` since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(crate) fn utc(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+/// `path` relative to the repository, with `/` on every OS; `../` where it is outside.
+fn relative(repo: &Path, path: &Path) -> String {
+    let path = path.canonical().unwrap_or_else(|_| path.to_path_buf());
+    match path.strip_prefix(repo) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => crate::shadow::relative(repo, &path),
+    }
+}
+
+/// The repository, unit, crate and crate folder of a crate made by `bridge`.
+fn unit_entry(crate_dir: &Path) -> Option<(PathBuf, Entry)> {
+    let crate_dir = crate_dir.canonical().ok()?;
+    let manifest = Manifest::load(&crate_dir).ok()?;
+    let repo = manifest.root.canonical().unwrap_or(manifest.root);
+    let entry = Entry {
+        unit: Some(manifest.unit),
+        crate_name: Some(manifest.crate_name),
+        crate_dir: Some(relative(&repo, &crate_dir)),
+        ..Entry::default()
+    };
+    Some((repo, entry))
+}
+
+/// `enable` or `disable` switched a unit. `selection` is `only` or `partial` for a subset.
+pub fn switched(
+    crate_dir: &Path,
+    command: &str,
+    switched: &Switched,
+    selection: Option<&str>,
+    forced: bool,
+    notes: &[String],
+) {
+    let Some((repo, base)) = unit_entry(crate_dir) else {
+        return;
+    };
+    let entry = Entry {
+        notes: notes.to_vec(),
+        command: command.into(),
+        change: if switched.on { "on" } else { "off" }.into(),
+        functions: if switched.on || !switched.files.is_empty() {
+            switched.functions.clone()
+        } else {
+            Vec::new()
+        },
+        files: switched.files.iter().map(|f| relative(&repo, f)).collect(),
+        forced,
+        selection: selection.map(Into::into),
+        cases: switched
+            .on
+            .then(|| crate::recording::last_diff(crate_dir))
+            .flatten()
+            .map(|(matched, total)| Count { matched, total }),
+        port: Some(crate::state::port_version(crate_dir)),
+        ..base
+    };
+    record(&repo, entry);
+}
+
+/// A `gate` run, wherever it ran from (`gate`, `go`, `app wire`).
+pub fn gate(crate_dir: &Path, outcome: &GateOutcome) {
+    let Some((repo, base)) = unit_entry(crate_dir) else {
+        return;
+    };
+    let mut notes = outcome.notes.clone();
+    if !outcome.comparison.is_exact() {
+        notes.push(outcome.comparison.line());
+    }
+    let entry = Entry {
+        notes,
+        command: "gate".into(),
+        change: "gate".into(),
+        cases: outcome
+            .cases
+            .map(|(matched, total)| Count { matched, total }),
+        gate: Some(GateResult {
+            passed: outcome.passed,
+            checks_passed: outcome.checks.iter().filter(|c| c.passed).count(),
+            checks: outcome.checks.len(),
+            failed: outcome
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name.to_string())
+                .collect(),
+            not_run: outcome
+                .checks
+                .iter()
+                .filter(|c| c.outcome().skipped())
+                .map(|c| c.name.to_string())
+                .collect(),
+        }),
+        port: Some(outcome.stamp.port.clone()).filter(|p| !p.is_empty()),
+        inputs: outcome.gate_input_id.clone(),
+        replay: outcome.replay_id.clone(),
+        held_out: outcome.held_out.clone(),
+        ..base
+    };
+    record(&repo, entry);
+}
+
+/// `app wire` routed commands, routes or a library's API to a unit.
+pub fn wired(repo: &Path, outcome: &WireOutcome, skipped_gate: bool) {
+    let repo = repo.canonical().unwrap_or_else(|_| repo.to_path_buf());
+    let base = unit_entry(&outcome.crate_dir).map_or_else(Entry::default, |(_, e)| e);
+    let routes = if outcome.shadow.is_some() {
+        vec!["the public API".to_string()]
+    } else if outcome.routes.is_empty() {
+        outcome.commands.clone()
+    } else {
+        outcome.routes.clone()
+    };
+    let entry = Entry {
+        command: "app wire".into(),
+        change: "wire".into(),
+        unit: base.unit.or_else(|| Some(outcome.unit.clone())),
+        crate_dir: Some(relative(&repo, &outcome.crate_dir)),
+        skipped_gate,
+        routes,
+        cases: outcome.replay.as_ref().map(|r| Count {
+            matched: r.passed,
+            total: r.total,
+        }),
+        ..base
+    };
+    record(&repo, entry);
+}
+
+/// `app lift` made `blood/app` pure Blood. A refused lift changed nothing and is not logged.
+/// Whether the lift was logged.
+pub fn lifted(repo: &Path, outcome: &LiftOutcome) -> bool {
+    if !outcome.lifted {
+        return false;
+    }
+    let entry = Entry {
+        command: "app lift".into(),
+        change: "lift".into(),
+        units: outcome.units.clone(),
+        cases: outcome.replay.as_ref().map(|r| Count {
+            matched: r.passed,
+            total: r.total,
+        }),
+        ..Entry::default()
+    };
+    record(repo, entry)
+}
+
+fn count(c: Option<Count>) -> String {
+    c.map_or_else(String::new, |c| format!("{}/{}", c.matched, c.total))
+}
+
+/// `12/14 checks`, or `1/1 check`: the word is the one `report::count` gives the total, so a
+/// count of one is never written `1 checks`. Only the number in front of it changes.
+fn ratio(matched: usize, total: usize, word: &str) -> String {
+    let counted = crate::report::count(total, word);
+    match counted.split_once(' ') {
+        Some((_, noun)) => format!("{matched}/{total} {noun}"),
+        None => format!("{matched}/{total} {word}"),
+    }
+}
+
+/// One line on what the entry changed, for `log` and the map.
+pub fn summary(e: &Entry) -> String {
+    let mut out = match e.change.as_str() {
+        // No file was written: the unit was on already, as `off` says for one that was not on.
+        "on" if e.files.is_empty() => "switched on (it was already on)".to_string(),
+        "on" => {
+            let mut s = "switched on".to_string();
+            if let Some(selection) = &e.selection {
+                s.push_str(&format!(" (--{selection})"));
+            }
+            if e.forced {
+                s.push_str(", FORCED");
+                s.push_str(&match e.cases {
+                    Some(c) => format!(", last diff {}", count(Some(c))),
+                    None => ", never diffed".to_string(),
+                });
+            } else if let Some(c) = e.cases {
+                let verb = if c.total == 1 { "matches" } else { "match" };
+                s.push_str(&format!(", {} {verb}", ratio(c.matched, c.total, "case")));
+            }
+            s
+        }
+        "off" if e.files.is_empty() && !e.notes.is_empty() => {
+            "disable incomplete (no files changed)".to_string()
+        }
+        "off" if !e.notes.is_empty() => "disable changed files (see warnings)".to_string(),
+        "off" if e.files.is_empty() => "switched off (it was not on)".to_string(),
+        "off" => "switched off".to_string(),
+        "gate" => match &e.gate {
+            Some(g) if g.passed => {
+                format!("gate passed, {}", ratio(g.checks_passed, g.checks, "check"))
+            }
+            Some(g) => format!(
+                "gate FAILED ({}), {}",
+                g.failed.join(", "),
+                ratio(g.checks_passed, g.checks, "check")
+            ),
+            None => "gate".to_string(),
+        },
+        "wire" => {
+            let mut s = format!("wired to {}", e.routes.join(", "));
+            if e.skipped_gate {
+                s.push_str(", gate SKIPPED");
+            }
+            s
+        }
+        "lift" => format!(
+            "lifted to pure Blood ({})",
+            crate::report::count(e.units.len(), "unit")
+        ),
+        other => other.to_string(),
+    };
+    match e.change.as_str() {
+        "gate" => {
+            if let Some(c) = e.cases {
+                out.push_str(&format!(", {}", ratio(c.matched, c.total, "case")));
+            }
+            if let Some(g) = e.gate.as_ref().filter(|g| !g.not_run.is_empty()) {
+                out.push_str(&format!(", not run: {}", g.not_run.join(", ")));
+            }
+        }
+        "wire" | "lift" if e.cases.is_some() => {
+            out.push_str(&format!(", replay {}", count(e.cases)));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `log`'s text: a line per entry, then what it switched and where it ran.
+pub fn text(log: &Log) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if log.entries.is_empty() {
+        if log.unreadable == 0 {
+            let _ = writeln!(out, "No changes logged yet in {}.", log.file.display());
+        } else {
+            let _ = writeln!(
+                out,
+                "No entry in {} could be read: {} {} {} skipped.",
+                log.file.display(),
+                log.unreadable,
+                if log.unreadable == 1 { "line" } else { "lines" },
+                if log.unreadable == 1 { "was" } else { "were" }
+            );
+        }
+        return out;
+    }
+    for e in &log.entries {
+        let _ = writeln!(
+            out,
+            "{}  {}  {}  {}",
+            e.time,
+            e.command,
+            e.crate_dir.as_deref().unwrap_or("blood/app"),
+            summary(e)
+        );
+        if !e.functions.is_empty() {
+            let label = if e.change == "off" {
+                "back in the original"
+            } else {
+                "in Blood"
+            };
+            let _ = writeln!(out, "    {label}: {}", e.functions.join(", "));
+        }
+        if !e.units.is_empty() {
+            let _ = writeln!(out, "    units: {}", e.units.join(", "));
+        }
+        for note in &e.notes {
+            let _ = writeln!(out, "    note: {note}");
+        }
+        let _ = writeln!(
+            out,
+            "    blood-anything {}{}{}",
+            e.version,
+            e.commit.as_deref().map_or_else(String::new, |c| format!(
+                ", commit {}{}",
+                c.chars().take(12).collect::<String>(),
+                if e.dirty == Some(true) {
+                    " with changes it does not hold"
+                } else {
+                    ""
+                }
+            )),
+            e.port
+                .as_deref()
+                .map_or_else(String::new, |p| format!(", port {p}"))
+        );
+    }
+    if log.unreadable > 0 {
+        let _ = writeln!(
+            out,
+            "{} {} in {} could not be read and {} skipped.",
+            log.unreadable,
+            if log.unreadable == 1 { "line" } else { "lines" },
+            log.file.display(),
+            if log.unreadable == 1 { "was" } else { "were" }
+        );
+    }
+    out
+}
+
+/// The last switch of a port (`enable`, `disable`, `app wire`, `app lift`, `go`), for the map.
+/// Gate results stay in the log: a failed gate does not switch anything off.
+pub fn last_switch<'a>(
+    entries: &'a [Entry],
+    crate_dir: &str,
+    crate_name: &str,
+) -> Option<&'a Entry> {
+    entries.iter().rev().find(|e| {
+        e.change != "gate"
+            && (e.crate_dir.as_deref() == Some(crate_dir)
+                || e.units.iter().any(|u| u == crate_name))
+    })
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LoggedGate {
+    pub source: &'static str,
+    pub passed: bool,
+    pub failed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<Count>,
+    pub at: String,
+    pub port: String,
+    pub version: String,
+}
+
+impl LoggedGate {
+    pub fn day(&self) -> &str {
+        let day = self.at.get(..10).unwrap_or_default();
+        let shaped = day.len() == 10
+            && day.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+        if shaped { day } else { "an unknown date" }
+    }
+
+    pub fn word(&self) -> &'static str {
+        if self.passed { "passed" } else { "failed" }
+    }
+
+    pub fn sentence(&self, port: &str) -> String {
+        format!(
+            "The audit log says the gate {} on {} for {} version of the port. That was not \
+             checked on this machine.",
+            self.word(),
+            self.day(),
+            if self.port == port {
+                "this"
+            } else {
+                "an earlier"
+            }
+        )
+    }
+}
+
+pub fn last_gate(entries: &[Entry], crate_dir: &str) -> Option<LoggedGate> {
+    let (entry, gate) = entries
+        .iter()
+        .filter(|e| e.crate_dir.as_deref() == Some(crate_dir))
+        .filter_map(|e| Some((e, e.gate.as_ref().filter(|_| e.change == "gate")?)))
+        .max_by(|(a, _), (b, _)| a.time.cmp(&b.time))?;
+    Some(LoggedGate {
+        source: FILE,
+        passed: gate.passed && gate.failed.is_empty(),
+        failed: gate.failed.clone(),
+        not_run: gate.not_run.clone(),
+        behavior: entry.cases,
+        at: entry.time.clone(),
+        port: entry.port.clone().unwrap_or_default(),
+        version: entry.version.clone(),
+    })
+}
+
+pub fn last_gate_elsewhere(crate_dir: &Path, root: &Path, port: &str) -> Option<LoggedGate> {
+    let repo = root.canonical().ok()?;
+    let entries = read(&repo).ok()?.entries;
+    last_gate(&entries, &relative(&repo, crate_dir)).filter(|g| says_more(g, crate_dir, port))
+}
+
+pub(crate) fn says_more(logged: &LoggedGate, crate_dir: &Path, port: &str) -> bool {
+    crate::state::load::<serde_json::Value>(crate_dir, crate::state::LAST_GATE)
+        .is_none_or(|here| here["port"] != port && logged.port == port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_is_iso_8601_to_the_second() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(utc(4_107_542_399), "2100-02-28T23:59:59Z");
+    }
+
+    #[test]
+    fn a_torn_line_is_closed_before_the_next_entry_and_read_skips_it() {
+        let dir = crate::app::temp_dir("audit-torn").unwrap();
+        let entry = Entry {
+            command: "gate".into(),
+            change: "gate".into(),
+            version: "1.0.0".into(),
+            ..Entry::default()
+        };
+        append(&dir, &entry).unwrap();
+        let mut text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        text.push_str("{\"time\":");
+        std::fs::write(dir.join(FILE), &text).unwrap();
+        append(&dir, &entry).unwrap();
+        let after = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(after.starts_with(&text), "{after}");
+        let log = read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(log.entries, [entry.clone(), entry]);
+        assert_eq!(log.unreadable, 1);
+    }
+
+    #[test]
+    fn a_line_cut_inside_a_character_is_one_unreadable_line_not_a_dead_log() {
+        let dir = crate::app::temp_dir("audit-not-utf8").unwrap();
+        let entry = Entry {
+            command: "gate".into(),
+            change: "gate".into(),
+            version: "1.0.0".into(),
+            ..Entry::default()
+        };
+        append(&dir, &entry).unwrap();
+        let path = dir.join(FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // What a write cut short by a crash leaves: the last line stops inside `é` (`\xc3\xa9`).
+        bytes.extend_from_slice(
+            "{\"time\":\"2026-12-06T10:00:01Z\",\"command\":\"enable\",\"change\":\"on\",\"crate_dir\":\"blood/caf"
+                .as_bytes(),
+        );
+        bytes.push(0xc3);
+        std::fs::write(&path, &bytes).unwrap();
+        let log = read(&dir).unwrap();
+        // The writer still closes the cut line, and the entry after it reads back.
+        append(&dir, &entry).unwrap();
+        let after = read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(log.entries.len(), 1, "the entry before the cut is read");
+        assert_eq!(log.entries[0], entry, "the entry before the cut is read");
+        assert_eq!(log.unreadable, 1, "the cut line is counted, not fatal");
+        assert_eq!(
+            after.entries,
+            [entry.clone(), entry],
+            "the entry appended after the cut reads back"
+        );
+        assert_eq!(after.unreadable, 1, "the cut line stays one line");
+    }
+
+    #[test]
+    fn an_audit_log_with_a_utf8_bom_keeps_its_first_entry() {
+        let dir = crate::app::temp_dir("audit-bom").unwrap();
+        let entry = Entry {
+            command: "gate".into(),
+            change: "gate".into(),
+            version: "1.0.0".into(),
+            ..Entry::default()
+        };
+        append(&dir, &entry).unwrap();
+        let path = dir.join(FILE);
+        let mut with_bom = b"\xef\xbb\xbf".to_vec();
+        with_bom.extend(std::fs::read(&path).unwrap());
+        std::fs::write(path, with_bom).unwrap();
+
+        let log = read(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(log.entries, [entry]);
+        assert_eq!(log.unreadable, 0);
+    }
+
+    #[test]
+    fn a_commit_that_is_not_ascii_is_shown_without_a_panic() {
+        let log = Log {
+            file: PathBuf::from(FILE),
+            entries: vec![Entry {
+                change: "gate".into(),
+                commit: Some("aaaaaaaaaaa\u{20ac}bbb".into()),
+                ..Entry::default()
+            }],
+            unreadable: 0,
+        };
+        assert!(
+            text(&log).contains("commit aaaaaaaaaaa\u{20ac}\n"),
+            "{}",
+            text(&log)
+        );
+    }
+
+    #[test]
+    fn an_entry_waits_for_a_writer_holding_the_log() {
+        let dir = crate::app::temp_dir("audit-held").unwrap();
+        let entry = Entry {
+            command: "gate".into(),
+            change: "gate".into(),
+            version: "1.0.0".into(),
+            ..Entry::default()
+        };
+        append(&dir, &entry).unwrap();
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(dir.join(FILE))
+            .unwrap();
+        held.lock().unwrap();
+        held.write_all(b"{\"time\":\"\",\"command\":\"gate\",")
+            .unwrap();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other = {
+            let (dir, entry, started) = (dir.clone(), entry.clone(), started.clone());
+            std::thread::spawn(move || {
+                started.wait();
+                append(&dir, &entry).unwrap();
+            })
+        };
+        started.wait();
+        for _ in 0..10_000 {
+            std::thread::yield_now();
+        }
+        held.write_all(b"\"change\":\"gate\",\"version\":\"1.0.0\"}\n")
+            .unwrap();
+        held.unlock().unwrap();
+        other.join().unwrap();
+        let log = read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(log.unreadable, 0);
+        assert_eq!(log.entries, [entry.clone(), entry.clone(), entry]);
+    }
+
+    #[test]
+    fn gate_entries_name_the_failed_checks_and_count_cases() {
+        let failed = Entry {
+            change: "gate".into(),
+            cases: Some(Count {
+                matched: 880,
+                total: 900,
+            }),
+            gate: Some(GateResult {
+                passed: false,
+                checks_passed: 12,
+                checks: 14,
+                failed: vec!["behavior".into(), "literals".into()],
+                ..GateResult::default()
+            }),
+            ..Entry::default()
+        };
+        assert_eq!(
+            summary(&failed),
+            "gate FAILED (behavior, literals), 12/14 checks, 880/900 cases"
+        );
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(
+            json["gate"]["failed"],
+            serde_json::json!(["behavior", "literals"])
+        );
+        assert_eq!(
+            json["cases"],
+            serde_json::json!({ "matched": 880, "total": 900 })
+        );
+        assert!(json.get("forced").is_none());
+    }
+
+    #[test]
+    fn a_count_of_one_reads_check_and_case_in_the_singular() {
+        let cases = Some(Count {
+            matched: 1,
+            total: 1,
+        });
+        let passed = Entry {
+            time: "2026-01-01T00:00:00Z".into(),
+            command: "gate".into(),
+            change: "gate".into(),
+            cases,
+            gate: Some(GateResult {
+                passed: true,
+                checks_passed: 1,
+                checks: 1,
+                failed: Vec::new(),
+                ..GateResult::default()
+            }),
+            ..Entry::default()
+        };
+        assert_eq!(summary(&passed), "gate passed, 1/1 check, 1/1 case");
+        // What `log` prints for it, in full.
+        let log = Log {
+            file: PathBuf::from(FILE),
+            entries: vec![passed.clone()],
+            unreadable: 0,
+        };
+        assert_eq!(
+            text(&log).lines().next().unwrap(),
+            "2026-01-01T00:00:00Z  gate  blood/app  gate passed, 1/1 check, 1/1 case"
+        );
+
+        let failed = Entry {
+            gate: Some(GateResult {
+                passed: false,
+                checks_passed: 0,
+                checks: 1,
+                failed: vec!["behavior".into()],
+                ..GateResult::default()
+            }),
+            ..passed.clone()
+        };
+        assert_eq!(
+            summary(&failed),
+            "gate FAILED (behavior), 0/1 check, 1/1 case"
+        );
+
+        // The verb agrees with the cases too: one matches, two match.
+        let on = Entry {
+            change: "on".into(),
+            files: vec!["a.py".into()],
+            cases,
+            ..Entry::default()
+        };
+        assert_eq!(summary(&on), "switched on, 1/1 case matches");
+        let some = Entry {
+            cases: Some(Count {
+                matched: 1,
+                total: 2,
+            }),
+            ..on.clone()
+        };
+        assert_eq!(summary(&some), "switched on, 1/2 cases match");
+    }
+
+    #[test]
+    fn disable_with_missing_exports_does_not_claim_an_already_disabled_unit() {
+        let mut entry = Entry {
+            change: "off".into(),
+            notes: vec!["export file is missing".into()],
+            ..Entry::default()
+        };
+        assert_eq!(summary(&entry), "disable incomplete (no files changed)");
+        entry.files.push("kept.py".into());
+        assert!(summary(&entry).starts_with("disable changed files"));
+        entry.notes.clear();
+        assert_eq!(summary(&entry), "switched off");
+    }
+
+    #[test]
+    fn a_forced_switch_says_so_and_the_map_skips_gates() {
+        let on = Entry {
+            change: "on".into(),
+            crate_dir: Some("blood/a-blood".into()),
+            // A switch that wrote nothing is "already on"; this one wrote the unit's file.
+            files: vec!["a.py".into()],
+            forced: true,
+            cases: Some(Count {
+                matched: 7,
+                total: 10,
+            }),
+            ..Entry::default()
+        };
+        assert_eq!(summary(&on), "switched on, FORCED, last diff 7/10");
+        let again = Entry {
+            files: Vec::new(),
+            ..on.clone()
+        };
+        assert_eq!(summary(&again), "switched on (it was already on)");
+        let gate = Entry {
+            change: "gate".into(),
+            crate_dir: Some("blood/a-blood".into()),
+            ..Entry::default()
+        };
+        let lift = Entry {
+            change: "lift".into(),
+            units: vec!["b-blood".into()],
+            ..Entry::default()
+        };
+        let entries = [on.clone(), gate, lift.clone()];
+        assert_eq!(last_switch(&entries, "blood/a-blood", "a-blood"), Some(&on));
+        assert_eq!(
+            last_switch(&entries, "blood/b-blood", "b-blood"),
+            Some(&lift)
+        );
+        assert_eq!(last_switch(&entries, "blood/c-blood", "c-blood"), None);
+    }
+
+    #[test]
+    fn lift_summary_uses_singular_for_one_unit() {
+        let one = Entry {
+            change: "lift".into(),
+            units: vec!["src/a.ts".into()],
+            cases: Some(Count {
+                matched: 1,
+                total: 1,
+            }),
+            ..Entry::default()
+        };
+        assert_eq!(summary(&one), "lifted to pure Blood (1 unit), replay 1/1");
+        let two = Entry {
+            change: "lift".into(),
+            units: vec!["src/a.ts".into(), "src/b.ts".into()],
+            ..Entry::default()
+        };
+        assert_eq!(summary(&two), "lifted to pure Blood (2 units)");
+    }
+
+    #[test]
+    fn text_distinguishes_empty_log_from_only_unreadable_lines() {
+        let empty = Log {
+            file: PathBuf::from(FILE),
+            entries: Vec::new(),
+            unreadable: 0,
+        };
+        assert_eq!(
+            text(&empty),
+            "No changes logged yet in blood/audit.jsonl.\n"
+        );
+
+        let one_bad = Log {
+            file: PathBuf::from(FILE),
+            entries: Vec::new(),
+            unreadable: 1,
+        };
+        let one_out = text(&one_bad);
+        assert!(!one_out.contains("No changes logged yet"), "{one_out}");
+        assert_eq!(
+            one_out,
+            "No entry in blood/audit.jsonl could be read: 1 line was skipped.\n"
+        );
+
+        let two_bad = Log {
+            file: PathBuf::from(FILE),
+            entries: Vec::new(),
+            unreadable: 2,
+        };
+        assert_eq!(
+            text(&two_bad),
+            "No entry in blood/audit.jsonl could be read: 2 lines were skipped.\n"
+        );
+
+        let mixed = Log {
+            file: PathBuf::from(FILE),
+            entries: vec![Entry {
+                time: "2026-01-01T00:00:00Z".into(),
+                command: "gate".into(),
+                change: "gate".into(),
+                version: "1.0.0".into(),
+                ..Entry::default()
+            }],
+            unreadable: 1,
+        };
+        let mixed_out = text(&mixed);
+        assert!(
+            mixed_out.ends_with("1 line in blood/audit.jsonl could not be read and was skipped.\n"),
+            "{mixed_out}"
+        );
+    }
+}

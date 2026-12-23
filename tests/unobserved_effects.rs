@@ -1,0 +1,1013 @@
+//! `record` compares return values only, so an export that changes its argument in place,
+//! prints, or returns nothing is "matched" by a port that does nothing. Every language keeps
+//! such an export in the original, with the reason, and bridges its pure neighbour.
+
+use std::path::Path;
+
+use blood_anything::bridge;
+use blood_anything::lang::Lang;
+
+/// Bridges `file` and returns the bridged export names and `name: reason` of those kept.
+fn bridge_one(lang: Lang, file: &str, source: &str) -> (Vec<String>, Vec<String>) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "blood-anything-effects-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(file), source).unwrap();
+    let out = root.join("port");
+    let outcome = bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: file,
+        kind: None,
+        out: Some(out.clone()),
+        name: Some("sample-blood".into()),
+        // `--force` does not bring such an export back: it only bridges a unit the plan refuses.
+        force: true,
+        keep: Vec::new(),
+        lang: Some(lang),
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let manifest = bridge::Manifest::load(Path::new(&out)).unwrap();
+    let kept = manifest
+        .js_only
+        .into_iter()
+        .map(|j| format!("{}: {}", j.name, j.reason))
+        .collect();
+    let _ = std::fs::remove_dir_all(&root);
+    (outcome.exports, kept)
+}
+
+fn assert_split(lang: Lang, file: &str, source: &str, pure: &str, kept: &[(&str, &str)]) {
+    let (exports, reasons) = bridge_one(lang, file, source);
+    // A class that can be bridged is listed as `class Name`; the functions are what is judged here.
+    let exports: Vec<String> = exports
+        .into_iter()
+        .filter(|e| !e.starts_with("class "))
+        .collect();
+    assert_eq!(
+        exports,
+        [pure],
+        "{file}: bridged {exports:?}, kept {reasons:?}"
+    );
+    for (name, why) in kept {
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with(&format!("{name}: ")) && r.contains(why)),
+            "{file}: `{name}` should be kept for `{why}`; kept {reasons:?}"
+        );
+    }
+}
+
+#[test]
+fn python_keeps_module_class_parameters_and_bridges_json_parameters() {
+    let (exports, kept) = bridge_one(
+        Lang::Python,
+        "values.py",
+        "from enum import Enum\n\n\
+         class Color(Enum):\n    RED = 'red'\n\n\
+         class User:\n    pass\n\n\
+         def enum_label(color: Color) -> str:\n    return color.value\n\n\
+         def class_label(user: User) -> str:\n    return str(user)\n\n\
+         def json_values(count: int, name: str, items: list[int], labels: dict[str, str]) -> str:\n    return name\n",
+    );
+    let functions: Vec<_> = exports
+        .into_iter()
+        .filter(|export| !export.starts_with("class "))
+        .collect();
+    assert_eq!(functions, ["json_values"], "kept {kept:?}");
+    for (name, class) in [("enum_label", "Color"), ("class_label", "User")] {
+        assert!(
+            kept.iter().any(|reason| {
+                reason.starts_with(&format!("{name}: "))
+                    && reason.contains(&format!(
+                        "takes an instance of `{class}`, which would cross as plain data, not as the class"
+                    ))
+            }),
+            "{name}: {kept:?}"
+        );
+    }
+}
+
+#[test]
+fn typescript_bridges_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    // `record` keeps the arguments after the call and what a call printed to standard output
+    // (`tests/post_call_state.rs`), so these are bridged. Standard error, and a function that
+    // returns nothing and does nothing visible, are not seen.
+    let (exports, kept) = bridge_one(
+        Lang::Ts,
+        "m.ts",
+        "export function sortInPlace(xs: number[]): void { xs.sort((a, b) => a - b) }\n\
+         export function fill(o: { n: number }) { o.n = 99 }\n\
+         export function shout(s: string): string { console.log(s); return s.toUpperCase() }\n\
+         export function grow(xs: number[]): number { xs.push(1); return xs.length }\n\
+         export function warn(s: string): string { console.error(s); return s }\n\
+         export function quiet(s: string): void { void s }\n\
+         export function total(xs: number[]): number { let t = 0; for (const x of xs) t += x; return t }\n",
+    );
+    for bridged in ["sortInPlace", "fill", "shout", "grow", "total"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    let reason = |name: &str| {
+        kept.iter()
+            .find(|k| k.starts_with(&format!("{name}: ")))
+            .unwrap_or_else(|| panic!("`{name}` should be kept: {kept:?}"))
+    };
+    assert!(reason("warn").contains("prints"), "{kept:?}");
+    assert!(reason("quiet").contains("returns nothing"), "{kept:?}");
+}
+
+#[test]
+fn typescript_keeps_a_class_with_a_rest_parameter() {
+    let (exports, kept) = bridge_one(
+        Lang::Ts,
+        "c.ts",
+        "export class Joiner {\n  constructor(private sep: string, ...parts: string[]) {}\n  add(x: string, ...more: string[]): string { return x }\n}\n\
+         export function one(n: number): number { return n + 1 }\n",
+    );
+    assert_eq!(exports, ["one"]);
+    assert!(
+        kept.iter().any(|k| k.contains("rest parameter")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn typescript_keeps_a_working_directory_read_through_path_resolve() {
+    assert_split(
+        Lang::Ts,
+        "paths.ts",
+        "import path from 'node:path'\n\
+         export function abs(p: string): string { return path.resolve(p) }\n\
+         export function absPosix(p: string): string { return path.posix.resolve(p) }\n\
+         export function absWin32(p: string): string { return path.win32.resolve(p) }\n\
+         export function base(p: string): string { return path.basename(p) }\n",
+        "base",
+        &[
+            ("abs", "reads the environment"),
+            ("absPosix", "reads the environment"),
+            ("absWin32", "reads the environment"),
+        ],
+    );
+}
+
+#[test]
+fn python_bridges_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Python,
+        "m.py",
+        "import sys\n\n\
+         def sort_in_place(xs: list[int]) -> None:\n    xs.sort()\n\n\
+         def untyped_void(xs):\n    xs.append(1)\n\n\
+         def shout(s: str) -> str:\n    print(s)\n    return s.upper()\n\n\
+         def grow(xs: list[int]) -> int:\n    xs[0] = 1\n    return len(xs)\n\n\
+         def warn(s: str) -> str:\n    print(s, file=sys.stderr)\n    return s\n\n\
+         def total(xs: list[int]) -> int:\n    return sum(xs)\n",
+    );
+    for bridged in ["sort_in_place", "untyped_void", "shout", "grow", "total"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("warn: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+/// Python's parent, effective and group id calls read the same process as `getpid` and
+/// `getuid`, so an export that uses one stays in Python while its pure neighbour is bridged.
+#[test]
+fn python_keeps_process_identity_reads() {
+    let (exports, kept) = bridge_one(
+        Lang::Python,
+        "ids.py",
+        "import os\n\n\
+         def ppid() -> int:\n    return os.getppid()\n\n\
+         def euid() -> int:\n    return os.geteuid()\n\n\
+         def egid() -> int:\n    return os.getegid()\n\n\
+         def groups() -> list[int]:\n    return os.getgroups()\n\n\
+         def pid() -> int:\n    return os.getpid()\n\n\
+         def uid() -> int:\n    return os.getuid()\n\n\
+         def gid() -> int:\n    return os.getgid()\n\n\
+         def join(a: str, b: str) -> str:\n    return os.path.join(a, b)\n\n\
+         def twice(n: int) -> int:\n    return n * 2\n",
+    );
+    for name in ["ppid", "euid", "egid", "groups", "pid", "uid", "gid"] {
+        assert!(
+            kept.iter().any(|k| {
+                k.starts_with(&format!("{name}: ")) && k.contains("reads the environment")
+            }),
+            "{name}: {kept:?}"
+        );
+    }
+    assert_eq!(exports, ["join", "twice"], "kept {kept:?}");
+}
+
+/// `os.getcwdb()` is `os.getcwd()` as bytes, and `os.path.realpath()` resolves a relative path
+/// against the working directory as `os.path.abspath()` does, so each export stays in Python.
+#[test]
+fn python_keeps_working_directory_reads() {
+    let (exports, kept) = bridge_one(
+        Lang::Python,
+        "cwd.py",
+        "import os\n\n\
+         def cwd_bytes() -> bytes:\n    return os.getcwdb()\n\n\
+         def real(p: str) -> str:\n    return os.path.realpath(p)\n\n\
+         def cwd() -> str:\n    return os.getcwd()\n\n\
+         def absolute(p: str) -> str:\n    return os.path.abspath(p)\n\n\
+         def twice(n: int) -> int:\n    return n * 2\n",
+    );
+    for name in ["cwd_bytes", "real", "cwd", "absolute"] {
+        assert!(
+            kept.iter().any(|k| {
+                k.starts_with(&format!("{name}: ")) && k.contains("reads the environment")
+            }),
+            "{name}: {kept:?}"
+        );
+    }
+    assert_eq!(exports, ["twice"], "kept {kept:?}");
+}
+
+/// The same reads through an imported name: the function's text holds only `realpath(p)` or
+/// `getcwdb()`, so the bridge resolves it through the file's imports, as `analyze` does.
+#[test]
+fn python_keeps_working_directory_reads_through_imported_names() {
+    for (file, source) in [
+        (
+            "star.py",
+            "from os.path import *\nfrom os import *\n\n\
+             def real(p: str) -> str:\n    return realpath(p)\n\n\
+             def cwd_bytes() -> bytes:\n    return getcwdb()\n\n\
+             def twice(n: int) -> int:\n    return n * 2\n",
+        ),
+        (
+            "named.py",
+            "from os.path import realpath as rp\nfrom os import getcwdb\nimport os.path as osp\n\n\
+             def real(p: str) -> str:\n    return rp(p)\n\n\
+             def cwd_bytes() -> bytes:\n    return getcwdb()\n\n\
+             def real2(p: str) -> str:\n    return osp.realpath(p)\n\n\
+             def twice(n: int) -> int:\n    return n * 2\n",
+        ),
+    ] {
+        let (exports, kept) = bridge_one(Lang::Python, file, source);
+        assert_eq!(exports, ["twice"], "{file}: kept {kept:?}");
+        assert!(
+            kept.iter()
+                .filter(|k| !k.starts_with("twice"))
+                .all(|k| k.contains("reads the environment")),
+            "{file}: {kept:?}"
+        );
+    }
+}
+
+/// An import inside one function binds its name in that function only: `pure` calls the
+/// module's own `normalize`, not the `realpath` that `_unrelated` imports under that name. An
+/// import in the function's own body still counts.
+#[test]
+fn python_reads_a_function_local_import_only_in_its_function() {
+    let (exports, kept) = bridge_one(
+        Lang::Python,
+        "scoped.py",
+        "def _unrelated():\n    from os.path import realpath as normalize\n\n\
+         def normalize(p: str) -> str:\n    return p\n\n\
+         def pure(p: str) -> str:\n    return normalize(p)\n\n\
+         def real(p: str) -> str:\n    from os.path import realpath\n    return realpath(p)\n",
+    );
+    assert_eq!(exports, ["normalize", "pure"], "kept {kept:?}");
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("real: ") && k.contains("reads the environment")),
+        "{kept:?}"
+    );
+}
+
+/// `os.path.expandvars` substitutes environment variables from `os.environ`, as Go's
+/// `os.ExpandEnv` and C#'s `Environment.ExpandEnvironmentVariables` do, so every direct or
+/// imported call stays in Python while a local pure `expandvars` helper and `os.path.normpath`
+/// still bridge.
+#[test]
+fn python_keeps_os_path_expandvars_reads() {
+    let (exports, kept) = bridge_one(
+        Lang::Python,
+        "expand.py",
+        "import os\n\n\
+         def expand(p: str) -> str:\n    return os.path.expandvars(p)\n\n\
+         def norm(p: str) -> str:\n    return os.path.normpath(p)\n\n\
+         def expandvars(p: str) -> str:\n    return p.strip()\n",
+    );
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("expand: ") && k.contains("reads the environment")),
+        "{kept:?}"
+    );
+    assert_eq!(exports, ["norm", "expandvars"], "kept {kept:?}");
+
+    for (file, source) in [
+        (
+            "star.py",
+            "from os.path import *\n\n\
+             def expand(p: str) -> str:\n    return expandvars(p)\n\n\
+             def twice(n: int) -> int:\n    return n * 2\n",
+        ),
+        (
+            "named.py",
+            "from os.path import expandvars as ev\n\
+             from os import path\n\
+             import os.path as osp\n\n\
+             def by_alias(p: str) -> str:\n    return ev(p)\n\n\
+             def by_path(p: str) -> str:\n    return path.expandvars(p)\n\n\
+             def by_module(p: str) -> str:\n    return osp.expandvars(p)\n\n\
+             def twice(n: int) -> int:\n    return n * 2\n",
+        ),
+    ] {
+        let (exports, kept) = bridge_one(Lang::Python, file, source);
+        assert_eq!(exports, ["twice"], "{file}: kept {kept:?}");
+        assert!(
+            kept.iter()
+                .filter(|k| !k.starts_with("twice"))
+                .all(|k| k.contains("reads the environment")),
+            "{file}: {kept:?}"
+        );
+    }
+}
+
+#[test]
+fn a_method_that_changes_an_argument_or_prints_stays_with_its_class() {
+    // The recording follows the arguments of functions, not of methods.
+    let (exports, kept) = bridge_one(
+        Lang::Ts,
+        "k.ts",
+        "export class Sorter { run(a: number[]): number { a.sort(); return a[0] } }\n\
+         export function one(n: number): number { return n + 1 }\n",
+    );
+    assert_eq!(exports, ["one"]);
+    assert!(kept.iter().any(|k| k.contains("mutates")), "{kept:?}");
+}
+
+#[test]
+fn go_bridges_slice_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Go,
+        "m.go",
+        "package m\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"sort\"\n)\n\n\
+         func SortInPlace(xs []int) { sort.Ints(xs) }\n\n\
+         func Fill(xs []int) int { xs[0] = 1; return len(xs) }\n\n\
+         func Say(s string) int { fmt.Println(s); return len(s) }\n\n\
+         func Warn(s string) int { log.Println(s); return len(s) }\n\n\
+         func Total(xs []int) int { t := 0; for _, x := range xs { t += x }; return t }\n",
+    );
+    for bridged in ["SortInPlace", "Fill", "Say", "Total"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("Warn: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+/// Ruby's parent, effective and group id calls read the same process as `Process.pid` and
+/// `Process.uid`, so an export that uses one stays in Ruby while its pure neighbour is bridged.
+#[test]
+fn ruby_keeps_process_identity_reads() {
+    let (exports, kept) = bridge_one(
+        Lang::Ruby,
+        "ids.rb",
+        "module Ids\n\
+         # @return [Integer]\n\
+         def self.ppid\n    Process.ppid\nend\n\n\
+         # @return [Integer]\n\
+         def self.gid\n    Process.gid\nend\n\n\
+         # @return [Integer]\n\
+         def self.euid\n    Process.euid\nend\n\n\
+         # @return [Integer]\n\
+         def self.egid\n    Process.egid\nend\n\n\
+         # @return [Array<Integer>]\n\
+         def self.groups\n    Process.groups\nend\n\n\
+         # @return [Integer]\n\
+         def self.pid\n    Process.pid\nend\n\n\
+         # @return [Integer]\n\
+         def self.uid\n    Process.uid\nend\n\n\
+         # @param n [Integer]\n\
+         # @return [Integer]\n\
+         def self.twice(n)\n    n * 2\nend\nend\n",
+    );
+    for name in ["ppid", "gid", "euid", "egid", "groups", "pid", "uid"] {
+        assert!(
+            kept.iter().any(|k| {
+                k.starts_with(&format!("{name}: ")) && k.contains("reads the environment")
+            }),
+            "{name}: {kept:?}"
+        );
+    }
+    assert_eq!(exports, ["twice"], "kept {kept:?}");
+}
+
+/// Every identity call of Go's `os` package reads the machine, and `go doc os` lists six:
+/// `Getpid`, `Getppid`, `Getuid`, `Geteuid`, `Getgid` and `Getegid`. `Geteuid` and `Getegid` were
+/// left out, so a function that read either was bridged and a port that reads nothing matched the
+/// recording, which holds this machine's ids. A neighbour of the same package that reads no
+/// machine state, `os.Getpagesize`, still bridges, as does a pure function.
+#[test]
+fn go_keeps_every_identity_call_of_the_os_package() {
+    let (exports, kept) = bridge_one(
+        Lang::Go,
+        "ids.go",
+        "package ids\n\nimport \"os\"\n\n\
+         func Euid() int { return os.Geteuid() }\n\n\
+         func Egid() int { return os.Getegid() }\n\n\
+         func Uid() int { return os.Getuid() }\n\n\
+         func Gid() int { return os.Getgid() }\n\n\
+         func Pid() int { return os.Getpid() }\n\n\
+         func Ppid() int { return os.Getppid() }\n\n\
+         func PageSize() int { return os.Getpagesize() }\n\n\
+         func Twice(n int) int { return n * 2 }\n",
+    );
+    for name in ["Euid", "Egid", "Uid", "Gid", "Pid", "Ppid"] {
+        assert!(
+            kept
+                .iter()
+                .any(|k| k.starts_with(&format!("{name}: ")) && k.contains("reads the environment")),
+            "{name}: {kept:?}"
+        );
+    }
+    assert_eq!(exports, ["PageSize", "Twice"], "kept {kept:?}");
+}
+
+/// `filepath.Abs` joins a relative path to the working directory, as Python's `os.path.abspath`
+/// and C#'s `Path.GetFullPath` do, so the recording would hold this machine's directory and a port
+/// that returns it would match every case. A neighbour that reads only its argument,
+/// `filepath.Base`, still bridges.
+#[test]
+fn go_keeps_a_working_directory_read_through_filepath_abs() {
+    let (exports, kept) = bridge_one(
+        Lang::Go,
+        "paths.go",
+        "package paths\n\nimport \"path/filepath\"\n\n\
+         func Absolute(p string) (string, error) { return filepath.Abs(p) }\n\n\
+         func Base(p string) string { return filepath.Base(p) }\n",
+    );
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("Absolute: ") && k.contains("reads the environment")),
+        "{kept:?}"
+    );
+    assert_eq!(exports, ["Base"], "kept {kept:?}");
+}
+
+#[test]
+fn java_bridges_collection_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Java,
+        "M.java",
+        "package com.example;\nimport java.util.*;\npublic final class M {\n\
+         public static void sortInPlace(List<Integer> xs) { Collections.sort(xs); }\n\
+         public static int grow(List<Integer> xs) { xs.add(1); return xs.size(); }\n\
+         public static int shout(int n) { System.out.println(n); return n; }\n\
+         public static int warn(int n) { System.err.println(n); return n; }\n\
+         public static int twice(int n) { return n * 2; }\n}\n",
+    );
+    for bridged in ["sortInPlace", "grow", "shout", "twice"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("warn: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn kotlin_bridges_collection_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Kotlin,
+        "M.kt",
+        "package acme\n\
+         fun sortInPlace(xs: MutableList<Int>) { xs.sort() }\n\
+         fun grow(xs: MutableList<Int>): Int { xs.add(1); return xs.size }\n\
+         fun say(n: Int): Int { println(n); return n }\n\
+         fun warn(n: Int): Int { System.err.println(n); return n }\n\
+         fun twice(n: Int): Int = n * 2\n",
+    );
+    for bridged in ["sortInPlace", "grow", "say", "twice"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("warn: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn csharp_bridges_collection_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Csharp,
+        "M.cs",
+        "namespace Acme;\nusing System;\npublic static class M\n{\n\
+         public static void SortInPlace(int[] xs) { Array.Sort(xs); }\n\
+         public static int Grow(System.Collections.Generic.List<int> xs) { xs.Add(1); return xs.Count; }\n\
+         public static int Say(int n) { Console.WriteLine(n); return n; }\n\
+         public static int Warn(int n) { Console.Error.WriteLine(n); return n; }\n\
+         public static void Quiet(int n) { }\n\
+         public static int Twice(int n) { return n * 2; }\n}\n",
+    );
+    for bridged in ["SortInPlace", "Grow", "Say", "Twice"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    for (name, why) in [("Warn", "prints"), ("Quiet", "returns nothing")] {
+        assert!(
+            kept.iter()
+                .any(|k| k.starts_with(&format!("{name}: ")) && k.contains(why)),
+            "{name}: {kept:?}"
+        );
+    }
+}
+
+#[test]
+fn ruby_bridges_mutators_and_printers_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Ruby,
+        "m.rb",
+        "module M\n\
+         \x20 # @param xs [Array<Integer>]\n\
+         \x20 # @return [nil]\n\
+         \x20 def self.sort_in_place(xs)\n    xs.sort!\n    nil\n  end\n\n\
+         \x20 # @param s [String]\n\
+         \x20 # @return [Integer]\n\
+         \x20 def self.mark(s)\n    s << \"!\"\n    s.length\n  end\n\n\
+         \x20 # @param s [String]\n\
+         \x20 # @return [String]\n\
+         \x20 def self.shout(s)\n    puts s\n    s.upcase\n  end\n\n\
+         \x20 # @param s [String]\n\
+         \x20 # @return [String]\n\
+         \x20 def self.warns(s)\n    warn s\n    s\n  end\n\n\
+         \x20 # @param n [Integer]\n\
+         \x20 # @return [Integer]\n\
+         \x20 def self.twice(n)\n    n * 2\n  end\nend\n",
+    );
+    for bridged in ["sort_in_place", "mark", "shout", "twice"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("warns: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn php_bridges_printers_and_reference_parameters_and_keeps_what_it_cannot_see() {
+    let (exports, kept) = bridge_one(
+        Lang::Php,
+        "m.php",
+        "<?php\n\
+         function say(string $s): void { echo $s; }\n\
+         function shout(string $s): string { echo $s; return strtoupper($s); }\n\
+         function fill(array &$xs): void { $xs[] = 1; }\n\
+         function copied(array $xs): array { sort($xs); return $xs; }\n\
+         function log_it(string $s): string { error_log($s); return $s; }\n\
+         function twice(int $n): int { return $n * 2; }\n",
+    );
+    for bridged in ["say", "shout", "fill", "copied", "twice"] {
+        assert!(
+            exports.contains(&bridged.to_string()),
+            "{bridged}: {exports:?} / {kept:?}"
+        );
+    }
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("log_it: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn powershell_keeps_mutators() {
+    assert_split(
+        Lang::Powershell,
+        "m.psm1",
+        "function Add-Item {\n    param([System.Collections.ArrayList]$List, [int]$X)\n    $null = $List.Add($X)\n    $List.Count\n}\n\
+         function Get-Twice {\n    param([int]$N)\n    $N * 2\n}\n\
+         Export-ModuleMember -Function Add-Item, Get-Twice\n",
+        "Get-Twice",
+        &[("Add-Item", "mutates its argument `List`")],
+    );
+}
+
+#[test]
+fn swift_keeps_voids_and_printers() {
+    assert_split(
+        Lang::Swift,
+        "M.swift",
+        "public func say(_ s: String) { print(s) }\n\
+         public func shout(_ s: String) -> String { print(s); return s.uppercased() }\n\
+         public func twice(_ n: Int) -> Int { return n * 2 }\n",
+        "twice",
+        &[("say", "prints"), ("shout", "prints")],
+    );
+}
+
+#[test]
+fn c_keeps_a_void_function_without_out_parameters_but_records_back_the_out_ones() {
+    let (exports, kept) = bridge_one(
+        Lang::C,
+        "m.c",
+        "int twice(int n) { return n * 2; }\n\
+         void bump(int *x) { *x += 1; }\n\
+         void nothing(int n) { (void)n; }\n\
+         int noisy(int n) { printf(\"%d\", n); return n; }\n",
+    );
+    assert!(exports.contains(&"twice".to_string()), "{exports:?}");
+    assert!(exports.contains(&"bump".to_string()), "{exports:?}");
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("nothing: ") && k.contains("returns nothing")),
+        "{kept:?}"
+    );
+    assert!(
+        kept.iter()
+            .any(|k| k.starts_with("noisy: ") && k.contains("prints")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn c_keeps_callers_of_printing_helpers() {
+    assert_split(
+        Lang::C,
+        "m.c",
+        "#include <stdio.h>\n\
+         static void emit(int n) { printf(\"%d\\n\", n); }\n\
+         static void relay(int n) { emit(n); }\n\
+         int announce(int n) { relay(n); return n; }\n\
+         int log_value(int n) { printf(\"%d\\n\", n); return n; }\n\
+         int add(int a, int b) { log_value(a); return a + b; }\n\
+         int direct(int n) { printf(\"%d\\n\", n); return n; }\n\
+         static int twice(int n) { return n * 2; }\n\
+         int quiet(int n) { return twice(n); }\n",
+        "quiet",
+        &[
+            ("announce", "prints through static helper `relay`"),
+            ("log_value", "prints"),
+            ("add", "prints through helper `log_value`"),
+            ("direct", "prints"),
+        ],
+    );
+}
+
+#[test]
+fn a_function_that_returns_nothing_is_kept_even_when_it_does_nothing_visible() {
+    let cases: &[(Lang, &str, &str, &str, &str)] = &[
+        (
+            Lang::Ts,
+            "v.ts",
+            "export function noop(n: number): void {}\nexport function one(n: number): number { return n }\n",
+            "noop",
+            "one",
+        ),
+        (
+            Lang::Python,
+            "v.py",
+            "def noop(n: int) -> None:\n    pass\n\ndef one(n: int) -> int:\n    return n\n",
+            "noop",
+            "one",
+        ),
+        (
+            Lang::Go,
+            "v.go",
+            "package v\n\nfunc Noop(n int) {}\n\nfunc One(n int) int { return n }\n",
+            "Noop",
+            "One",
+        ),
+        (
+            Lang::Java,
+            "V.java",
+            "package com.example;\npublic final class V {\npublic static void noop(int n) {}\npublic static int one(int n) { return n; }\n}\n",
+            "noop",
+            "one",
+        ),
+        (
+            Lang::Csharp,
+            "V.cs",
+            "namespace Acme;\npublic static class V\n{\npublic static void Noop(int n) {}\npublic static int One(int n) { return n; }\n}\n",
+            "Noop",
+            "One",
+        ),
+        (
+            Lang::Php,
+            "v.php",
+            "<?php\nfunction noop(int $n): void {}\nfunction one(int $n): int { return $n; }\n",
+            "noop",
+            "one",
+        ),
+    ];
+    for (lang, file, source, void, pure) in cases {
+        assert_split(*lang, file, source, pure, &[(void, "returns nothing")]);
+    }
+}
+
+#[test]
+fn go_function_returning_only_an_error_is_bridged_because_the_error_is_recorded() {
+    let (exports, _) = bridge_one(
+        Lang::Go,
+        "e.go",
+        "package e\n\nimport \"errors\"\n\nfunc Check(n int) error { if n < 0 { return errors.New(\"neg\") }; return nil }\n",
+    );
+    assert_eq!(exports, ["Check"]);
+}
+
+// Functions that take a callback or a class instance cross as JSON: the port cannot call the
+// callback, a recording holds only throws or a flattened object, and the diff is vacuous.
+
+#[test]
+fn typescript_keeps_function_valued_and_instance_valued_parameters() {
+    assert_split(
+        Lang::Ts,
+        "t.ts",
+        "export class Config { private v = 3; get(): number { return this.v } }\n\
+         export interface Svc { run(x: number): number }\n\
+         export interface Plain { n: number; tags: string[] }\n\
+         export function fromCfg(c: Config, n: number): number { return c.get() + n }\n\
+         export function useSvc(s: Svc): number { return s.run(1) }\n\
+         export function log(l: Logger): number { return 1 }\n\
+         export function make(): Config { return new Config() }\n\
+         export function size(p: Plain, mode: 'A' | 'B', when: Date): number { return p.n }\n",
+        "size",
+        &[
+            ("fromCfg", "`Config`"),
+            ("useSvc", "function members"),
+            ("log", "`Logger`"),
+            ("make", "`Config`"),
+        ],
+    );
+}
+
+#[test]
+fn untyped_javascript_keeps_a_parameter_it_calls() {
+    assert_split(
+        Lang::Ts,
+        "u.js",
+        "export function use(plugin) { return plugin(1) }\n\
+         export function each(items, fn) { const out = []; for (const i of items) out.push(fn(i)); return out }\n\
+         export function pass(items, fn) { return items.map(fn) }\n\
+         export function double(n) { return n * 2 }\n",
+        "double",
+        &[
+            ("use", "calls its parameter `plugin`"),
+            ("each", "calls its parameter `fn`"),
+        ],
+    );
+}
+
+#[test]
+fn go_bridges_a_defined_type_and_keeps_a_struct_with_a_pointer() {
+    // `type Color int` crosses as the builtin it is defined over, so `Paint` is bridged now.
+    // `Opt` has a pointer field, which JSON cannot carry, so `UseOpt` still stays in Go.
+    let (exports, kept) = bridge_one(
+        Lang::Go,
+        "t.go",
+        "package t\n\ntype Color int\n\ntype Opt struct{ V *int }\n\ntype Point struct{ X int `json:\"x\"` }\n\n\
+         func Paint(c Color) string { if c == 1 { return \"red\" }; return \"other\" }\n\n\
+         func UseOpt(o Opt) int { return 1 }\n\n\
+         func Norm(p Point) int { return p.X }\n",
+    );
+    assert!(exports.contains(&"Paint".to_string()), "{exports:?}");
+    assert!(exports.contains(&"Norm".to_string()), "{exports:?}");
+    assert!(
+        kept.iter()
+            .any(|r| r.starts_with("UseOpt: ") && r.contains("`Opt`")),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn python_keeps_a_string_parameter_a_number_would_not_cover() {
+    let (exports, _) = bridge_one(
+        Lang::Python,
+        "p.py",
+        "def parse(s):\n    return int(s) + 1\n",
+    );
+    assert_eq!(exports, ["parse"]);
+    let manifest_json = {
+        // The parameter stays untyped, so records hold strings as well as numbers.
+        let found =
+            blood_anything::lang::python::exports("p.py", "def parse(s):\n    return int(s) + 1\n")
+                .0;
+        found[0].params[0].ts_type.clone()
+    };
+    assert_eq!(manifest_json, "unknown");
+}
+
+#[test]
+fn c_keeps_an_array_pointer_and_its_length() {
+    let (exports, kept) = bridge_one(
+        Lang::C,
+        "a.c",
+        "int sum_arr(int *xs, int n) { return xs[0] + n; }\n\
+         int count_a(const char *s, size_t len) { return (int)len; }\n\
+         int twice(int n) { return n * 2; }\n",
+    );
+    assert_eq!(exports, ["twice"]);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+}
+
+#[test]
+fn ruby_keeps_a_symbol_parameter() {
+    assert_split(
+        Lang::Ruby,
+        "s.rb",
+        "module S\n\
+         \x20 # @param mode [Symbol]\n\
+         \x20 # @return [String]\n\
+         \x20 def self.kind(mode)\n    case mode\n    when :a then \"A\"\n    else \"other\"\n    end\n  end\n\n\
+         \x20 # @param n [Integer]\n\
+         \x20 # @return [Integer]\n\
+         \x20 def self.twice(n)\n    n * 2\n  end\nend\n",
+        "twice",
+        &[("kind", "Symbol")],
+    );
+}
+
+#[test]
+fn exports_that_read_the_environment_or_shared_state_are_kept() {
+    assert_split(
+        Lang::Python,
+        "e.py",
+        "import os\n\nCOUNT = 0\n\n\
+         def home() -> str:\n    return os.environ.get('HOME', '')\n\n\
+         def counter() -> int:\n    global COUNT\n    COUNT += 1\n    return COUNT\n\n\
+         def twice(n: int) -> int:\n    return n * 2\n",
+        "twice",
+        &[("home", "reads the environment"), ("counter", "state")],
+    );
+    assert_split(
+        Lang::Ruby,
+        "e.rb",
+        "module E\n\
+         \x20 # @return [String]\n\
+         \x20 def self.env_name\n    ENV.fetch('HOME')\n  end\n\n\
+         \x20 # @return [Integer]\n\
+         \x20 def self.bump\n    @count += 1\n  end\n\n\
+         \x20 # @param n [Integer]\n\
+         \x20 # @return [Integer]\n\
+         \x20 def self.twice(n)\n    n * 2\n  end\nend\n",
+        "twice",
+        &[("env_name", "reads the environment"), ("bump", "state")],
+    );
+}
+
+/// A call written with a space before its parenthesis is still a call: PHP allows it, and GNU C
+/// style writes `time (NULL)`, so `getenv ('HOME')` reads the environment and `time (NULL)` the
+/// clock (#1499). Before the fix the lists searched for `getenv(` and found neither.
+#[test]
+fn a_space_before_the_parenthesis_is_still_a_call() {
+    use blood_anything::lang::effects::reason;
+    use blood_anything::risks::Risk;
+
+    let home = "<?php\nfunction home(string $sub): string {\n    return getenv ('HOME') . '/' . $sub;\n}\n";
+    for (lang, code, why) in [
+        (Lang::Php, home, "reads the environment"),
+        (
+            Lang::C,
+            "const char *home(void) {\n    return getenv (\"HOME\");\n}\n",
+            "reads the environment",
+        ),
+        (
+            Lang::C,
+            "long stamp(void) {\n    return time (NULL);\n}\n",
+            "reads the clock",
+        ),
+        (
+            Lang::Php,
+            "function stamp(): int {\n    return time ();\n}\n",
+            "reads the clock",
+        ),
+    ] {
+        let found = reason(lang, &[], code);
+        assert!(
+            found.as_deref().is_some_and(|f| f.contains(why)),
+            "{lang:?}: expected `{why}`, got {found:?} for:\n{code}"
+        );
+    }
+
+    // `analyze` lists the same call as a risk: this is what its report showed.
+    let facts = blood_anything::lang::scan(Lang::Php, "paths.php", home);
+    assert!(
+        facts
+            .risks
+            .get(&Risk::SharedState)
+            .is_some_and(|lines| lines.contains(&3)),
+        "expected the environment read on line 3, got {:?}",
+        facts.risks
+    );
+
+    // A mutator and a printer spelled that way are seen too, in function and method form.
+    for (lang, code) in [
+        (
+            Lang::Java,
+            "void sort(List<Integer> xs) { Collections.sort (xs); }\n",
+        ),
+        (
+            Lang::Java,
+            "void sort(List<Integer> xs) { xs.sort (null); }\n",
+        ),
+        (Lang::Csharp, "void Sort(List<int> xs) { xs.Sort (); }\n"),
+        (Lang::Ruby, "def sort!(xs)\n  xs.sort!\nend\n"),
+    ] {
+        let sorted = blood_anything::lang::effects::observed(lang, &["xs"], code);
+        assert_eq!(sorted.mutates, ["xs"], "{lang:?}: {code}");
+    }
+    assert!(blood_anything::lang::effects::observed(Lang::Python, &[], "print ('x')\n").prints);
+    // `print (x, file=f)` goes where `f` says, not to standard output.
+    assert!(
+        !blood_anything::lang::effects::observed(Lang::Python, &[], "print ('x', file=f)\n").prints
+    );
+}
+
+/// A bare name, or a longer one in front of the parenthesis, is not a call.
+#[test]
+fn a_bare_or_longer_name_is_not_a_call() {
+    use blood_anything::lang::effects::reason;
+
+    for code in [
+        "const char *x(void) {\n    return (const char *)getenv;\n}\n",
+        "const char *x(void) {\n    return getenvx (\"HOME\");\n}\n",
+        "long x(void) {\n    return mytime (NULL);\n}\n",
+    ] {
+        assert_eq!(reason(Lang::C, &[], code), None, "{code}");
+    }
+}
+
+#[test]
+fn typescript_tells_property_keys_and_quoted_methods_from_types() {
+    let (exports, reasons) = bridge_one(
+        Lang::Ts,
+        "t.ts",
+        "export interface Quoted { \"a-b\": number }\n\
+         export interface QuotedSvc { \"run\"(x: number): number }\n\
+         export function wrap(x: string): { Name: string } { return { Name: x } }\n\
+         export function opt(x: string): { Label?: string } { return { Label: x } }\n\
+         export function useQuoted(q: Quoted): number { return q[\"a-b\"] }\n\
+         export function useSvc(s: QuotedSvc): number { return s.run(1) }\n\
+         export function holds(x: string): { value: Logger } { return { value: x as never } }\n\
+         export function both(x: string): { Name: Name } { return { Name: x as never } }\n",
+    );
+    for pure in ["wrap", "opt", "useQuoted"] {
+        assert!(exports.iter().any(|e| e == pure), "{exports:?} {reasons:?}");
+    }
+    for (name, why) in [
+        ("useSvc", "function members"),
+        ("holds", "`Logger`"),
+        ("both", "`Name`"),
+    ] {
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with(&format!("{name}: ")) && r.contains(why)),
+            "`{name}` should be kept for `{why}`; bridged {exports:?}, kept {reasons:?}"
+        );
+    }
+}
+
+#[test]
+fn a_ruby_global_is_kept_because_the_port_would_own_a_second_copy() {
+    let source = "module G\n  $counter = 0\n  # @return [Integer]\n  def self.read_it\n    $counter\n  end\n  # @param [Integer] n\n  # @return [Integer]\n  def self.write_it(n)\n    $counter = n\n  end\n  # @param [Integer] a\n  # @param [Integer] b\n  # @return [Integer]\n  def self.add(a, b)\n    a + b\n  end\nend\n";
+    let (exports, kept) = bridge_one(Lang::Ruby, "g.rb", source);
+    assert_eq!(exports, ["add"], "kept {kept:?}");
+    for name in ["read_it", "write_it"] {
+        assert!(
+            kept.iter().any(|k| k.starts_with(&format!("{name}: "))
+                && k.contains("uses state outside its arguments (`$`)")),
+            "`{name}` should be kept for the global: {kept:?}"
+        );
+    }
+}

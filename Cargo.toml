@@ -1,0 +1,65 @@
+[package]
+name = "blood-anything"
+version = "0.1.0"
+edition = "2024"
+description = "Move code from TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, PowerShell or Swift to Blood, one piece at a time, checked against what the original really does"
+license = "MIT"
+repository = "https://github.com/QromaDigital/blood-anything"
+readme = "README.md"
+rust-version = "1.97"
+keywords = ["migration", "rewrite", "ffi", "napi", "pyo3"]
+categories = ["command-line-utilities", "development-tools", "wasm"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8.44"
+flate2 = "1"
+ignore = "0.4"
+json5 = "1.3"
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_ast_visit = "0.158"
+oxc_parser = "0.158"
+oxc_span = "0.158"
+oxc_syntax = "0.158"
+percent-encoding = "2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+regex = "1"
+aho-corasick = "1"
+regex-syntax = "0.8"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: recorded floats must survive parsing bit for bit.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value", "unbounded_depth"] }
+sha2 = "0.11"
+syn = { version = "3", features = ["full", "visit"] }
+toml_edit = "0.25"
+tree-sitter = "0.27.2"
+tree-sitter-c = "0.24.2"
+tree-sitter-c-sharp = "0.24.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-kotlin-ng = "1.1.0"
+tree-sitter-php = "0.25.1"
+tree-sitter-powershell = "0.26.6"
+tree-sitter-python = "0.25.0"
+tree-sitter-ruby = "0.23.1"
+tree-sitter-swift = "0.7.4"
+# XID_Continue: which characters continue an identifier, for the float tolerance.
+unicode-ident = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "fs", "net", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+find-msvc-tools = "0.1"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

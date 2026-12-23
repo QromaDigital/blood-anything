@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "blood-anything": {
+      "command": "blood-anything",
+      "args": ["mcp"]
+    }
+  }
+}
