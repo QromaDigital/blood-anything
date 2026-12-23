@@ -4,12 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: Test files to run, such as `c_structs library` (all when empty)
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ inputs.tests }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -64,7 +68,9 @@ jobs:
           "$blood" --version
           dirname "$blood" >> "$GITHUB_PATH"
       - run: blood --version
-      - run: cargo test --locked --no-fail-fast
+      - run: cargo test --locked --no-fail-fast $(for t in $TESTS; do echo "--test $t"; done)
+        env:
+          TESTS: ${{ inputs.tests }}
       # The Blood port of the tool itself (blood/MAP.md), also when a Rust test failed.
       - name: Check the Blood port
         if: ${{ !cancelled() }}

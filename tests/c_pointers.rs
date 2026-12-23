@@ -206,6 +206,7 @@ fn pointer_arguments_cross_the_c_bridge() {
         port.contains("pub fn hex_encode(out: &mut [u8], r#in: &[u8])"),
         "{port}"
     );
+    let port = common::rust_stubs(&port);
     let head = port.split("\n/// Port of").next().unwrap();
     std::fs::write(dir.join("src/port.rs"), format!("{head}\n{PORT}")).unwrap();
     let fmt = Command::new("cargo")

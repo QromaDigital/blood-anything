@@ -356,6 +356,7 @@ fn a_c_library_lifts_to_one_pure_rust_crate() {
 
     let dir = bridged(&repo, "src/text.c");
     let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let port = common::rust_stubs(&port);
     let header = port.split("pub fn").next().unwrap();
     std::fs::write(dir.join("src/port.rs"), format!("{header}{C_PORT}")).unwrap();
     let fmt = Command::new("cargo")

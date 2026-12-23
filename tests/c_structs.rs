@@ -301,6 +301,7 @@ fn writable_slot_beyond_nul() {
 }
 "#;
     std::fs::write(dir.join("src/lib.rs"), format!("{lib}\n{slot_test}")).unwrap();
+    let port = common::rust_stubs(&port);
     let head = port.split("\n/// Port of").next().unwrap();
     std::fs::write(dir.join("src/port.rs"), format!("{head}\n{PORT}")).unwrap();
     let fmt = Command::new("cargo")
