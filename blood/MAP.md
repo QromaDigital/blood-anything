@@ -41,6 +41,12 @@ What the rest waits for:
   imports (`harness::imported_closure`), so it needs the language readers.
 - The language readers: Blood's `tree_sitter` package for all but TypeScript/JavaScript.
 
+- `app replay` and `spec check` run programs and compare exit codes. Blood 0.0.19 on Windows gives
+  another code for one above 255 (256 reads as 1, 259 as 3), so a wrong build could pass. They stay
+  in Rust until Blood gives the whole code.
+- `disable`, `obligations waive` and `obligations attest` also need the audit log's fingerprints or
+  the source readers.
+
 Open question: TypeScript and JavaScript are read with oxc, and Rust source with syn. Both are Rust
 and have no Blood version. Reading those languages with tree-sitter would have to match oxc's answers.
 
