@@ -24,6 +24,7 @@ command and not by module.
 | `rules` | done | UTF-16 or a byte-order mark, crates of `bridge`, apps of `new` |
 | `log` | done | logs with unreadable lines, `--json` with held-out counts, crates of `bridge` |
 | `cases` | reading, `--stats` | `--minimize`, recordings it would refuse |
+| `coverage` | done | `--interval`, C bridges, manifests with `batches`, `domain` or `end_state`, recordings it would refuse |
 | `new` | done | folders or names it refuses, paths with quotes or letters outside ASCII |
 | `spec` | `approve` | `check`, cases with tables, links, values of several lines, errors |
 | `clean` | done | caches holding links, a relative `CARGO_TARGET_DIR` |
@@ -35,8 +36,8 @@ What the rest waits for:
 
 - `app` and `drift` write TOML cases: Blood's `toml` package, or more of the reader in `spec.blood`.
   `spec check` also builds and replays the app.
-- `contract`, `brief`, `map`, `diff`, `gate`, `report`, `enable` and `cases --minimize` start from the
-  manifest and check the recording against the original's source. That check follows the original's
+- `manifest.blood` reads the manifest. `contract`, `brief`, `map`, `diff`, `gate`, `report`, `enable` and `cases --minimize`
+  also check the recording against the original's source. That check follows the original's
   imports (`harness::imported_closure`), so it needs the language readers.
 - The language readers: Blood's `tree_sitter` package for all but TypeScript/JavaScript.
 
@@ -50,4 +51,4 @@ the build of `blood/app`, with the Rust program to fall back on and without:
 
     scripts/check-blood-port.sh <Rust program> <Blood program>
 
-Last run, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 663 of 663 match, 471 without Rust.
+CI runs it on Linux and macOS. Last run here, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 783 of 783 match, 534 without Rust.

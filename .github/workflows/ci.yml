@@ -65,6 +65,16 @@ jobs:
           dirname "$blood" >> "$GITHUB_PATH"
       - run: blood --version
       - run: cargo test --locked --no-fail-fast
+      # The Blood port of the tool itself (blood/MAP.md), also when a Rust test failed.
+      - name: Check the Blood port
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked
+          cd blood/app
+          blood test
+          blood build -o ../../target/blood-anything-blood
+          cd ../..
+          scripts/check-blood-port.sh target/debug/blood-anything target/blood-anything-blood
 
   # Blood has no Windows release to install here, so this only shows that the tool builds.
   windows:

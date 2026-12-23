@@ -38,6 +38,7 @@ fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env,
     if args[0] == "spec" { return spec(rest)? }
     if args[0] == "clean" { return clean(rest)? }
     if args[0] == "bench" { return bench(rest)? }
+    if args[0] == "coverage" { return coverage(rest)? }
     if args[0] == "cases" { return cases(rest)? }
     if args[0] == "result" { return result(rest)? }
     fail NotPorted {}

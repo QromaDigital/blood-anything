@@ -1,0 +1,292 @@
+// `coverage`: how varied the recorded inputs are, from src/coverage.rs. `--interval` and C bridges,
+// whose sizes the recorder derives, are Rust's.
+namespace blood_anything
+
+const LIMITATIONS: str = "Recorded inputs only. Distinct inputs include positional and keyword arguments in wire order. Numeric intervals use binary64 and strict interiors. Marginal and pair counts cannot establish joint coverage, branch execution or parity."
+
+struct Finding { severity: str, code: str, name: str, argument: Option<u64>, message: str }
+struct ArgumentUse { index: u64, param: Param, omitted: u64, seen: Set<str>, shapes: std.BTreeMap<str, u64> }
+struct FunctionUse { name: str, cases: u64, threw: u64, inputs: Set<str>, arguments: Vec<ArgumentUse> }
+struct ClassUse { name: str, cases: u64, constructor_errors: u64, methods: std.BTreeMap<str, u64>, unrecognized: u64 }
+
+fn is_list(v: std.json.Value, key: str) -> bool { match field(v, key) { .Some(x) => x is .List { .. }, .None => false } }
+fn is_object(v: std.json.Value) -> bool { v is .Object { .. } }
+
+/// Fails for a row Rust refuses, or whose Python or Go extras it checks.
+fn check_row(v: std.json.Value) fails { NotPorted } {
+    if !is_object(v) || field(v, "python_initialized").is_some() || field(v, "sentinel_placeholder").is_some() { fail NotPorted {} }
+    if field(v, "fn").is_some() {
+        if need_str(v, "fn")?.is_empty() || field(v, "class").is_some() || !is_list(v, "args") { fail NotPorted {} }
+        if field(v, "kwargs") is .Some(k) { if !is_object(k) { fail NotPorted {} } }
+        let outcomes: u64 = 0
+        for k in ["ok", "error", "panic"] { if field(v, k).is_some() { outcomes = outcomes + 1 } }
+        if outcomes != 1 { fail NotPorted {} }
+        return ()
+    }
+    if need_str(v, "class")?.is_empty() || !is_list(v, "calls") || !is_list(v, "results") || !is_list(v, "ctor") { fail NotPorted {} }
+    let calls = list_at(v, "calls")
+    for c in calls { if words(need_str(c, "method")?).is_empty() || !is_list(c, "args") { fail NotPorted {} } }
+    let results = list_at(v, "results")
+    for r in results {
+        match field(r, "error") {
+            .Some(e) => if field(r, "ok").is_some() || !(e.as_str().is_some() || is_object(e)) { fail NotPorted {} },
+            .None => if field(r, "ok").is_none() { fail NotPorted {} },
+        }
+    }
+    if results.is_empty() || results.len() != (if field(results[0], "error").is_some() { 1 } else { calls.len() + 1 }) { fail NotPorted {} }
+}
+
+fn list_shape(n: u64) -> str { if n == 0 { "empty_array" } else if n == 1 { "singleton_array" } else { "multi_array" } }
+
+fn number_shape(n: f64) -> str {
+    if !std.f64.is_finite(n) { return "non_finite" }
+    if n == 0.0 { return if 1.0 / n < 0.0 { "negative_zero" } else { "zero" } }
+    let whole = std.f64.floor(n) == n
+    if n < 0.0 { return if whole { "negative_integer" } else { "negative_fractional" } }
+    if whole { "positive_integer" } else { "positive_fractional" }
+}
+
+/// The kind of a recorded value, from a fixed list: a key or a marker can hold private data.
+fn shape(v: std.json.Value, language: str) -> str fails { NotPorted } {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => number_shape(v.as_f64() ?? fail NotPorted {}),
+        .Str { value } => if value.is_empty() { "empty_string" } else { "string" },
+        .List { items } => list_shape(std.buf.view_of(items).len),
+        .Object { keys, .. } => {
+            let ks = std.buf.view_of(keys)
+            if ks.len == 0 { return "empty_object" }
+            if ks.len > 1 { return "object" }
+            if field(v, "$$num") is .Some(x) {
+                match x.as_str() ?? "" {
+                    "-0" => return "negative_zero",
+                    "NaN" => return "non_finite",
+                    "Infinity" => return "non_finite",
+                    "-Infinity" => return "non_finite",
+                    _ => (),
+                }
+            }
+            // How far binary64 holds these is Rust's to say.
+            if language == "python" && (field(v, "$$float").is_some() || field(v, "$$int").is_some()) { fail NotPorted {} }
+            if field(v, "$$undefined") is .Some(x) { if x is .Bool { value } { if value { return "undefined" } } }
+            if ks[0].starts_with("$$") { "marker" } else { "object" }
+        },
+    }
+}
+
+fn observe(mut f: FunctionUse, row: std.json.Value, language: str) fails { NotPorted } {
+    f.cases = f.cases + 1
+    if field(row, "ok").is_none() { f.threw = f.threw + 1 }
+    let args = list_at(row, "args")
+    let texts: Vec<str> = []
+    for a in args { texts.push(compact(a)?) }
+    let kwargs = match field(row, "kwargs") { .Some(k) => compact(k)?, .None => "{}" }
+    f.inputs.insert("${json_list(texts)}$kwargs")
+    for i in 0..f.arguments.len() {
+        let index = f.arguments[i].index
+        let param = f.arguments[i].param.clone()
+        let key = ""
+        let kind = ""
+        if param.rest {
+            let tail: Vec<str> = []
+            for at in index..args.len() { tail.push(texts[at].clone()) }
+            key = json_list(tail)
+            kind = list_shape(tail.len())
+        } else {
+            let named: Option<std.json.Value> = match field(row, "kwargs") { .Some(k) => field(k, param.name), .None => .None }
+            let given: Option<std.json.Value> = if !param.keyword_only && index < args.len() { .Some(args[index].clone()) } else { named }
+            match given {
+                .None => { f.arguments[i].omitted = f.arguments[i].omitted + 1; continue },
+                .Some(v) => { key = compact(v)?; kind = shape(v, language)? },
+            }
+        }
+        f.arguments[i].seen.insert(key)
+        add_one(mut f.arguments[i].shapes, kind)
+    }
+}
+
+fn function_findings(f: FunctionUse) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if f.cases == 0 {
+        out.push(Finding { severity: "warning", code: "missing_export", name: f.name.clone(), argument: .None, message: "No recorded calls. Record an ordinary input for this function." })
+        return out
+    }
+    if f.threw == f.cases {
+        out.push(Finding { severity: "warning", code: "errors_only", name: f.name.clone(), argument: .None, message: "Every call threw or panicked. Include a successful call if possible." })
+    }
+    if f.arguments.is_empty() { return out }
+    let distinct = f.inputs.len()
+    if distinct == 1 {
+        out.push(Finding { severity: "info", code: "thin_inputs", name: f.name.clone(), argument: .None, message: "Only one argument list. Try another valid input and a boundary." })
+        return out
+    }
+    if f.cases < 5 { return out }
+    if distinct * 10 <= f.cases {
+        out.push(Finding { severity: "info", code: "thin_inputs", name: f.name.clone(), argument: .None, message: "At least 90% of calls repeat an argument list. Review whether more varied inputs are useful." })
+    }
+    for a in f.arguments {
+        let kinds = a.shapes.keys_cloned()
+        if a.omitted == f.cases {
+            out.push(Finding { severity: "info", code: "omitted_argument", name: f.name.clone(), argument: .Some(a.index), message: "This parameter is always omitted. Try supplying a value." })
+        } else if a.seen.len() <= 1 && a.omitted == 0 {
+            out.push(Finding { severity: "info", code: "constant_argument", name: f.name.clone(), argument: .Some(a.index), message: "Only one supplied value. Vary it while holding other arguments fixed." })
+        } else if kinds.len() == 1 && a.omitted == 0 && is_one_of(kinds[0], "string multi_array singleton_array object") {
+            out.push(Finding { severity: "info", code: "uniform_shape", name: f.name.clone(), argument: .Some(a.index), message: "Only one nonempty shape. Include empty or different-sized inputs if supported." })
+        }
+    }
+    out
+}
+
+fn class_findings(c: ClassUse) -> Vec<Finding> {
+    if c.cases == 0 {
+        return [Finding { severity: "warning", code: "missing_export", name: c.name.clone(), argument: .None, message: "No recorded scenarios. Exercise the constructor and a method." }]
+    }
+    if c.constructor_errors == c.cases {
+        return [Finding { severity: "warning", code: "errors_only", name: c.name.clone(), argument: .None, message: "Every constructor threw. Include a successful scenario if possible." }]
+    }
+    let out: Vec<Finding> = []
+    for m in c.methods.keys_cloned() {
+        if (c.methods.get_cloned(m) ?? 0) == 0 {
+            out.push(Finding { severity: "info", code: "missing_method", name: c.name.clone(), argument: .None, message: "No scenario reached $m. Include it in a valid sequence." })
+        }
+    }
+    out
+}
+
+/// The recorded cases, read under the lock every command that changes them holds.
+fn locked_cases(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { NotPorted } {
+    let work = join(dir, ".blood-anything")
+    let fd = try {
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.open(join(work, "recording.lock"), .ReadWriteCreate)?
+    } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    let out: Option<Vec<std.json.Value>> = try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        // Rust puts back what an interrupted `fuzz` left.
+        if exists(join(work, "fuzz-restore"))? || exists(join(work, "fuzz-restore-finished"))? { .None }
+        else { .Some(read_cases(join(dir, "cases.jsonl"))?) }
+    } catch { std.sys.IoError { .. } => .None, NotPorted { .. } => .None }
+    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    out ?? fail NotPorted {}
+}
+
+pub fn coverage(args: Vec<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
+    let given = folder_args(args)?
+    let m = load_manifest(given.root)?
+    if m.kind == "c-abi" || (m.functions.is_empty() && m.classes.is_empty()) { fail NotPorted {} }
+    let ids = std.BTreeMap.new<str, u64>()
+    let functions: Vec<FunctionUse> = []
+    let metrics: u64 = 0
+    for f in m.functions {
+        if ids.get_cloned(f.name).is_some() { fail NotPorted {} }
+        ids.insert(f.name.clone(), functions.len())
+        let arguments: Vec<ArgumentUse> = []
+        for p in f.params {
+            arguments.push(ArgumentUse { index: arguments.len(), param: p.clone(), omitted: 0, seen: Set.new<str>(), shapes: std.BTreeMap.new<str, u64>() })
+        }
+        metrics = metrics + 1 + arguments.len()
+        functions.push(FunctionUse { name: f.name.clone(), cases: 0, threw: 0, inputs: Set.new<str>(), arguments })
+    }
+    let class_ids = std.BTreeMap.new<str, u64>()
+    let classes: Vec<ClassUse> = []
+    for c in m.classes {
+        if class_ids.get_cloned(c.name).is_some() { fail NotPorted {} }
+        class_ids.insert(c.name.clone(), classes.len())
+        let methods = std.BTreeMap.new<str, u64>()
+        for name in c.methods { methods.insert(name.clone(), 0) }
+        classes.push(ClassUse { name: c.name.clone(), cases: 0, constructor_errors: 0, methods, unrecognized: 0 })
+    }
+    let rows = locked_cases(given.root)?
+    let limit = 1_000_000 / (if metrics == 0 { 1 } else { metrics })
+    if limit > 65_536 { limit = 65_536 }
+    // From here on the counts of distinct values can be capped.
+    if rows.len() >= limit { fail NotPorted {} }
+    let unrecognized: u64 = 0
+    for row in rows {
+        check_row(row)?
+        if field(row, "fn").is_some() {
+            match ids.get_cloned(need_str(row, "fn")?) {
+                .Some(id) => observe(mut functions[id], row, m.language)?,
+                .None => unrecognized = unrecognized + 1,
+            }
+            continue
+        }
+        let .Some(id) = class_ids.get_cloned(need_str(row, "class")?) else { unrecognized = unrecognized + 1; continue }
+        classes[id].cases = classes[id].cases + 1
+        if field(list_at(row, "results")[0], "error").is_some() {
+            classes[id].constructor_errors = classes[id].constructor_errors + 1
+            continue
+        }
+        for call in list_at(row, "calls") {
+            let method = need_str(call, "method")?
+            if classes[id].methods.get_cloned(method).is_some() { add_one(mut classes[id].methods, method) }
+            else { classes[id].unrecognized = classes[id].unrecognized + 1 }
+        }
+    }
+
+    let findings: Vec<Finding> = []
+    if unrecognized > 0 {
+        findings.push(Finding { severity: "warning", code: "unrecognized_cases", name: "", argument: .None, message: "$unrecognized cases name exports outside this manifest. Check that the recording belongs to this bridge." })
+    }
+    for f in functions { for x in move function_findings(f) { findings.push(x) } }
+    for c in classes { for x in move class_findings(c) { findings.push(x) } }
+
+    if given.json {
+        let fs: Vec<str> = []
+        for f in functions {
+            let ps: Vec<str> = []
+            for a in f.arguments {
+                ps.push(json_object([
+                    pair("index", "${a.index}"), pair("name", json_string(a.param.name)), pair("omitted", "${a.omitted}"),
+                    pair("distinct", "${a.seen.len()}"), pair("shapes", count_json(a.shapes)),
+                ]))
+            }
+            fs.push(json_object([
+                pair("name", json_string(f.name)), pair("cases", "${f.cases}"), pair("threw", "${f.threw}"), pair("not_rerun", "0"),
+                pair("distinct_inputs", "${f.inputs.len()}"), pair("parameters", json_list(ps)), pair("intervals", "[]"), pair("pairs", "[]"),
+            ]))
+        }
+        let cs: Vec<str> = []
+        for c in classes {
+            cs.push(json_object([
+                pair("name", json_string(c.name)), pair("cases", "${c.cases}"), pair("constructor_errors", "${c.constructor_errors}"),
+                pair("methods", count_json(c.methods)), pair("unrecognized_calls", "${c.unrecognized}"),
+            ]))
+        }
+        let notes: Vec<str> = []
+        for x in findings {
+            notes.push(json_object([
+                pair("code", json_string(x.code)), pair("severity", json_string(x.severity)), pair("export", json_string(x.name)),
+                pair("argument", match x.argument { .Some(i) => "$i", .None => "null" }), pair("message", json_string(x.message)),
+            ]))
+        }
+        return pretty(json_object([
+            pair("schema", "\"blood-anything/coverage@1\""), pair("scope", "\"recorded_inputs\""),
+            pair("language", json_string(language_name(m.language)?)), pair("limitations", json_string(LIMITATIONS)),
+            pair("cases", "${rows.len()}"), pair("unrecognized_cases", "$unrecognized"), pair("distinct_limit", "$limit"),
+            pair("distinct_counts_capped", "false"), pair("functions", json_list(fs)), pair("classes", json_list(cs)),
+            pair("findings", json_list(notes)),
+        ]))
+    }
+    let out = "${rows.len()} cases, ${functions.len()} functions, ${classes.len()} classes\n$LIMITATIONS\n"
+    for f in functions { out.push("${f.name}: ${f.cases} calls, ${f.inputs.len()} distinct inputs, ${f.threw} threw\n") }
+    for c in classes {
+        let reached: u64 = 0
+        let names = c.methods.keys_cloned()
+        for n in names { if (c.methods.get_cloned(n) ?? 0) > 0 { reached = reached + 1 } }
+        out.push("${c.name}: ${c.cases} scenarios, ${c.constructor_errors} constructor errors, $reached of ${names.len()} methods reached\n")
+    }
+    for x in findings {
+        let at = match x.argument { .Some(i) => " args[$i]", .None => "" }
+        out.push("${x.severity} ${x.name}$at [${x.code}] ${x.message}\n")
+    }
+    out.push("\n")
+    out
+}
+
+test "kinds of numbers" {
+    assert number_shape(-0.0) == "negative_zero"
+    assert number_shape(-1.5) == "negative_fractional"
+    assert number_shape(3.0) == "positive_integer"
+}

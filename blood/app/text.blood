@@ -24,6 +24,9 @@ pub fn words(s: str) -> Vec<str> {
     out
 }
 
+/// Whether `word` is one of the words of `list`.
+fn is_one_of(word: str, list: str) -> bool { words(list).contains(word) }
+
 /// How many bytes of white space `s` starts with.
 pub fn indent(s: str) -> u64 {
     let at: u64 = 0

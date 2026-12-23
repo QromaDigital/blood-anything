@@ -1,0 +1,103 @@
+// `blood-anything.json`, what `bridge` generated, from src/bridge.rs. A manifest Rust would refuse
+// is Rust's to refuse.
+namespace blood_anything
+
+struct Param { name: str, rest: bool, keyword_only: bool }
+struct Function { name: str, params: Vec<Param> }
+struct Class { name: str, methods: Vec<str> }
+struct Manifest { language: str, kind: str, functions: Vec<Function>, classes: Vec<Class> }
+
+fn language_name(id: str) -> str fails { NotPorted } {
+    for l in languages() { if l.id == id { return l.name.clone() } }
+    fail NotPorted {}
+}
+
+/// The objects in the list `key`, `[]` when an optional one is missing.
+fn objects(v: std.json.Value, key: str, required: bool) -> Vec<std.json.Value> fails { NotPorted } {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = field(v, key) else { if required { fail NotPorted {} }; return out }
+    match x {
+        .List { items } => for i in std.buf.view_of(items) { if i is .Object { .. } { out.push(i.clone()) } else { fail NotPorted {} } },
+        _ => fail NotPorted {},
+    }
+    out
+}
+
+fn need_flag(v: std.json.Value, key: str) -> bool fails { NotPorted } {
+    if field(v, key).is_none() { fail NotPorted {} }
+    flag(v, key)?
+}
+
+fn need_line(v: std.json.Value) fails { NotPorted } {
+    need_str(v, "file")?
+    if need_u64(v, "line")? > 0xffff_ffff { fail NotPorted {} }
+}
+
+fn params_at(v: std.json.Value, key: str) -> Vec<Param> fails { NotPorted } {
+    let out: Vec<Param> = []
+    for p in objects(v, key, true)? {
+        need_str(p, "ts_type")?
+        need_flag(p, "optional")?
+        opt_str(p, "default")?
+        opt_str(p, "native_type")?
+        if field(p, "positional_only") is .Some(x) { if !(x is .Null) { flag(p, "positional_only")? } }
+        out.push(Param { name: need_str(p, "name")?, rest: need_flag(p, "rest")?, keyword_only: flag(p, "keyword_only")? })
+    }
+    out
+}
+
+fn function_of(v: std.json.Value) -> Function fails { NotPorted } {
+    need_line(v)?
+    need_str(v, "returns")?
+    need_flag(v, "is_async")?
+    for k in ["is_generator", "uses_instanceof", "prints", "whole_module"] { flag(v, k)? }
+    for k in ["blocker", "native_return", "prototype"] { opt_str(v, k)? }
+    for k in ["type_params", "mutates"] { str_list(v, k)? }
+    Function { name: need_str(v, "name")?, params: params_at(v, "params")? }
+}
+
+fn load_manifest(dir: str) -> Manifest needs { std.sys.Fs } fails { NotPorted } {
+    let file = join(dir, MANIFEST)
+    if !exists(file)? { fail NotPorted {} }
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(rules_text(file_bytes(file)?)?), 100)? } catch {
+        std.json.Bad { .. } => fail NotPorted {},
+        NotPorted { .. } => fail NotPorted {},
+    }
+    if !(v is .Object { .. }) { fail NotPorted {} }
+    no_repeated_key(v)?
+    // `batches`, `domain` and `end_state` stay with Rust until a command needs them.
+    known_fields(v, [
+        "schema", "root", "unit", "language", "kind", "crate_name", "exports", "classes", "js_only", "allocator",
+        "float_tolerance", "ignore_key_order", "messages", "no_messages", "legacy_recording",
+    ])?
+    need_str(v, "schema")?
+    need_str(v, "root")?
+    need_str(v, "unit")?
+    for k in ["ignore_key_order", "messages", "no_messages"] { flag(v, k)? }
+    let kind = need_str(v, "kind")?
+    if !is_one_of(kind, "napi wasm pyo3 c-abi ffi") { fail NotPorted {} }
+    if field(v, "allocator").is_some() && !is_one_of(need_str(v, "allocator")?, "mimalloc rusty_alloc") { fail NotPorted {} }
+    if field(v, "float_tolerance") is .Some(x) { if !(x is .Null) { number(x)? } }
+    // A name with a `-` or `_` inside is no Rust keyword and no reserved file name.
+    let name = need_str(v, "crate_name")?
+    if !is_app_name(name) || !(name.contains("-") || name.contains("_")) { fail NotPorted {} }
+    let language = if field(v, "language").is_some() { need_str(v, "language")? } else { "ts" }
+    language_name(language)?
+    for j in objects(v, "js_only", false)? {
+        need_str(j, "name")?
+        need_str(j, "reason")?
+        need_line(j)?
+    }
+    let functions: Vec<Function> = []
+    for f in objects(v, "exports", true)? { functions.push(function_of(f)?) }
+    let classes: Vec<Class> = []
+    for c in objects(v, "classes", false)? {
+        need_line(c)?
+        opt_str(c, "blocker")?
+        params_at(c, "constructor")?
+        let methods: Vec<str> = []
+        for m in objects(c, "methods", true)? { methods.push(function_of(m)?.name.clone()) }
+        classes.push(Class { name: need_str(c, "name")?, methods })
+    }
+    Manifest { language, kind, functions, classes }
+}
