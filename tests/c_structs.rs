@@ -253,7 +253,7 @@ fn structs_by_value_and_pointers_into_strings_cross_the_c_bridge() {
         "a struct holding a pointer stays in C"
     );
 
-    let header = std::fs::read_to_string(dir.join("include/q_rs.h")).unwrap();
+    let header = std::fs::read_to_string(dir.join("include/q_blood.h")).unwrap();
     assert!(
         header.contains("typedef struct { int32_t num; int32_t den; } Rational;"),
         "{header}"

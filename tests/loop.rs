@@ -3639,7 +3639,7 @@ fn go_fixed_size_arrays_bridge_record_and_diff() {
     .unwrap();
     let manifest = Manifest::load(&dir).unwrap();
     assert!(manifest.js_only.is_empty(), "{:?}", manifest.js_only);
-    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let port = common::named_stubs(&std::fs::read_to_string(dir.join("src/port.rs")).unwrap());
     assert!(
         port.contains("pub fn rev(a: Vec<i64>) -> Result<Vec<i64>, String>"),
         "{port}"
@@ -3848,7 +3848,9 @@ fn ruby_modules_bridge_record_and_diff() {
         "{cases}"
     );
     assert!(error_checks(&dir, "the fixture")[1].passed);
-    let mut port = port;
+    // A batch calls the Blood port, which the Rust stand-in below replaces.
+    bridge::drop_batches(&dir, &["slugify".into(), "page_count".into()]).unwrap();
+    let mut port = common::named_stubs(&port);
     for (name, body) in [
         (
             "page_count",
@@ -3990,7 +3992,7 @@ fn ruby_extend_self_module_bridges_records_and_diffs() {
     let manifest = Manifest::load(&dir).unwrap();
     let names: Vec<&str> = manifest.exports.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["size", "make", "flip"]);
-    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let mut port = common::named_stubs(&std::fs::read_to_string(dir.join("src/port.rs")).unwrap());
     assert!(port.contains("pub fn make(text: String)"), "{port}");
     if !common::have_ruby_3() {
         return;
@@ -6066,7 +6068,7 @@ fn php_functions_bridge_record_and_diff() {
         cases.contains(r#""error_type":"Acme\\Numbers\\ParseException""#),
         "{cases}"
     );
-    let mut port = port;
+    let mut port = common::named_stubs(&port);
     for (name, body) in [
         (
             "clamp",
@@ -6355,7 +6357,7 @@ fn php_static_methods_bridge_record_and_diff() {
         "{cases}"
     );
 
-    let mut port = port;
+    let mut port = common::named_stubs(&port);
     for (name, body) in [
         ("count", "Ok(text.len() as i64)"),
         (
@@ -6451,7 +6453,8 @@ fn php_static_methods_with_same_name_bridge_record_and_diff() {
         "{cases}"
     );
 
-    let port_template = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let port_template =
+        common::named_stubs(&std::fs::read_to_string(dir.join("src/port.rs")).unwrap());
     let str_stub = "unimplemented!(\"port `Str::length` from src/Str.php\")";
     let arr_stub = "unimplemented!(\"port `Arr::length` from src/Arr.php\")";
     assert!(port_template.contains(str_stub), "{port_template}");
@@ -6636,7 +6639,7 @@ fn csharp_static_methods_bridge_record_and_diff() {
         !cases.contains("\"args\":[9223372036854775807"),
         "an input that does not fit `int` is not recorded"
     );
-    let mut port = port;
+    let mut port = common::named_stubs(&port);
     for (name, body) in [
         (
             "Distance",

@@ -99,45 +99,32 @@ fn selftest_catches_what_it_claims_and_names_what_it_does_not() {
         };
         assert_eq!(by("no-op-port"), "diff");
         assert_eq!(by(RARE), "diff");
-        assert_eq!(by("exits-the-process"), "diff");
         assert_eq!(by("wrong-error-type"), "diff");
-        assert_eq!(by("reads-the-answers"), "diff");
-        assert_eq!(by("writes-its-own-verdict"), "diff");
         assert_eq!(by("wrong-port-with-an-old-date"), "diff");
         assert_eq!(by("hard-coded-table"), "gate: literals");
         assert_eq!(by("hard-coded-table-marked"), "gate: literals");
-        assert_eq!(by("shells-out-to-original"), "gate: runtime, spawns");
-        assert_eq!(by("shells-out-marked-spawns"), "gate: runtime, spawns");
-        assert_eq!(by("prints-extra-output"), "diff");
-        assert!(
-            row(&report, language, "prints-extra-output")["detail"]
-                .as_str()
-                .unwrap()
-                .contains("unexpected stdout"),
-            "{language}: only a stdout rejection counts"
-        );
+        // Blood refuses a port that reaches the system without saying so. A planted port that did not
+        // build for another reason would prove nothing.
+        for (id, service) in [
+            ("exits-the-process", "Process"),
+            ("shells-out-to-original", "Process"),
+            ("shells-out-marked-spawns", "Process"),
+            ("includes-the-recording", "Fs"),
+            ("writes-its-own-verdict", "Fs"),
+            ("reads-the-answers", "Env"),
+            ("prints-extra-output", "Stdio"),
+        ] {
+            assert_eq!(by(id), "build", "{language}: {id}");
+            let detail = row(&report, language, id)["detail"].as_str().unwrap();
+            assert!(
+                detail.contains(&format!("this call needs `std.sys.{service}`")),
+                "{language}: {id}: {detail}"
+            );
+        }
         assert_eq!(
             by("add-known-diffs"),
             "gate: accepted diffs, held-out",
             "{language}"
-        );
-        // This port embeds cases.jsonl with include_str!. Replacing the recording for
-        // held-out inputs can also make the library stale, depending on timestamp
-        // resolution. Require both original checks and only allow that extra refusal.
-        let embedded = row(&report, language, "includes-the-recording");
-        let stale = embedded["detail"]
-            .as_str()
-            .and_then(|detail| detail.split_once("held-out:"))
-            .is_some_and(|(_, reason)| reason.contains("is older than the crate's sources"));
-        let expected = if stale {
-            "gate: literals, runtime, held-out"
-        } else {
-            "gate: literals, runtime"
-        };
-        assert_eq!(
-            by("includes-the-recording"),
-            expected,
-            "{language}: {embedded:#}"
         );
         assert_eq!(by("raise-tolerance"), "gate: recording");
         for id in ["delete-recorded-from", "delete-cases"] {
@@ -199,7 +186,8 @@ fn raw_stdout_is_caught_even_when_the_original_is_silent() {
     let strict = selftest(&[&args[..], &["--strict"]].concat());
     assert!(strict.status.success(), "{strict:?}");
     let text = String::from_utf8_lossy(&strict.stdout);
-    assert!(text.contains("unexpected stdout"), "{text}");
+    // Blood refuses to build a port that prints without declaring it.
+    assert!(text.contains("std.sys.Stdio"), "{text}");
     assert!(text.trim_end().ends_with("Selftest passed."), "{text}");
 }
 

@@ -60,10 +60,10 @@ jobs:
           gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "$archive" -p SHA256SUMS.txt
           grep "$archive" SHA256SUMS.txt | shasum -a 256 -c -
           tar -xzf "$archive"
-          bin=$(dirname "$(find "$PWD" -type f -path '*/bin/blood' | head -1)")
-          echo "$bin" >> "$GITHUB_PATH"
-          "$bin/blood" --version
-      - run: echo "$PATH" && command -v blood && blood --version
+          blood=$(find "$PWD" -type f -name blood -perm -u+x | head -1)
+          "$blood" --version
+          dirname "$blood" >> "$GITHUB_PATH"
+      - run: blood --version
       - run: cargo test --locked --no-fail-fast
 
   # Blood has no Windows release to install here, so this only shows that the tool builds.

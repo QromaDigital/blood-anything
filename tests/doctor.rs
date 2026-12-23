@@ -74,7 +74,11 @@ fn doctor_reports_whether_php_has_the_ffi_extension() {
     let home = dir.join("home");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    for (tool, banner) in [("cargo", "cargo 1.97.0"), ("cc", "cc 1.0")] {
+    for (tool, banner) in [
+        ("cargo", "cargo 1.97.0"),
+        ("cc", "cc 1.0"),
+        ("blood", "blood 0.0.19"),
+    ] {
         let path = bin.join(tool);
         std::fs::write(&path, format!("#!/bin/sh\necho '{banner}'\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();

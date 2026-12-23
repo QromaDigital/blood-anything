@@ -195,7 +195,7 @@ fn pointer_arguments_cross_the_c_bridge() {
         .unwrap();
     assert_eq!(find.returns, "ptr:0");
 
-    let header = std::fs::read_to_string(dir.join("include/buf_rs.h")).unwrap();
+    let header = std::fs::read_to_string(dir.join("include/buf_blood.h")).unwrap();
     assert!(
         header.contains("uint32_t sum_update(uint32_t s, const uint8_t *buf, size_t len);"),
         "{header}"

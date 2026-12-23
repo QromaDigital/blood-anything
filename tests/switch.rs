@@ -1184,7 +1184,7 @@ fn a_ruby_shadow_written_elsewhere_still_finds_the_built_extension() {
     let ruby_dir = crate_dir.join("ruby");
     std::fs::create_dir_all(&ruby_dir).unwrap();
     std::fs::write(
-        ruby_dir.join("nums_rs_native.rb"),
+        ruby_dir.join("nums_blood_native.rb"),
         "module BloodAnythingNativeNumsBlood\n  def self.method_missing(_name, *_args)\n    4\n  end\n\n  \
          def self.respond_to_missing?(*)\n    true\n  end\nend\n",
     )
@@ -1215,7 +1215,7 @@ fn a_ruby_shadow_written_elsewhere_still_finds_the_built_extension() {
     let default = blood_anything::shadow::shadow(&crate_dir, None).unwrap();
     assert_eq!(
         native_line(&default.path),
-        "require_relative \"nums_rs_native\""
+        "require_relative \"nums_blood_native\""
     );
     assert_eq!(load(&default.path), "4");
 
@@ -1224,7 +1224,7 @@ fn a_ruby_shadow_written_elsewhere_still_finds_the_built_extension() {
     let out = blood_anything::shadow::shadow(&crate_dir, Some(&elsewhere)).unwrap();
     assert_eq!(
         native_line(&out.path),
-        "require_relative \"../blood/nums-blood/ruby/nums_rs_native\""
+        "require_relative \"../blood/nums-blood/ruby/nums_blood_native\""
     );
     assert_eq!(load(&out.path), "4");
     std::fs::remove_dir_all(root).unwrap();

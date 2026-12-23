@@ -1506,7 +1506,7 @@ end)";
         .unwrap();
         std::fs::write(
             dir.join("check_native.rb"),
-            "module BloodAnythingNativeCheckRs\n  def self.report(expected, actual)\n    \
+            "module BloodAnythingNativeCheckBlood\n  def self.report(expected, actual)\n    \
              [expected == actual, [], \"want #{expected}, got #{actual}\\n\", nil]\n  end\n\n  \
              def self.seen(copies, printed, raised)\n    [[copies, printed, raised], [], \"#{copies}\\n\", nil]\n  end\n\n  \
              def self.near(expected, actual)\n    expected - actual\n  end\nend\n",
@@ -1658,7 +1658,7 @@ end)";
         .unwrap();
         std::fs::write(
             dir.join("check_native.rb"),
-            "module BloodAnythingNativeCheckRs\n  FAILURES = [nil, \"Check::Bad: bad 1\", \"ArgumentError: bad 1\", \"Check::Bad: other\"].freeze\n\n  \
+            "module BloodAnythingNativeCheckBlood\n  FAILURES = [nil, \"Check::Bad: bad 1\", \"ArgumentError: bad 1\", \"Check::Bad: other\"].freeze\n\n  \
              def self.loud(n)\n    [n, [], \"#{n}\\n\", FAILURES[n]]\n  end\n\n  \
              def self.quiet(n)\n    BloodAnythingEffects.finish(\"\", FAILURES[n]) if FAILURES[n]\n\n    n\n  end\nend\n",
         )

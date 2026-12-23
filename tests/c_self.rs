@@ -36,6 +36,7 @@ fn a_c_caller_links_against_a_port_of_a_function_named_self() {
     .crate_dir;
     let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
     assert!(port.contains("pub fn self_("), "{port}");
+    let port = common::rust_stubs(&port);
     let head = port.split("\n/// Port of").next().unwrap();
     std::fs::write(
         dir.join("src/port.rs"),
