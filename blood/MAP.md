@@ -25,6 +25,7 @@ command and not by module.
 | `log` | done | logs with unreadable lines, `--json` with held-out counts, crates of `bridge` |
 | `cases` | reading, `--stats` | `--minimize`, recordings it would refuse |
 | `new` | done | folders or names it refuses, paths with quotes or letters outside ASCII |
+| `spec` | `approve` | `check`, cases with tables, links, values of several lines, errors |
 | `clean` | done | caches holding links, a relative `CARGO_TARGET_DIR` |
 | `result` | done | errors |
 | `bench` | `--compare` | measuring, reports it cannot read or that are empty |
@@ -32,7 +33,8 @@ command and not by module.
 
 What the rest waits for:
 
-- `spec`, `app` and `drift` read and write TOML cases: Blood's `toml` package.
+- `app` and `drift` write TOML cases: Blood's `toml` package, or more of the reader in `spec.blood`.
+  `spec check` also builds and replays the app.
 - `contract`, `brief`, `map`, `diff`, `gate`, `report`, `enable` and `cases --minimize` start from the
   manifest and check the recording against the original's source. That check follows the original's
   imports (`harness::imported_closure`), so it needs the language readers.
@@ -43,11 +45,9 @@ and have no Blood version. Reading those languages with tree-sitter would have t
 
 ## Check
 
-`blood/app/cases.jsonl` holds the cases. In an empty folder, with RUST the Rust program and BLOOD
-the build of `blood/app`:
+`blood/app/cases.jsonl` holds the cases. This records them with the Rust program and replays them on
+the build of `blood/app`, with the Rust program to fall back on and without:
 
-    RUST app record . --no-traps --inputs cases.jsonl -- RUST
-    BLOOD_ANYTHING_RUST=RUST RUST app replay . --build BLOOD
+    scripts/check-blood-port.sh <Rust program> <Blood program>
 
-With `BLOOD_ANYTHING_RUST` naming no file, the cases that fail are the ones that fall back.
-Last run, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 579 of 579 match, 442 without Rust.
+Last run, 2026-12-24, Windows, Blood 0.0.19 (5e0e1cdf): 663 of 663 match, 471 without Rust.

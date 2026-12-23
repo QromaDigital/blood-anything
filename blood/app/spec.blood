@@ -1,0 +1,346 @@
+// `spec approve`: the cases of an app made by `new`, as its user approved them, from src/spec.rs
+// and the case reader of src/app.rs.
+namespace blood_anything
+
+enum TomlValue {
+    Text { value: str },
+    Texts { items: Vec<str> },
+    Whole,
+    Flag,
+}
+
+struct Toml { keys: Vec<str>, values: Vec<TomlValue> }
+
+/// One TOML value of a case: a string, a whole number, `true`, `false` or a list of strings on one
+/// line. Returns it with where it ends.
+fn toml_value(line: str, from: u64) -> (TomlValue, u64) fails { NotPorted } {
+    if from >= line.len() { fail NotPorted {} }
+    let first = line.byte(from)
+    if first == 34 || first == 39 {
+        // `"""` and `'''` start a text of several lines.
+        if from + 2 < line.len() && line.byte(from + 1) == first && line.byte(from + 2) == first { fail NotPorted {} }
+        let end = from + 1
+        while end < line.len() && line.byte(end) != first {
+            let b = line.byte(end)
+            if b < 32 || b == 127 { fail NotPorted {} }
+            if first == 34 && b == 92 {
+                // The escapes TOML and JSON share.
+                if end + 1 >= line.len() || !"\"\\bfnrt".contains(line[end + 1..end + 2]) { fail NotPorted {} }
+                end = end + 1
+            }
+            end = end + 1
+        }
+        if end >= line.len() { fail NotPorted {} }
+        if first == 39 { return (.Text { value: line[from + 1..end].clone() }, end + 1) }
+        let v = try { std.json.decode_value_bytes(std.bytes.of_str(line[from..end + 1]), 4)? } catch { std.json.Bad { .. } => fail NotPorted {} }
+        return (.Text { value: v.as_str() ?? fail NotPorted {} }, end + 1)
+    }
+    if first == 91 {
+        let items: Vec<str> = []
+        let at = from + 1
+        while true {
+            at = skip_blank(line, at)
+            if at >= line.len() { fail NotPorted {} }
+            if line.byte(at) == 93 { return (.Texts { items }, at + 1) }
+            let (v, next) = toml_value(line, at)?
+            match v { .Text { value } => items.push(value), _ => fail NotPorted {} }
+            at = skip_blank(line, next)
+            if at >= line.len() { fail NotPorted {} }
+            if line.byte(at) == 44 { at = at + 1 } else if line.byte(at) != 93 { fail NotPorted {} }
+        }
+    }
+    let end = from
+    while end < line.len() && (is_letter(line.byte(end)) || (line.byte(end) >= 48 && line.byte(end) <= 57)) { end = end + 1 }
+    let word = line[from..end].clone()
+    if word == "true" || word == "false" { return (.Flag, end) }
+    // A leading zero is no TOML number.
+    if word.is_empty() || word.len() > 9 || (word.len() > 1 && word.starts_with("0")) { fail NotPorted {} }
+    for i in 0..word.len() { if is_letter(word.byte(i)) { fail NotPorted {} } }
+    (.Whole, end)
+}
+
+fn skip_blank(line: str, from: u64) -> u64 {
+    let at = from
+    while at < line.len() && (line.byte(at) == 32 || line.byte(at) == 9) { at = at + 1 }
+    at
+}
+
+/// A case written as `key.key = value` lines, as `new` writes them. Tables, and values of several
+/// lines, are Rust's.
+fn read_toml(text: str) -> Toml fails { NotPorted } {
+    let out = Toml { keys: [], values: [] }
+    for line in lines(text) {
+        let at = skip_blank(line, 0)
+        if at == line.len() { continue }
+        if line.byte(at) != 35 {
+            let end = at
+            while end < line.len() && (is_letter(line.byte(end)) || (line.byte(end) >= 48 && line.byte(end) <= 57) || line.byte(end) == 45 || line.byte(end) == 46 || line.byte(end) == 95) { end = end + 1 }
+            let key = line[at..end].clone()
+            if key.is_empty() || key.starts_with(".") || key.ends_with(".") || key.contains("..") { fail NotPorted {} }
+            // A key set twice, or both a value and a table, is an error.
+            for k in out.keys { if k == key || k.starts_with("$key.") || key.starts_with("$k.") { fail NotPorted {} } }
+            at = skip_blank(line, end)
+            if at >= line.len() || line.byte(at) != 61 { fail NotPorted {} }
+            let (v, next) = toml_value(line, skip_blank(line, at + 1))?
+            out.keys.push(key)
+            out.values.push(v)
+            at = skip_blank(line, next)
+        }
+        if at == line.len() { continue }
+        if line.byte(at) != 35 { fail NotPorted {} }
+        for i in at..line.len() { if (line.byte(i) < 32 && line.byte(i) != 9) || line.byte(i) == 127 { fail NotPorted {} } }
+    }
+    out
+}
+
+fn toml_at(doc: Toml, key: str) -> Option<TomlValue> {
+    for i in 0..doc.keys.len() { if doc.keys[i] == key { return .Some(doc.values[i].clone()) } }
+    .None
+}
+
+fn toml_str(doc: Toml, key: str) -> Option<str> fails { NotPorted } {
+    match toml_at(doc, key) {
+        .None => .None,
+        .Some(v) => match v { .Text { value } => .Some(value.clone()), _ => fail NotPorted {} },
+    }
+}
+
+/// Fails unless `path` is plain and relative, spelled in the one way the case hash writes it.
+fn plain_relative(path: str) fails { NotPorted } {
+    if path.is_empty() || path.starts_with("-") || path.contains("\\") || path.contains(":") { fail NotPorted {} }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { fail NotPorted {} } }
+}
+
+/// What is at `path`, `.None` when nothing is. A link is Rust's.
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { NotPorted } {
+    if !exists(path)? { return .None }
+    let kind = try { std.sys.Fs.lstat(path)?.kind } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    if kind != .File && kind != .Dir { fail NotPorted {} }
+    .Some(kind)
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { NotPorted } {
+    let found = try { std.sys.Fs.list_lossless(dir)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    if !found.invalid.is_empty() { fail NotPorted {} }
+    let out: Vec<str> = []
+    for e in found.entries { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// `path` as the disk spells it. A link or a short name on the way is Rust's.
+fn real_folder(path: str) -> str needs { std.sys.Fs } fails { NotPorted } {
+    let windows = std.os.target() is .Windows
+    let parts: Vec<str> = []
+    for p in (if windows { path.replace("\\", "/") } else { path.clone() }).split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    let out = "/"
+    let from: u64 = 0
+    if windows {
+        if parts.is_empty() || parts[0].len() != 2 || parts[0].byte(0) < 65 || parts[0].byte(0) > 90 { fail NotPorted {} }
+        out = "${parts[0]}\\"
+        from = 1
+    }
+    for i in from..parts.len() {
+        let part = parts[i].clone()
+        let named: Vec<str> = []
+        for name in names_in(out)? {
+            if name == part { named = [name.clone()]; break }
+            if std.text.ascii_lower_str(name) == std.text.ascii_lower_str(part) { named.push(name.clone()) }
+        }
+        if named.len() != 1 { fail NotPorted {} }
+        out = join(out, named[0])
+        if (kind_of(out)? ?? fail NotPorted {}) != .Dir { fail NotPorted {} }
+    }
+    out
+}
+
+/// Adds the files under the folder `at` of the cases, in the order Rust walks them.
+fn add_files(cases: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } fails { NotPorted } {
+    match kind_of(join(cases, at))? { .Some(.Dir) => (), _ => return () }
+    for name in names_in(join(cases, at))? {
+        let path = "$at/$name"
+        if (kind_of(join(cases, path))? ?? fail NotPorted {}) == .Dir { add_files(cases, path, mut out)? }
+        else if !out.contains(path) { out.push(path) }
+    }
+}
+
+fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { NotPorted } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+}
+
+fn case_hash(cases: str, name: str, base: Option<str>) -> str needs { std.sys.Fs } fails { NotPorted } {
+    let files: Vec<str> = []
+    for ext in ["toml", "stdin", "stdout", "stderr", "removed", "effects"] {
+        if kind_of(join(cases, "$name.$ext"))? is .Some(kind) {
+            // Reading a folder as text is an error.
+            if kind != .File { fail NotPorted {} }
+            files.push("$name.$ext")
+        }
+    }
+    add_files(cases, "$name.in", mut files)?
+    add_files(cases, "$name.out", mut files)?
+    if base is .Some(b) { add_files(cases, b, mut files)? }
+    let config = file_bytes(join(cases, MANIFEST))?
+    // Rust refuses a config that is not UTF-8.
+    try { std.text.from_utf8(config.clone())? } catch { std.Malformed { .. } => fail NotPorted {} }
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(config)
+    for f in files {
+        all.push_byte(0)
+        all.push_str(f)
+        all.push_byte(0)
+        all.push_bytes(file_bytes(join(cases, f))?)
+    }
+    std.enc.hex_32(std.crypto.sha256(all.into_vec()))
+}
+
+struct AppCase { name: str, args: Vec<str>, stdout: Option<str>, base: Option<str> }
+
+fn app_case(cases: str, file: str) -> AppCase needs { std.sys.Fs } fails { NotPorted } {
+    let name = file[0..file.len() - 5].clone()
+    let doc = read_toml(rules_text(file_bytes(join(cases, file))?)?)?
+    let args: Vec<str> = []
+    match toml_at(doc, "args") {
+        .None => (),
+        // A string is split as a shell does, by Rust.
+        .Some(v) => match v { .Texts { items } => args = items.clone(), _ => fail NotPorted {} },
+    }
+    if toml_str(doc, "status")? is .Some(s) {
+        if s != "success" && s != "failed" && s != "interrupted" && s != "skipped" { fail NotPorted {} }
+    }
+    for k in doc.keys {
+        if k.starts_with("status.") && k != "status.code" { fail NotPorted {} }
+        if k == "fs" || k == "env" { fail NotPorted {} }
+    }
+    if toml_at(doc, "status.code") is .Some(code) { if !(code is .Whole) { fail NotPorted {} } }
+    if toml_at(doc, "fs.remove") is .Some(v) {
+        match v { .Texts { items } => for i in items { plain_relative(i)? }, _ => fail NotPorted {} }
+    }
+    let base = toml_str(doc, "fs.base")?
+    if base is .Some(b) { plain_relative(b)? }
+    let stdout = toml_str(doc, "stdout")?
+    for key in ["stdin", "stderr", "removed", "effects"] { toml_str(doc, key)? }
+    if stdout.is_none() && exists(join(cases, "$name.stdout"))? {
+        stdout = .Some(try { std.text.from_utf8(file_bytes(join(cases, "$name.stdout"))?)? } catch { std.Malformed { .. } => fail NotPorted {}, NotPorted { .. } => fail NotPorted {} })
+    }
+    AppCase { name, args, stdout, base }
+}
+
+struct Approval { hash: str, at: str }
+
+fn load_approvals(file: str) -> std.BTreeMap<str, Approval> needs { std.sys.Fs } fails { NotPorted } {
+    let out = std.BTreeMap.new<str, Approval>()
+    if kind_of(file)? is .None { return out }
+    let v = try { std.json.decode_value_bytes(file_bytes(file)?, 100)? } catch { std.json.Bad { .. } => fail NotPorted {}, NotPorted { .. } => fail NotPorted {} }
+    no_repeated_key(v)?
+    need_str(v, "schema")?
+    let saved = field(v, "cases") ?? fail NotPorted {}
+    if !(saved is .Object { .. }) { fail NotPorted {} }
+    if saved is .Object { keys, .. } {
+        for k in std.buf.view_of(keys) {
+            let a = field(saved, k) ?? fail NotPorted {}
+            out.insert(k.clone(), Approval { hash: need_str(a, "hash")?, at: need_str(a, "at")? })
+        }
+    }
+    out
+}
+
+/// A word as a POSIX shell takes it. Whether a letter outside ASCII needs quotes is Rust's to say.
+fn shell_quote(word: str) -> str fails { NotPorted } {
+    let plain = !word.is_empty()
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b > 126 { fail NotPorted {} }
+        if !is_letter(b) && !(b >= 48 && b <= 57) && !"-_./=:,+@%".contains(word[i..i + 1]) { plain = false }
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+pub fn spec(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { NotPorted } {
+    if args[0] != "approve" { fail NotPorted {} }
+    let wanted: Vec<str> = []
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--case" && i + 1 < args.len() && !args[i + 1].starts_with("-") {
+            wanted.push(args[i + 1].clone())
+            i = i + 1
+        } else if args[i].starts_with("--case=") {
+            wanted.push(args[i][7..args[i].len()].clone())
+        } else {
+            rest.push(args[i].clone())
+        }
+        i = i + 1
+    }
+    let given = folder_args(rest)?
+    let dir = real_folder(absolute(given.root)?)?
+    let cases = join(dir, "spec/cases")
+    for d in [join(dir, "spec"), cases.clone()] { match kind_of(d)? { .Some(.Dir) => (), _ => fail NotPorted {} } }
+    match kind_of(join(cases, MANIFEST))? { .Some(.File) => (), _ => fail NotPorted {} }
+    if exists(join(dir, "blood/app-cases"))? { fail NotPorted {} }
+
+    let found: Vec<AppCase> = []
+    let known: Vec<str> = []
+    for file in names_in(cases)? {
+        if !file.ends_with(".toml") || file == ".toml" || kind_of(join(cases, file))? != .Some(.File) { continue }
+        let c = app_case(cases, file)?
+        known.push(c.name.clone())
+        found.push(c)
+    }
+    if found.is_empty() { fail NotPorted {} }
+    for w in wanted { if !known.contains(w) { fail NotPorted {} } }
+
+    let file = join(dir, "spec/approved.json")
+    let approvals = load_approvals(file)?
+    let forgotten: Vec<str> = []
+    for name in approvals.keys_cloned() {
+        if wanted.is_empty() && !known.contains(name) { forgotten.push(name.clone()) }
+    }
+    for name in forgotten { approvals.remove(name) }
+    let seconds = std.time.wall_ns() / 1_000_000_000
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    let text = ""
+    let shown: Vec<str> = []
+    let unchanged: Vec<str> = []
+    for c in found {
+        if !wanted.is_empty() && !wanted.contains(c.name) { continue }
+        let hash = case_hash(cases, c.name, c.base.clone())?
+        if approvals.get_cloned(c.name) is .Some(old) { if old.hash == hash { unchanged.push(c.name.clone()); continue } }
+        approvals.insert(c.name.clone(), Approval { hash, at: at.clone() })
+        let one: Vec<str> = [pair("name", json_string(c.name)), pair("args", json_strings(c.args))]
+        let quoted: Vec<str> = []
+        for a in c.args { quoted.push(shell_quote(a)?) }
+        text.push("Approved ${c.name}: ${if quoted.is_empty() { "(no arguments)" } else { std.text.join(quoted, " ") }}\n")
+        if c.stdout is .Some(out) {
+            one.push(pair("stdout", json_string(out)))
+            let n: u64 = 0
+            for line in lines(out) { if n < 3 { text.push("    $line\n") }; n = n + 1 }
+        }
+        shown.push(json_object(one))
+    }
+    let saved: Vec<str> = []
+    for name in approvals.keys_cloned() {
+        if approvals.get_cloned(name) is .Some(a) {
+            saved.push(pair(name, json_object([pair("hash", json_string(a.hash)), pair("at", json_string(a.at))])))
+        }
+    }
+    let whole = pretty(json_object([pair("schema", "\"blood-anything/spec-approved@1\""), pair("cases", json_object(saved))]))
+    try { std.sys.Fs.write_atomic(file, std.bytes.of_str(whole))? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+
+    if given.json {
+        return pretty(json_object([
+            pair("schema", "\"blood-anything/spec-approve@1\""), pair("file", json_string(file)), pair("approved", json_list(shown)),
+            pair("unchanged", json_strings(unchanged)), pair("forgotten", json_strings(forgotten)),
+        ]))
+    }
+    if !unchanged.is_empty() { text.push("Already approved: ${std.text.join(unchanged, ", ")}\n") }
+    if !forgotten.is_empty() { text.push("No longer in the spec: ${std.text.join(forgotten, ", ")}\n") }
+    text.push("Saved in $file\n")
+    text
+}
+
+test "the lines of a case" {
+    let doc = read_toml("a.b = \"x\\ty\" # note\nargs = ['p', \"q\",]\n\nn = 10\nok = true\n")?
+    assert doc.keys == ["a.b", "args", "n", "ok"]
+    assert toml_str(doc, "a.b")? == .Some("x\ty")
+}

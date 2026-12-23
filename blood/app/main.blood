@@ -28,13 +28,14 @@ fn help(args: Vec<str>) -> Option<str> fails { Usage, NotPorted } {
     help_page(std.text.join(named, " "), false)
 }
 
-fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Refused, Usage, NotPorted } {
+fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } fails { Refused, Usage, NotPorted } {
     if help(args)? is .Some(text) { return text }
     let rest = args.slice(1, args.len())
     if args[0] == "explain" { return explain(rest)? }
     if args[0] == "rules" { return rules(rest)? }
     if args[0] == "log" { return log(rest)? }
     if args[0] == "new" { return new_app(rest)? }
+    if args[0] == "spec" { return spec(rest)? }
     if args[0] == "clean" { return clean(rest)? }
     if args[0] == "bench" { return bench(rest)? }
     if args[0] == "cases" { return cases(rest)? }
@@ -75,7 +76,7 @@ fn run_rust() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let text = try { answer(std.os.args())? } catch {
         Refused { message } => {
             std.sys.Stdio.write_err_bytes("error: ${message}\n")?
