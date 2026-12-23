@@ -1,0 +1,379 @@
+// `cases`: what a recording holds, from src/cases.rs.
+namespace blood_anything
+
+struct ErrorCount { error: str, cases: u64 }
+
+struct Summary {
+    name: str,
+    /// The lines of the recording that are this function's, by index.
+    lines: Vec<u64>,
+    threw: u64,
+    top_errors: Vec<ErrorCount>,
+    sources: std.BTreeMap<str, u64>,
+}
+
+struct Stats {
+    kind: str,
+    args: Vec<std.BTreeMap<str, u64>>,
+    items: Vec<std.BTreeMap<str, u64>>,
+    results: std.BTreeMap<str, u64>,
+    errors: std.BTreeMap<str, u64>,
+    in_args: std.BTreeMap<str, u64>,
+    in_results: std.BTreeMap<str, u64>,
+    methods: std.BTreeMap<str, u64>,
+}
+
+fn add_one(mut counts: std.BTreeMap<str, u64>, key: str) {
+    counts.insert(key.clone(), (counts.get_cloned(key) ?? 0) + 1)
+}
+
+/// The field's string, when it is one.
+fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+/// The field's items; none when it is no list.
+fn list_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if field(v, key) is .Some(x) { if x is .List { items } { for i in std.buf.view_of(items) { out.push(i.clone()) } } }
+    out
+}
+
+fn known_fields(v: std.json.Value, known: Vec<str>) fails { NotPorted } {
+    if v is .Object { keys, .. } { for k in std.buf.view_of(keys) { if !known.contains(k) { fail NotPorted {} } } }
+}
+
+/// The recorded cases. A recording Rust would refuse is Rust's to refuse.
+fn read_cases(file: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { NotPorted } {
+    if !exists(file)? { fail NotPorted {} }
+    let fields: Vec<str> = [
+        "fn", "args", "kwargs", "python_initialized", "class", "ctor", "calls", "results", "state", "ok", "error",
+        "error_type", "error_base", "post", "args_after", "kwargs_after", "stdout", "stdout_empty", "output", "panic",
+        "sentinel", "sentinel_placeholder", "missing", "from",
+    ]
+    let step: Vec<str> = ["ok", "error", "error_type", "error_base"]
+    let out: Vec<std.json.Value> = []
+    for line in lines(rules_text(read_or_empty(file)?)?) {
+        if indent(line) == line.len() { continue }
+        let v = try { std.json.decode_value_bytes(std.bytes.of_str(line), 100)? } catch { std.json.Bad { .. } => fail NotPorted {} }
+        no_repeated_key(v)?
+        known_fields(v, fields)?
+        for r in list_at(v, "results") { known_fields(r, step)? }
+        out.push(v)
+    }
+    out
+}
+
+/// The error of a call, `<class>: <message>` when the message does not name its class.
+fn error_text(v: std.json.Value) -> Option<str> fails { NotPorted } {
+    let e = match field(v, "error") { .Some(x) => x, .None => match field(v, "panic") { .Some(x) => x, .None => return .None } }
+    let message = match e.as_str() { .Some(s) => s, .None => compact(e)? }
+    if text_at(v, "error_type") is .Some(class) && !message.starts_with(class) { return .Some("$class: $message") }
+    .Some(message)
+}
+
+fn thrown(case: std.json.Value) -> Option<str> fails { NotPorted } {
+    if error_text(case)? is .Some(e) { return .Some(e) }
+    for r in list_at(case, "results") { if error_text(r)? is .Some(e) { return .Some(e) } }
+    .None
+}
+
+/// The first line, at most 120 characters of it.
+fn cut(text: str) -> str {
+    let all = lines(text)
+    let line = if all.is_empty() { "" } else { all[0].clone() }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < line.len() && n < 120 {
+        at = at + std.text.decode_char(line, at).len
+        n = n + 1
+    }
+    if at < line.len() || line.len() < text.len() { "${line[0..at]}..." } else { line }
+}
+
+/// Most first, then by name.
+fn most_first(counts: std.BTreeMap<str, u64>) -> Vec<ErrorCount> {
+    let out: Vec<ErrorCount> = []
+    for k in counts.keys_cloned() {
+        let n = counts.get_cloned(k) ?? 0
+        out.push(ErrorCount { error: k.clone(), cases: n })
+    }
+    // Stable, so equal counts stay in the order of their names.
+    out.sort_by_key({ c => 0xffff_ffff_ffff_ffff - c.cases })
+    out
+}
+
+fn summaries(cases: Vec<std.json.Value>, kept: bool) -> Vec<Summary> fails { NotPorted } {
+    let groups = std.BTreeMap.new<str, u64>()
+    let found: Vec<Summary> = []
+    for i in 0..cases.len() {
+        let name = text_at(cases[i], "class") ?? text_at(cases[i], "fn") ?? "?"
+        let at = match groups.get_cloned(name) {
+            .Some(at) => at,
+            .None => {
+                groups.insert(name.clone(), found.len())
+                found.push(Summary { name, lines: [], threw: 0, top_errors: [], sources: std.BTreeMap.new<str, u64>() })
+                found.len() - 1
+            },
+        }
+        found[at].lines.push(i)
+    }
+    let out: Vec<Summary> = []
+    for name in groups.keys_cloned() {
+        let s = found[groups.get_cloned(name) ?? 0].clone()
+        let errors = std.BTreeMap.new<str, u64>()
+        for i in s.lines {
+            if thrown(cases[i])? is .Some(e) {
+                s.threw = s.threw + 1
+                add_one(mut errors, cut(e))
+            }
+            let source = match field(cases[i], "from") {
+                .Some(from) => text_at(from, "source") ?? "unknown",
+                .None => if kept { "generated" } else { "unknown" },
+            }
+            add_one(mut s.sources, source)
+        }
+        for e in most_first(errors) { if s.top_errors.len() < 3 { s.top_errors.push(e.clone()) } }
+        out.push(s)
+    }
+    out
+}
+
+fn percent(part: u64, whole: u64) -> str {
+    "${std.text.fmt_f64_fixed_ties_even(part.to_f64() * 100.0 / whole.to_f64(), 0)}%"
+}
+
+fn counted(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+fn count_line(counts: std.BTreeMap<str, u64>) -> str {
+    let out: Vec<str> = []
+    for c in most_first(counts) { out.push("${c.error} ${c.cases}") }
+    std.text.join(out, ", ")
+}
+
+fn count_json(counts: std.BTreeMap<str, u64>) -> str {
+    let out: Vec<str> = []
+    for k in counts.keys_cloned() { out.push(pair(k, "${counts.get_cloned(k) ?? 0}")) }
+    json_object(out)
+}
+
+fn errors_json(errors: Vec<ErrorCount>) -> str {
+    let out: Vec<str> = []
+    for e in errors { out.push(json_object([pair("error", json_string(e.error)), pair("cases", "${e.cases}")])) }
+    json_list(out)
+}
+
+/// `$num` for `{"$num": ...}`, the way a recording writes what JSON cannot.
+fn marker(v: std.json.Value) -> Option<str> {
+    let .Object { keys, .. } = v else { return .None }
+    let ks = std.buf.view_of(keys)
+    if ks.len == 1 && ks[0].starts_with("$$") { .Some(ks[0].clone()) } else { .None }
+}
+
+fn value_kind(v: std.json.Value) -> str fails { NotPorted } {
+    if marker(v) is .Some(m) { return m }
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { value } => {
+            let n = plain_number(value.text)?
+            if n.contains(".") || n.contains("e") { "float" } else { "integer" }
+        },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+fn count_markers(v: std.json.Value, mut counts: std.BTreeMap<str, u64>) {
+    if marker(v) is .Some(m) {
+        add_one(mut counts, m)
+        if m == "$$object" && field(v, m) is .Some(inner) && inner is .Object { values, .. } {
+            // The object itself is escaped data; its values are recorded values again.
+            for x in std.buf.view_of(values) { count_markers(x, mut counts) }
+            return
+        }
+    }
+    match v {
+        .List { items } => for x in std.buf.view_of(items) { count_markers(x, mut counts) },
+        .Object { values, .. } => for x in std.buf.view_of(values) { count_markers(x, mut counts) },
+        _ => (),
+    }
+}
+
+fn failed_call(v: std.json.Value) -> bool { field(v, "error").is_some() || field(v, "panic").is_some() }
+
+fn stats_of(cases: Vec<std.json.Value>, s: Summary) -> Stats fails { NotPorted } {
+    let out = Stats {
+        kind: if text_at(cases[s.lines[0]], "class").is_some() { "class" } else { "function" },
+        args: [], items: [],
+        results: std.BTreeMap.new<str, u64>(), errors: std.BTreeMap.new<str, u64>(),
+        in_args: std.BTreeMap.new<str, u64>(), in_results: std.BTreeMap.new<str, u64>(),
+        methods: std.BTreeMap.new<str, u64>(),
+    }
+    for n in s.lines {
+        let case = cases[n].clone()
+        let class = text_at(case, "class").is_some()
+        let i: u64 = 0
+        for arg in list_at(case, if class { "ctor" } else { "args" }) {
+            if out.args.len() <= i {
+                out.args.push(std.BTreeMap.new<str, u64>())
+                out.items.push(std.BTreeMap.new<str, u64>())
+            }
+            add_one(mut out.args[i], value_kind(arg)?)
+            if arg is .List { items } { for x in std.buf.view_of(items) { add_one(mut out.items[i], value_kind(x)?) } }
+            count_markers(arg, mut out.in_args)
+            i = i + 1
+        }
+        if field(case, "kwargs") is .Some(k) { count_markers(k, mut out.in_args) }
+        let results: Vec<std.json.Value> = if class { list_at(case, "results") } else { [case.clone()] }
+        if class {
+            // The calls stay recorded when the constructor threw, but none of them ran.
+            let constructed = results.is_empty() || !failed_call(results[0])
+            for call in list_at(case, "calls") {
+                if constructed && text_at(call, "method") is .Some(m) { add_one(mut out.methods, m) }
+                for arg in list_at(call, "args") { count_markers(arg, mut out.in_args) }
+            }
+        }
+        for r in results {
+            if failed_call(r) {
+                add_one(mut out.errors, text_at(r, "error_type") ?? "error")
+            } else if field(r, "ok") is .Some(ok) {
+                add_one(mut out.results, value_kind(ok)?)
+                count_markers(ok, mut out.in_results)
+            }
+        }
+    }
+    out
+}
+
+/// Every marker found, with its count in the arguments and in the results.
+fn markers(s: Stats) -> Vec<(str, u64, u64)> {
+    let all = std.BTreeMap.new<str, u64>()
+    for k in s.in_args.keys_cloned() { all.insert(k.clone(), 0) }
+    for k in s.in_results.keys_cloned() { all.insert(k.clone(), 0) }
+    let out: Vec<(str, u64, u64)> = []
+    for k in all.keys_cloned() { out.push((k.clone(), s.in_args.get_cloned(k) ?? 0, s.in_results.get_cloned(k) ?? 0)) }
+    out
+}
+
+fn stats_text(s: Summary, st: Stats) -> str {
+    let n = s.lines.len()
+    let threw = if s.threw == 0 { "none threw" } else { "${s.threw} threw (${percent(s.threw, n)})" }
+    let out = "${s.name} (${st.kind}): ${counted(n, "case")}, $threw\n"
+    let what = if st.kind == "class" { "constructor args" } else { "args" }
+    for i in 0..st.args.len() {
+        out.push("  $what[$i]: ${count_line(st.args[i])}\n")
+        if !st.items[i].is_empty() { out.push("  $what[$i] items: ${count_line(st.items[i])}\n") }
+    }
+    if !st.methods.is_empty() { out.push("  calls: ${count_line(st.methods)}\n") }
+    if !st.results.is_empty() { out.push("  results: ${count_line(st.results)}\n") }
+    if !st.errors.is_empty() { out.push("  errors: ${count_line(st.errors)}\n") }
+    for e in s.top_errors { out.push("    ${e.cases} x ${e.error}\n") }
+    let placed: Vec<str> = []
+    for (m, a, r) in markers(st) { placed.push("$m $a in args, $r in results") }
+    if !placed.is_empty() { out.push("  markers: ${std.text.join(placed, "; ")}\n") }
+    out.push("  from: ${count_line(s.sources)}\n")
+    out
+}
+
+fn stats_json(s: Summary, st: Stats) -> str {
+    let args: Vec<str> = []
+    let items: Vec<str> = []
+    for a in st.args { args.push(count_json(a)) }
+    for i in st.items { items.push(count_json(i)) }
+    let placed: Vec<str> = []
+    for (m, a, r) in markers(st) { placed.push(pair(m, "{\"args\":$a,\"results\":$r}")) }
+    let out: Vec<str> = [
+        pair("name", json_string(s.name)), pair("kind", json_string(st.kind)), pair("cases", "${s.lines.len()}"),
+        pair("threw", "${s.threw}"), pair("args", json_list(args)), pair("items", json_list(items)),
+        pair("results", count_json(st.results)), pair("errors", count_json(st.errors)),
+        pair("top_errors", errors_json(s.top_errors)), pair("markers", json_object(placed)),
+    ]
+    if !st.methods.is_empty() { out.push(pair("methods", count_json(st.methods))) }
+    out.push(pair("sources", count_json(s.sources)))
+    json_object(out)
+}
+
+fn summary_text(s: Summary) -> str {
+    let n = s.lines.len()
+    let threw = if s.threw == 0 { "none threw" } else { "${s.threw} threw (${percent(s.threw, n)})" }
+    let out = "  ${s.name}: ${counted(n, "case")}, $threw\n"
+    for e in s.top_errors { out.push("    ${e.cases} x ${e.error}\n") }
+    out.push("    from: ${count_line(s.sources)}\n")
+    out
+}
+
+fn summary_json(s: Summary) -> str {
+    json_object([
+        pair("name", json_string(s.name)), pair("cases", "${s.lines.len()}"), pair("threw", "${s.threw}"),
+        pair("top_errors", errors_json(s.top_errors)), pair("sources", count_json(s.sources)),
+    ])
+}
+
+fn throw_warning(s: Summary) -> Option<str> {
+    let n = s.lines.len()
+    if n < 5 || s.threw * 3 <= n { return .None }
+    let most = if s.top_errors.is_empty() { "" } else { ", most often `${s.top_errors[0].error}`" }
+    .Some("`${s.name}` threw on ${s.threw} of its $n recorded cases (${percent(s.threw, n)})$most: the generated inputs probably do not fit its parameters, so its cases mostly check error paths. Give real inputs with --inputs, narrow the parameter types, or record the original's own tests with --from-tests")
+}
+
+/// Whether the recording says where each case it did not generate came from.
+fn sources_kept(dir: str) -> bool needs { std.sys.Fs } fails { NotPorted } {
+    let bytes = read_or_empty(join(dir, "recorded-from.json"))?
+    if bytes.is_empty() { return false }
+    let v = try { std.json.decode_value_bytes(bytes, 100)? } catch { std.json.Bad { .. } => fail NotPorted {} }
+    match field(v, "sources") { .Some(x) => x is .Bool { value } && value, .None => false }
+}
+
+/// `std::path::absolute` for a plain path; any other is Rust's.
+fn absolute(path: str) -> str needs { std.sys.FsSys } fails { NotPorted } {
+    if is_plain_absolute(path) { return path.clone() }
+    let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => fail NotPorted {} }
+    if !is_plain_absolute(cwd) { fail NotPorted {} }
+    if path == "." { return cwd }
+    let out = cwd
+    let given = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+    for part in given.split("/") {
+        if part == "." { continue }
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || part.contains(":") { fail NotPorted {} }
+        out = join(out, part)
+    }
+    out
+}
+
+pub fn cases(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys } fails { NotPorted } {
+    let rest: Vec<str> = []
+    let stats = false
+    for a in args { if a == "--stats" && !stats { stats = true } else { rest.push(a.clone()) } }
+    let given = folder_args(rest)?
+    let dir = absolute(given.root)?
+    let file = join(dir, "cases.jsonl")
+    let all = read_cases(file)?
+    let found = summaries(all, sources_kept(dir)?)?
+    let warnings: Vec<str> = []
+    for s in found { if throw_warning(s) is .Some(w) { warnings.push(w) } }
+    if given.json {
+        let functions: Vec<str> = []
+        let detail: Vec<str> = []
+        for s in found {
+            functions.push(summary_json(s))
+            if stats { detail.push(stats_json(s, stats_of(all, s)?)) }
+        }
+        let out: Vec<str> = [
+            pair("cases", "${all.len()}"), pair("functions", json_list(functions)), pair("warnings", json_strings(warnings)),
+        ]
+        if stats { out.push(pair("stats", json_list(detail))) }
+        return pretty(json_object(out))
+    }
+    let out = "${counted(all.len(), "case")} in $file\n"
+    for s in found { out.push(if stats { stats_text(s, stats_of(all, s)?) } else { summary_text(s) }) }
+    for w in warnings { out.push("Warning: $w.\n") }
+    out
+}
+
+test "errors are cut to one line" {
+    assert cut("a\nb") == "a..."
+    assert cut("abc") == "abc"
+    assert cut("") == ""
+}

@@ -2,4 +2,6 @@ Package {
     name: "blood_anything"
     version: "0.1.0"
     entry: "blood_anything.main"
+    // std.sys.cwd asks for it; no symbol of our own.
+    ffi: .Some { value: Ffi { symbols: [] } }
 }

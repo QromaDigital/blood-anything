@@ -9,14 +9,34 @@ pub struct Refused { message: str }
 @derive(Copy)
 pub struct NotPorted {}
 
-fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { Refused, NotPorted } {
-    if args.is_empty() { fail NotPorted {} }
+/// A command that needs a subcommand got none: its help on stderr, and exit code 2.
+pub struct Usage { text: str }
+
+/// The answer when only help or the version is asked for.
+fn help(args: Vec<str>) -> Option<str> fails { Usage, NotPorted } {
+    let path = std.text.join(args, " ")
+    if path == "--version" || path == "-V" { return .Some(VERSION.clone()) }
+    if path == "" || path == "app" || path == "spec" { fail Usage { text: help_page(path, true) ?? fail NotPorted {} } }
+    let last = args[args.len() - 1].clone()
+    if last == "--help" || last == "-h" {
+        return help_page(std.text.join(args.slice(0, args.len() - 1), " "), last == "-h")
+    }
+    let named: Vec<str> = []
+    let asked = false
+    for a in args { if a == "help" && !asked { asked = true } else { named.push(a.clone()) } }
+    if !asked || (args[0] != "help" && (args[0] != "app" || args[1] != "help")) { return .None }
+    help_page(std.text.join(named, " "), false)
+}
+
+fn answer(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Refused, Usage, NotPorted } {
+    if help(args)? is .Some(text) { return text }
     let rest = args.slice(1, args.len())
     if args[0] == "explain" { return explain(rest)? }
     if args[0] == "rules" { return rules(rest)? }
     if args[0] == "log" { return log(rest)? }
     if args[0] == "clean" { return clean(rest)? }
     if args[0] == "bench" { return bench(rest)? }
+    if args[0] == "cases" { return cases(rest)? }
     if args[0] == "result" { return result(rest)? }
     fail NotPorted {}
 }
@@ -54,10 +74,14 @@ fn run_rust() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { std.sys.IoError } {
     let text = try { answer(std.os.args())? } catch {
         Refused { message } => {
             std.sys.Stdio.write_err_bytes("error: ${message}\n")?
+            return 2
+        },
+        Usage { text } => {
+            std.sys.Stdio.write_err_bytes(text)?
             return 2
         },
         NotPorted { .. } => return run_rust()?,
