@@ -130,6 +130,8 @@ fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { NotPorted } {
 
 /// `path` as the disk spells it. A link or a short name on the way is Rust's.
 fn real_folder(path: str) -> str needs { std.sys.Fs } fails { NotPorted } {
+    // The names below match in any case, which not every disk does.
+    if !exists(path)? { fail NotPorted {} }
     let windows = std.os.target() is .Windows
     let parts: Vec<str> = []
     for p in (if windows { path.replace("\\", "/") } else { path.clone() }).split("/") { if !p.is_empty() { parts.push(p.clone()) } }
