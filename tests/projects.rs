@@ -449,6 +449,8 @@ fn projects_writes_nothing_and_runs_no_project_command() {
             .arg("-C")
             .arg(dir.0.join("py"))
             .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            // Otherwise a commit leaves Git tidying in the background while the files are compared.
+            .args(["-c", "maintenance.auto=false"])
             .args(args)
             .output()
             .unwrap()
