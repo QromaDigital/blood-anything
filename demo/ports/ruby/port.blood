@@ -1,0 +1,53 @@
+// The Blood port `scripts/real-ports.sh` builds and checks against the ruby original beside it.
+namespace text_port
+
+pub fn slug(text: str) -> str fails { Fail } {
+    let out = ""
+    let dash = false
+    for c: u32 in text.chars() {
+        let low = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if (low >= 97 && low <= 122) || (low >= 48 && low <= 57) {
+            if dash { out.push("-") }
+            out.push_scalar(low)
+            dash = false
+        } else if out.len() > 0 {
+            dash = true
+        }
+    }
+    out
+}
+
+pub fn gcd(a: i64, b: i64) -> i64 fails { Fail } {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = if y == -1 { 0 } else { x % y }
+        if r != 0 && (r < 0) != (y < 0) { r += y }
+        x = y
+        y = r
+    }
+    x
+}
+
+pub fn mean(xs: Vec<f64>) -> f64 fails { Fail } {
+    if xs.len() == 0 { fail Fail.new("ArgumentError: empty") }
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+pub fn fields(line: str) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    if line.len() == 0 { return out }
+    let field = ""
+    for c: u32 in line.chars() {
+        if c == 44 {
+            out.push(field.clone())
+            field = ""
+        } else {
+            field.push_scalar(c)
+        }
+    }
+    out.push(field)
+    out
+}

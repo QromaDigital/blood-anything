@@ -1,0 +1,53 @@
+name: Real ports
+
+# Real Blood ports of small originals (demo/ports) in the languages whose tools the machine has.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ports-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ports:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            blood: linux-x86_64
+            languages: go ruby php csharp c swift
+          - os: macos-latest
+            blood: macos-arm64
+            languages: swift
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: 0.0.20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive=blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "$archive" -p SHA256SUMS.txt
+          grep "$archive" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$archive"
+          blood=$(find "$PWD" -type f -name blood -perm -u+x | head -1)
+          dirname "$blood" >> "$GITHUB_PATH"
+      - name: Show the languages
+        run: |
+          for t in go ruby php dotnet cc swift; do printf '%s: ' "$t"; command -v $t || echo none; done
+      - run: cargo build --locked
+      - run: scripts/real-ports.sh target/debug/blood-anything ${{ matrix.languages }}
