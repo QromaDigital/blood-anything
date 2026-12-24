@@ -26,8 +26,8 @@ pub const DEFAULT_ABIS: &[Abi] = &[Abi::Arm64, Abi::Armv7, Abi::X86_64];
 /// the wrapper before the first call reaches Blood. API 26 is the honest floor.
 pub const MIN_API: u32 = 26;
 
-/// Blood's runtime is linked for Android 9.
-pub(crate) const BLOOD_MIN_API: u32 = 28;
+/// Blood's ARM64 runtime is linked for Android 9.
+const BLOOD_MIN_API: u32 = 28;
 
 /// The API level the libraries target when `--api` is not given.
 pub const DEFAULT_API: u32 = MIN_API;
@@ -141,11 +141,6 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
     }
     check_api(opts.api)?;
     let blood = crate::blood::is_blood(crate_dir);
-    let api = if blood {
-        opts.api.max(BLOOD_MIN_API)
-    } else {
-        opts.api
-    };
     let ndk = ndk_root(opts.ndk.as_deref())?;
     let bin = ndk
         .join("toolchains/llvm/prebuilt")
@@ -156,7 +151,7 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
     }
     let mut abis = Vec::new();
     if opts.abis.is_empty() {
-        abis.extend_from_slice(if blood { &[Abi::Arm64] } else { DEFAULT_ABIS });
+        abis.extend_from_slice(DEFAULT_ABIS);
     } else {
         for name in &opts.abis {
             let abi = Abi::parse(name)?;
@@ -165,13 +160,16 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
             }
         }
     }
-    if blood && let Some(abi) = abis.iter().find(|abi| **abi != Abi::Arm64) {
-        bail!(
-            "Blood compiles for arm64-v8a only on Android, not {}",
-            abi.name()
-        );
-    }
     check_targets(crate_dir, &abis)?;
+    let api = if blood && abis.contains(&Abi::Arm64) {
+        opts.api.max(BLOOD_MIN_API)
+    } else {
+        opts.api
+    };
+    if blood && abis.iter().any(|abi| *abi != Abi::Arm64) {
+        // The JNI library embeds it for the chips Blood has no Android target for.
+        crate::blood::build(crate_dir, Some(crate::blood::WASM_TARGET))?;
+    }
     let out = opts
         .out
         .clone()
@@ -247,7 +245,7 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
             if let Some(dir) = dest.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            if blood {
+            if blood && abi == Abi::Arm64 {
                 let port = crate::blood::build_android(crate_dir, manifest, &ndk)?;
                 check_page_size(abi, &ndk_tool(&bin, "llvm-readelf"), &port)?;
                 let beside = dest.with_file_name(crate::blood::android_library(manifest));

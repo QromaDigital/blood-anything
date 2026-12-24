@@ -29,8 +29,8 @@ The finished ports were built and checked again with a development build of 0.0.
 - **`selftest`** catches 40 of 40 deliberately wrong ports. Blood itself refuses to build 14 of them,
   because they read files, start programs or print without declaring it.
 - **macOS and Linux**: the [test workflow](../.github/workflows/ci.yml) runs the tests on both; no
-  port was made there by hand. **Android** was tried on an
-  Android 15 emulator, not on a phone.
+  port was made there by hand. **Android** was tried on
+  emulators with Android 9 and 15, not on a phone.
 
 Read one language only: `blood-anything explain status <lang>`.
 
@@ -48,7 +48,7 @@ with Blood yet.
 | Go | Run | A small port matched 781 recorded calls, gate passed (Linux) |
 | Ruby | Run | A small port matched 805 recorded calls, gate passed (Linux) |
 | Kotlin | Run | 535 recorded calls match, gate passed (kotlinc 2.2.21) |
-| Java and Kotlin for Android | Run | On an Android 15 emulator, which translates ARM64: 537 calls of a Kotlin original recorded there match, and a wrong port is caught. 64-bit ARM and Android 9 or newer only. Not tried on a phone |
+| Java and Kotlin for Android | Run | 537 calls of a Kotlin original recorded on Android 15 match, and a wrong port is caught: compiled for ARM64 (translated by the emulator), and as WebAssembly on x86_64 and 32-bit x86 with Android 9. `armeabi-v7a` builds but was not run. Not tried on a phone |
 | PHP | Run | A small port matched 805 recorded calls, gate passed (Linux) |
 | C# | Run | A small port matched 781 recorded calls, gate passed (Linux) |
 | PowerShell | Run | 412 recorded calls match, gate passed (pwsh 7.7) |

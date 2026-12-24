@@ -328,12 +328,20 @@ const TAKE: &str = "ba_{NAMESPACE}_reply";
 /// The replies that fit are collected with the call itself.
 const FIRST_REPLY: usize = 4096;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use native::Export;
 #[cfg(target_arch = "wasm32")]
 pub use browser::Export;
+#[cfg(all(target_os = "android", not(target_arch = "aarch64")))]
+pub use interpreted::Export;
+#[cfg(not(any(
+    target_arch = "wasm32",
+    all(target_os = "android", not(target_arch = "aarch64"))
+)))]
+pub use native::Export;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(
+    target_arch = "wasm32",
+    all(target_os = "android", not(target_arch = "aarch64"))
+)))]
 mod native {
     use super::*;
     use std::cell::RefCell;
@@ -524,6 +532,114 @@ mod native {
             panic!("{}", message.to_string_lossy());
         }
         len as usize
+    }
+}
+
+/// Blood compiles for ARM64 only on Android. On every other chip the same port runs as WebAssembly.
+#[cfg(all(target_os = "android", not(target_arch = "aarch64")))]
+mod interpreted {
+    use super::*;
+    use std::sync::{LazyLock, Mutex};
+    use wasmi::{Engine, Instance, Linker, Memory, Module, Store, WasmParams, WasmResults};
+
+    static MODULE: &[u8] =
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/.blood-anything/port.wasm"));
+
+    struct Port {
+        store: Store<()>,
+        instance: Instance,
+        memory: Memory,
+    }
+
+    // One instance for every thread, because a handle made on one may be used on another.
+    // shortcut: calls run one at a time, and a trap keeps the stack it had in the port's memory;
+    // an instance per thread and a new one after a trap when that shows.
+    static PORT: LazyLock<Mutex<Port>> = LazyLock::new(|| {
+        let engine = Engine::default();
+        let module = Module::new(&engine, MODULE).expect("the Blood port is a wasm module");
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine)
+            .instantiate_and_start(&mut store, &module)
+            .expect("the Blood port starts");
+        let memory = instance.get_memory(&store, "memory").expect("the Blood port has a memory");
+        let mut port = Port { store, instance, memory };
+        port.invoke::<_, ()>("__wasm_call_ctors", ());
+        Mutex::new(port)
+    });
+
+    impl Port {
+        fn invoke<P: WasmParams, R: WasmResults>(&mut self, name: &str, args: P) -> R {
+            let function = self
+                .instance
+                .get_typed_func::<P, R>(&self.store, name)
+                .unwrap_or_else(|e| panic!("the Blood port has no `{name}`: {e}"));
+            function.call(&mut self.store, args).unwrap_or_else(|e| match self.trap() {
+                Some(message) => panic!("{message}"),
+                None => panic!("{e}"),
+            })
+        }
+
+        /// What Blood says about the trap that stopped the call.
+        fn trap(&mut self) -> Option<String> {
+            let at = self
+                .instance
+                .get_typed_func::<(), i32>(&self.store, "__blood_last_trap_ptr")
+                .ok()?
+                .call(&mut self.store, ())
+                .ok()?;
+            let text = self.memory.data(&self.store).get(at as u32 as usize..)?;
+            let text = &text[..text.iter().position(|byte| *byte == 0)?];
+            (at != 0 && !text.is_empty()).then(|| String::from_utf8_lossy(text).into_owned())
+        }
+
+        fn block(&mut self, len: usize) -> i32 {
+            let at: i32 = self.invoke("blood_alloc", (len.max(1) as i32, 16_i32));
+            assert!(at != 0, "the Blood port is out of memory");
+            at
+        }
+
+        fn run(&mut self, name: &str, handle: u64, args: &[u8], room: usize) -> (Vec<u8>, usize) {
+            let (input, out) = (self.block(args.len()), self.block(room));
+            self.memory
+                .write(&mut self.store, input as u32 as usize, args)
+                .expect("the arguments fit");
+            let len: i64 = self.invoke(
+                name,
+                (handle as i64, input, args.len() as i32, out, room as i32),
+            );
+            let len = len as usize;
+            let mut bytes = vec![0; len.min(room)];
+            self.memory
+                .read(&self.store, out as u32 as usize, &mut bytes)
+                .expect("the reply fits");
+            self.invoke::<_, ()>("blood_free", (input, args.len().max(1) as i32));
+            self.invoke::<_, ()>("blood_free", (out, room.max(1) as i32));
+            (bytes, len)
+        }
+    }
+
+    /// One exported function of the port.
+    pub struct Export(&'static str);
+
+    impl Export {
+        pub const fn new(name: &'static str) -> Self {
+            Self(name)
+        }
+
+        pub fn call(&'static self, args: Args) -> Reply {
+            self.with(0, args)
+        }
+
+        pub(super) fn with(&'static self, handle: u64, args: Args) -> Reply {
+            // A trap poisons the lock, and the next call may still run, as on every other system.
+            let mut port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (mut bytes, len) = port.run(self.0, handle, &args.0, FIRST_REPLY);
+            if len > FIRST_REPLY {
+                let waiting = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                bytes = port.run(TAKE, waiting, &[], len).0;
+            }
+            Reply { bytes, at: 0 }
+        }
     }
 }
 

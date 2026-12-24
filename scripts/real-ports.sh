@@ -52,7 +52,9 @@ port() {
   # `diff --profile android` needs a phone or an emulator; the build needs the NDK only.
   if [ "$lang" = java ] && [ -n "${ANDROID_NDK_HOME:-}" ]; then
     step "Android build" "$tool" build $crate --profile android || return 1
-    [ -s $crate/jniLibs/arm64-v8a/libtext_port.so ] || { echo "$lang: no Android port"; return 1; }
+    for library in arm64-v8a/libtext_port.so armeabi-v7a/libtext_blood.so x86_64/libtext_blood.so; do
+      [ -s "$crate/jniLibs/$library" ] || { echo "$lang: no $library"; return 1; }
+    done
     echo "$lang: built for Android"
   fi
 }

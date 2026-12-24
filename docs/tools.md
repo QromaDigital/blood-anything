@@ -108,7 +108,7 @@ Runs the original's code or commands.
 
 Tool `build` · CLI `blood-anything build`
 
-Build the crate: the napi-rs .node, wasm-bindgen output, Python extension or shared library. With `profile: "android"`, build the JNI library for Android ABIs into `jniLibs/` (a Blood port runs on arm64-v8a only).
+Build the crate: the napi-rs .node, wasm-bindgen output, Python extension or shared library. With `profile: "android"`, build the JNI library for Android ABIs into `jniLibs/` (compiled for arm64-v8a, as WebAssembly inside the library for the others).
 
 Runs cargo.
 
@@ -116,8 +116,8 @@ Runs cargo.
 | --- | --- | --- | --- |
 | `crate` | string | yes | Folder of the generated crate (holds blood-anything.json). |
 | `profile` | string |  | Build for this machine (default) or for Android. |
-| `abi` | string[] |  | Android ABIs; a Blood port has arm64-v8a only, its default. |
-| `api` | integer |  | Android API level (at least 28, Android 9, which is the default). |
+| `abi` | string[] |  | Android ABIs; defaults to arm64-v8a, armeabi-v7a and x86_64. |
+| `api` | integer |  | Android API level (at least 26; default 26, and at least 28 for a Blood port on arm64-v8a). |
 | `ndk` | string |  | Android NDK root; found from ANDROID_NDK_HOME or the SDK when omitted. |
 | `jni_libs` | string |  | Where to install the Android libraries; defaults to `<crate>/jniLibs`. |
 

@@ -96,23 +96,19 @@ impl Device {
         Ok(Some(std::fs::read_to_string(local)?))
     }
 
-    /// Whether the device runs Blood ports: ARM64, or an emulator image that translates it.
-    fn runs_blood(&self) -> Result<()> {
-        let runs = adb(
+    /// The ABIs the device runs, its own first. An emulator may translate others.
+    fn abis(&self) -> Result<Vec<crate::android::Abi>> {
+        let abis = adb(
             Some(&self.serial),
             &["shell", "getprop", "ro.product.cpu.abilist"],
             "device ABIs",
             Duration::from_secs(10),
         )?;
-        let arm64 = crate::android::Abi::Arm64.name();
-        if !runs.trim().split(',').any(|abi| abi == arm64) {
-            bail!(
-                "Blood compiles for {arm64} only on Android, and this device runs {}; use a 64-bit \
-                 ARM phone, or an emulator with Android 11 or newer",
-                runs.trim()
-            );
-        }
-        Ok(())
+        Ok(abis
+            .trim()
+            .split(',')
+            .filter_map(|abi| crate::android::Abi::parse(abi).ok())
+            .collect())
     }
 
     fn abi(&self) -> Result<String> {
@@ -355,7 +351,7 @@ impl Drop for App<'_> {
 
 impl<'a> App<'a> {
     /// Packages the classes `package` left in `work`, and `libraries`, and installs the app.
-    fn install(device: &'a Device, work: &Path, libraries: &[&Path]) -> Result<Self> {
+    fn install(device: &'a Device, work: &Path, abi: &str, libraries: &[&Path]) -> Result<Self> {
         let (d8, android_jar) = sdk_tools()?;
         let tools = d8.parent().context("d8 has no folder")?;
         let script = |name: &str| {
@@ -365,7 +361,6 @@ impl<'a> App<'a> {
                 name.to_string()
             })
         };
-        let abi = crate::android::Abi::Arm64.name();
         // Unique per run, as two hosts may share a device.
         let app = Self {
             device,
@@ -408,7 +403,7 @@ impl<'a> App<'a> {
         // The driver is dexed already, so the runner goes in as the app's second dex file.
         let runner_dex = work.join("runner-dex");
         std::fs::create_dir_all(&runner_dex)?;
-        let min_api = crate::android::BLOOD_MIN_API.to_string();
+        let min_api = crate::android::DEFAULT_API.to_string();
         tool(
             Command::new(&d8)
                 .args(["--min-api", &min_api, "--lib"])
@@ -663,12 +658,6 @@ pub(crate) fn diff_from(
     }
     let device = Device::connect(device)?;
     let blood = crate::blood::is_blood(crate_dir);
-    let abi = if blood {
-        device.runs_blood()?;
-        crate::android::Abi::Arm64.name()
-    } else {
-        crate::android::Abi::parse(&device.abi()?)?.name()
-    };
     let lib_name = m.lib_name();
     anyhow::ensure!(
         !lib_name.is_empty()
@@ -680,7 +669,23 @@ pub(crate) fn diff_from(
     let base = jni_libs
         .map(Path::to_path_buf)
         .unwrap_or_else(|| crate_dir.join("jniLibs"));
-    let lib = base.join(abi).join(format!("lib{lib_name}.so"));
+    let library =
+        |abi: crate::android::Abi| base.join(abi.name()).join(format!("lib{lib_name}.so"));
+    // Inside an app an emulator also runs the libraries it translates.
+    let built = if blood {
+        device
+            .abis()?
+            .into_iter()
+            .find(|abi| library(*abi).is_file())
+    } else {
+        None
+    };
+    let abi = match built {
+        Some(abi) => abi,
+        None => crate::android::Abi::parse(&device.abi()?)?,
+    };
+    let lib = library(abi);
+    let abi = abi.name();
     if !lib.is_file() {
         bail!(
             "no {} for the device ABI {abi}; run `blood-anything build {crate} --profile android --abi {abi}` first",
@@ -705,7 +710,11 @@ pub(crate) fn diff_from(
     let remote_cases = device.push(&cases, "cases.jsonl")?;
     if blood {
         let port = lib.with_file_name(crate::blood::android_library(m));
-        let app = App::install(&device, &work, &[&lib, &port])?;
+        let mut libraries = vec![lib.as_path()];
+        if abi == crate::android::Abi::Arm64.name() {
+            libraries.push(&port);
+        }
+        let app = App::install(&device, &work, abi, &libraries)?;
         let local = crate::harness::fresh_result(crate_dir, "diff-android")?;
         app.diff(m, &remote_targets, &remote_cases, &local)?;
         return crate::harness::read_result(crate_dir, &local, "Android driver (diff)");

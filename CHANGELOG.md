@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4
+
+- **Android on every chip:** `build --profile android` makes `arm64-v8a`, `armeabi-v7a` and `x86_64`
+  again, and `x86` on request. Blood compiles for 64-bit ARM only, so the libraries for the other chips
+  hold the port as WebAssembly and run it with [wasmi](https://github.com/wasmi-labs/wasmi): the same
+  answers, slower, and a library of 3 to 5 MB.
+- `diff --profile android` uses the library built for the device, or one that its emulator translates.
+
+Run `blood-anything refresh` on a Java or Kotlin port before you build it for Android.
+
 ## 0.1.3
 
 - **Android:** Java and Kotlin ports in Blood build for Android and run there.

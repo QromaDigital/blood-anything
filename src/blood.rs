@@ -1249,7 +1249,14 @@ pub fn sync(crate_dir: &Path) -> Result<Vec<String>> {
         (GLUE.to_string(), made.glue),
         (
             "Cargo.toml".to_string(),
-            with_loader(&cargo, manifest.kind == crate::bridge::Kind::Wasm)?,
+            with_loader(
+                &cargo,
+                manifest.kind == crate::bridge::Kind::Wasm,
+                matches!(
+                    manifest.language,
+                    crate::lang::Lang::Java | crate::lang::Lang::Kotlin
+                ),
+            )?,
         ),
     ];
     files.extend(
@@ -1270,13 +1277,20 @@ pub fn sync(crate_dir: &Path) -> Result<Vec<String>> {
 }
 
 /// `Cargo.toml` with what `src/port/blood.rs` loads the library through.
-fn with_loader(cargo: &str, wasm: bool) -> Result<String> {
+fn with_loader(cargo: &str, wasm: bool, jvm: bool) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = crate::lang::without_bom(cargo)
         .parse()
         .context("reading Cargo.toml")?;
     let mut need = vec![("cfg(not(target_arch = \"wasm32\"))", "libloading", "0.9")];
     if wasm {
         need.push(("cfg(target_arch = \"wasm32\")", "js-sys", "0.3"));
+    }
+    if jvm {
+        need.push((
+            "cfg(all(target_os = \"android\", not(target_arch = \"aarch64\")))",
+            "wasmi",
+            "2.0",
+        ));
     }
     for (cfg, name, version) in need {
         let implicit = || {
@@ -1297,7 +1311,18 @@ fn with_loader(cargo: &str, wasm: bool) -> Result<String> {
         if let Some(table) = table.as_table_like_mut()
             && !table.contains_key(name)
         {
-            table.insert(name, toml_edit::value(version));
+            let mut need = toml_edit::Table::new().into_inline_table();
+            need.insert("version", version.into());
+            // Blood compiles loops to SIMD, which wasmi leaves out by default.
+            need.insert("features", toml_edit::Array::from_iter(["simd"]).into());
+            table.insert(
+                name,
+                if name == "wasmi" {
+                    toml_edit::value(need)
+                } else {
+                    toml_edit::value(version)
+                },
+            );
         }
     }
     Ok(doc.to_string())
@@ -1668,10 +1693,14 @@ pub fn build(crate_dir: &Path, target: Option<&str>) -> Result<()> {
         &made,
         target,
     )?;
-    // Cargo compiles the crate again when the file's date changes, so an equal one stays.
-    let bytes = std::fs::read(&made).with_context(|| format!("reading {}", made.display()))?;
-    if std::fs::read(&file).ok().as_deref() != Some(&bytes[..]) {
-        std::fs::write(&file, bytes).with_context(|| format!("writing {}", file.display()))?;
+    install(&made, &file)
+}
+
+/// Cargo compiles the crate again when the file's date changes, so an equal one stays.
+fn install(made: &Path, file: &Path) -> Result<()> {
+    let bytes = std::fs::read(made).with_context(|| format!("reading {}", made.display()))?;
+    if std::fs::read(file).ok().as_deref() != Some(&bytes[..]) {
+        std::fs::write(file, bytes).with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(())
 }
@@ -1788,6 +1817,18 @@ pub fn run(crate_dir: &Path, args: &[&str]) -> Result<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jvm_crate_brings_the_engine_for_the_android_chips_blood_has_no_target_for() {
+        let cargo = "[package]\nname = \"a\"\n";
+        let made = with_loader(cargo, false, true).unwrap();
+        assert!(
+            made.contains(r#"wasmi = { version = "2.0", features = ["simd"] }"#),
+            "{made}"
+        );
+        assert_eq!(with_loader(&made, false, true).unwrap(), made);
+        assert!(!with_loader(cargo, false, false).unwrap().contains("wasmi"));
+    }
 
     #[test]
     fn tokens_leave_out_comments_and_tests_and_read_the_code_inside_strings() {
