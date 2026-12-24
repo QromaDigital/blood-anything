@@ -14,14 +14,14 @@ The finished ports were built and checked again with a development build of 0.0.
 - **Go, Ruby, PHP, C#, C and Swift** were run on [small originals](../demo/ports) of three or four
   functions: numbers, text, lists and errors. [This workflow](../.github/workflows/ports.yml) makes
   those ports again on every push, and checks that one planted mistake is caught in each language.
-- **Tests** of version 0.1.1. A test whose tools are missing skips itself and counts as passed. One
-  test on Windows and one on Linux failed in the full run and passed when run again: a timeout on a
-  busy PC, and a mistake in the test itself.
+- **Tests** of version 0.1.2. A test whose tools are missing skips itself and counts as passed. Two
+  failed in the full run and passed when run again: one on both systems, for a file that was not
+  copied to the plugin (fixed), and one on Windows that has a time limit and ran on a busy PC.
 
   | System | Blood | Passed | Failed |
   | --- | --- | --- | --- |
-  | Windows 11 x64 | 0.0.19 | 5,058 | 0 |
-  | Linux x64 (GitHub) | 0.0.20 | 5,262 | 0 |
+  | Windows 11 x64 | 0.0.19 | 5,059 | 0 |
+  | Linux x64 (GitHub) | 0.0.20 | 5,263 | 0 |
   | macOS arm64 (GitHub), version 0.1.0 | 0.0.20 | 5,186 | 0 |
 
   The Linux machine also has Go, Ruby, PHP, C# and a C compiler, so recording and comparing ran there
