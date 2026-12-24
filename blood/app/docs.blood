@@ -239,6 +239,23 @@ with Blood yet.
 | MCP server | Run | 41 tools, the same ones as the original tool |
 | `BigDecimal` and `BigInteger` seams (Java) | Not run | |
 
+## Speed next to Rust
+
+The same functions, ported once to Blood with this tool and once to Rust with rust-anything 6.4.0,
+called from Node on the same Windows PC through N-API. Best of nine rounds, crossing included.
+
+| Function and input | Node | Blood | Rust |
+| --- | --- | --- | --- |
+| Edit distance, 256 characters | 784 µs | 95 µs | 86 µs |
+| Edit distance, 10 characters | 1.9 µs | 0.87 µs | 0.68 µs |
+| Slug, 1,000 characters | 10.8 µs | 16.1 µs | 12.4 µs |
+| Slug, 10 characters | 0.12 µs | 0.82 µs | 0.45 µs |
+| Mean of 50,000 numbers | 142 µs | 505 µs | 386 µs |
+| Greatest common divisor | 0.02 µs | 0.24 µs | 0.14 µs |
+
+So heavy work is close to Rust, and a function that does very little is slower than in Node with
+either language, because the call has to leave JavaScript. Port the function that holds the loop.
+
 ## Which command covers which language
 
 The tables above say what was run. This one says what each language can be asked for. It comes from

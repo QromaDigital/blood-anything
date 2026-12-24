@@ -206,6 +206,7 @@ impl<T: Put + ?Sized> Put for &T {
 impl<T: Put> Put for [T] {
     fn put(&self, out: &mut Vec<u8>) {
         put_varint(self.len() as u64, out);
+        out.reserve(size_of_val(self));
         self.iter().for_each(|item| item.put(out));
     }
 }

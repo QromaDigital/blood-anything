@@ -45,7 +45,7 @@ impl<T: BridgeWire> BridgeWire for Vec<T> {
     }
     fn take(bytes: [u8], mut r: bind.Reader) -> Vec<T> fails { std.Malformed } {
         let n: u64 = bind.Pack.unpack(bytes, mut r)?
-        let v: Vec<T> = []
+        let v: Vec<T> = Vec.with_capacity(if n < bytes.len() { n } else { bytes.len() })
         for _i in 0..n { v.push(BridgeWire.take(bytes, mut r)?) }
         v
     }

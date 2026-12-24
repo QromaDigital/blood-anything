@@ -11,6 +11,8 @@ Brings over everything rust-anything 6.4.0 added after the copy 0.1.0 was made f
 - `obligations size` records why one unit may be larger than its original.
 - The recording names the program that wrote it, and says when another one compares it.
 - `doctor`, `bench` and `analyze` read the Node version a project asks for with the same code.
+- Long lists cross into Blood about twice as fast.
+- Go, Ruby, PHP, C#, C and Swift were run with real Blood ports, on GitHub on every push.
 - Fixes to how Go, Java, Ruby, Swift, C, C#, Python, PHP and PowerShell sources are read.
 
 ## 0.1.0
