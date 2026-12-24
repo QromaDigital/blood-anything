@@ -392,9 +392,9 @@ each, a table of each key's first position of every common character (a one-lett
 column), and the last query's matches (typing `se` after `s` rescores only what `s` matched). Turn
 the returned indexes into keys with a plain loop, not `Array.from(order, i => keys[i])`.
 
-Every language except C, PHP, C#, PowerShell and Swift gets batches. No speeds are given here,
-because none were measured for Blood ports: run `blood-anything bench`. Compare a batch, which uses
-all cores, with an original that does too. Batch crates allocate with mimalloc by default.
+Every language except C, PHP, C#, PowerShell and Swift gets batches. The
+[status page](STATUS.md#speed-next-to-rust) has the speeds measured for one; for yours, run
+`blood-anything bench`. Compare a batch, which uses all cores, with an original that does too. Batch crates allocate with mimalloc by default.
 
 ## Switch a port on and off
 

@@ -22,6 +22,8 @@ pub fn unported<T>(what: str) -> T {
 pub trait BridgeWire {
     fn put(x: Self, mut out: buf<u8>);
     fn take(bytes: [u8], mut r: bind.Reader) -> Self from {} fails { std.Malformed };
+    /// Writes a short reply at `out[1]` and returns its length; 0 leaves it to `put`.
+    fn short(_x: Self, mut _out: [u8]) -> u64 { 0 }
 }
 
 impl BridgeWire for std.json.Value {
@@ -30,6 +32,34 @@ impl BridgeWire for std.json.Value {
         let at = r.at
         let text: str = bind.Pack.unpack(bytes, mut r)?
         std.json.Value.parse(text) catch { std.json.Bad { .. } => fail std.Malformed { at } }
+    }
+}
+
+impl BridgeWire for f64 {
+    fn put(x: Self, mut out: buf<u8>) { x.pack(mut out) }
+    fn take(bytes: [u8], mut r: bind.Reader) -> f64 fails { std.Malformed } {
+        let at = r.at
+        if at > bytes.len() || bytes.len() - at < 8 { fail std.Malformed { at } }
+        r.at = at + 8
+        std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+    }
+    fn short(x: Self, mut out: [u8]) -> u64 {
+        if out.len() < 9 { return 0 }
+        std.bytes.store_u64_le_slice(mut out, 1, x.to_bits())
+        8
+    }
+}
+
+impl BridgeWire for str {
+    fn put(x: Self, mut out: buf<u8>) { x.pack(mut out) }
+    fn take(bytes: [u8], mut r: bind.Reader) -> str fails { std.Malformed } { bind.Pack.unpack(bytes, mut r)? }
+    fn short(x: Self, mut out: [u8]) -> u64 {
+        let n = x.len()
+        if n > 127 || out.len() < n + 2 { return 0 }
+        out[1] = n.to_u8()
+        let text: [u8] = x
+        let _ = std.slice.copy_bytes(mut out[2..], text)
+        n + 1
     }
 }
 

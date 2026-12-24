@@ -130,6 +130,11 @@ fn js_enc(x: &str, t: &Ty, d: usize) -> String {
             if *nullable { "" } else { "return false\n" },
             js_enc(x, inner, d)
         ),
+        Ty::List { item, .. } if matches!(**item, Ty::Num) => {
+            format!(
+                "if (!Array.isArray({x})) return false\nwU8(1)\nif (!wF64s({x})) return false\n"
+            )
+        }
         Ty::List { item, .. } => format!(
             "if (!Array.isArray({x})) return false\nwU8(1)\nwU32({x}.length)\nfor (let i{d} = 0; i{d} < {x}.length; i{d}++) {{\nconst v{d} = {x}[i{d}]\n{}}}\n",
             js_enc(&format!("v{d}"), item, d + 1)
@@ -203,6 +208,9 @@ fn js_dec(target: &str, t: &Ty, d: usize) -> String {
             "{{\nconst g{d} = rU8()\nif (g{d} === 0) {target} = undefined\nelse if (g{d} === 2) {target} = null\nelse {{\n{}}}\n}}\n",
             js_dec(target, inner, d + 1)
         ),
+        Ty::List { item, .. } if matches!(**item, Ty::Num) => {
+            format!("{target} = rU8() === 0 ? null : rF64s()\n")
+        }
         Ty::List { item, .. } => format!(
             "if (rU8() === 0) {target} = null\nelse {{\nconst n{d} = rU32()\nconst a{d} = new Array(n{d})\nfor (let i{d} = 0; i{d} < n{d}; i{d}++) {{\nlet v{d}\n{}a{d}[i{d}] = v{d}\n}}\n{target} = a{d}\n}}\n",
             js_dec(&format!("v{d}"), item, d + 1)
@@ -292,12 +300,16 @@ const wireCall = fn => {
 
 const WIRE_CJS: &str = r#"
 let busy = false
+// Node copies a string into a Buffer, and out of one, in a single step; a browser has no Buffer.
+const inBuffer = bytes => typeof Buffer === 'undefined' ? null : Buffer.from(bytes.buffer)
+let bIn = inBuffer(wIn), bOut = inBuffer(wOut)
 const need = n => {
   if (at + n <= wIn.length) return
   const grown = new Uint8Array(Math.max(wIn.length * 2, at + n))
   grown.set(wIn)
   wIn = grown
   iv = new DataView(wIn.buffer)
+  bIn = inBuffer(wIn)
   regrow()
 }
 const wU8 = v => { need(1); iv.setUint8(at++, v) }
@@ -307,7 +319,24 @@ const wUnits = s => {
   need(4 + 2 * s.length)
   iv.setUint32(at, s.length, true)
   at += 4
-  for (let i = 0; i < s.length; i++) { iv.setUint16(at, s.charCodeAt(i), true); at += 2 }
+  if (s.length > 16 && bIn) at += bIn.write(s, at, 'utf16le')
+  else for (let i = 0; i < s.length; i++) { iv.setUint16(at, s.charCodeAt(i), true); at += 2 }
+}
+// A list of numbers, or false when `a` holds anything else.
+const wF64s = a => {
+  const n = a.length
+  wU32(n)
+  need(8 * n)
+  const view = iv
+  let to = at
+  for (let i = 0; i < n; i++) {
+    const v = a[i]
+    if (typeof v !== 'number') return false
+    view.setFloat64(to, v, true)
+    to += 8
+  }
+  at = to
+  return true
 }
 const wStr = s => { wU8(4); wUnits(s) }
 // A bigint, RegExp, Map, Set or bytes has no tag of its own: it goes as the JSON text the JSON path sends
@@ -350,12 +379,22 @@ const wDyn = v => {
 const rU8 = () => ov.getUint8(p++)
 const rU32 = () => { const v = ov.getUint32(p, true); p += 4; return v }
 const rF64 = () => { const v = ov.getFloat64(p, true); p += 8; return v }
+const rF64s = () => {
+  const n = rU32(), a = new Array(n), view = ov
+  let from = p
+  for (let i = 0; i < n; i++) { a[i] = view.getFloat64(from, true); from += 8 }
+  p = from
+  return a
+}
 // ignoreBOM: a leading U+FEFF is part of the string, not a byte-order mark.
 const utf16 = new TextDecoder('utf-16le', { ignoreBOM: true })
 const rUnits = (wellFormed) => {
   const n = rU32()
   let s
-  if (n > 24 && wellFormed) s = utf16.decode(wOut.subarray(p, p + 2 * n))
+  if (n > 12 && bOut) {
+    if (bOut.buffer !== wOut.buffer) bOut = inBuffer(wOut)
+    s = bOut.toString('utf16le', p, p + 2 * n)
+  } else if (n > 24 && wellFormed) s = utf16.decode(wOut.subarray(p, p + 2 * n))
   else {
     s = ''
     for (let i = 0; i < n; i++) s += String.fromCharCode(ov.getUint16(p + 2 * i, true))
@@ -971,6 +1010,49 @@ mod tests {
             !WIRE_NAPI_CJS.contains("new Uint32Array(1)"),
             "a bare `new Uint32Array(1)` is the shape Bun relocates"
         );
+    }
+
+    /// Text is copied through a `Buffer` where there is one, and character by character where not.
+    #[test]
+    fn text_and_lists_of_numbers_come_back_as_they_were() {
+        let script = format!(
+            "const native = {{ bloodAnythingWireInit() {{}} }}, MARKERS = []\n{WIRE_NAPI_CJS}{WIRE_CJS}{}",
+            r#"
+const assert = require('node:assert')
+const long = 'x'.repeat(20)
+const texts = ['', 'a', long, '\ufeff' + long, long + '\ud83d', '\ude00' + long + '\ud83d' + long, 'é—😀' + long, 'y'.repeat(200000)]
+const back = (write, read) => {
+  at = 0
+  assert(write() !== false)
+  wOut = new Uint8Array(wIn)
+  ov = new DataView(wOut.buffer)
+  p = 0
+  const value = read()
+  assert.strictEqual(p, at)
+  return value
+}
+const check = () => {
+  for (const text of texts) {
+    assert.strictEqual(back(() => { wU8(9); wStr(text) }, () => { rU8(); return rStr() }), text)
+    assert.deepStrictEqual(back(() => wDyn([text, 1]), rDyn), [text, 1])
+  }
+  for (const list of [[], [NaN, -0, Infinity, 0.1], Array(30000).fill(1.5)]) assert.deepStrictEqual(back(() => wF64s(list), rF64s), list)
+  for (const list of [[1, '2'], [1, , 3], [undefined], [1n]]) { at = 0; assert.strictEqual(wF64s(list), false) }
+}
+check()
+wIn = new Uint8Array(1 << 16); iv = new DataView(wIn.buffer); at = 0
+globalThis.Buffer = undefined; bIn = bOut = null
+check()
+"#
+        );
+        let Ok(out) = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+        else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
     }
 
     #[test]

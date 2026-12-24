@@ -281,7 +281,7 @@ pub(crate) fn default_index(s: &Spec, parallel: bool, blood: bool) -> String {
         if parallel {
             let chunk = local("chunk", &fixed_names);
             format!(
-                "let size{u} = self.items.len().div_ceil(rayon::current_num_threads() * 4).max(256);\n        \
+                "let size{u} = self.items.len().div_ceil(rayon::current_num_threads() * 4).max(8);\n        \
                  self.items.par_chunks(size{u}).map(|{chunk}| {}).collect::<Vec<_>>().into_iter().flatten().collect()",
                 many(&chunk),
                 u = "_".repeat(usize::from(fixed_names.contains(&"size"))),

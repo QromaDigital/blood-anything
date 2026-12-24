@@ -69,7 +69,8 @@ runs both and returns the original's result while you build confidence).
 
 **Is Blood always faster?** No, and blood-anything says so. A small function called once per item
 is often slower in Blood, because each call crosses a bridge; V8, the JVM and Go run such functions
-in nanoseconds. `profile` finds the loop around it, `--batch` moves the whole loop, and `bench`
+in nanoseconds. `profile` finds the loop around it, `--batch` moves the whole loop and runs it on all
+cores, and `bench`
 gives a verdict before you ship. Code already compiled by numba, Cython or JAX runs as machine
 code too: `profile` and `analyze` flag it, since porting it buys little speed.
 

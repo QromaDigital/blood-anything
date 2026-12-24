@@ -413,6 +413,13 @@ crossing is the cost. Do not ship a port that makes callers slower without
 saying so. When the crate has budgets in `gate-settings.json`, run `bench` before `gate`: gate
 checks them against the last `bench` of the same port version and never runs it itself.
 
+When a port that passes is slow on its own, change these first, and compare with `equiv`:
+
+- Build text in a `std.bytes.Bytes` made with `with_capacity`, using `push_byte` and `push_bytes`, and
+  end with `into_str_lossy()`. `push_scalar` on a `str` for every character took 3 to 4 times as long.
+- Walk ASCII rules over the bytes (`let b: [u8] = s`), not over `s.chars()`.
+- Give a `Vec` its size (`Vec.with_capacity(n)`), and reuse one with `clear()` inside a loop.
+
 Where the original calls a standard-library routine (`path.extname`, `File.basename`,
 `strings.TrimSpace`, `urllib.parse.quote`, `int(s, 16)`), use the Blood equivalent that behaves the
 same, not a hand-written split or loop. `gate` names each hand-written copy it finds with the

@@ -10,10 +10,43 @@
 /// The arguments of one call.
 pub struct Args(Vec<u8>);
 
+thread_local! {
+    /// Buffers of finished calls, for the next ones.
+    static SPARE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn spare() -> Vec<u8> {
+    // A destructor may run while the thread's own values are being dropped.
+    let used = SPARE.try_with(|spare| spare.borrow_mut().pop());
+    used.ok().flatten().unwrap_or_default()
+}
+
+fn keep(mut buffer: Vec<u8>) {
+    buffer.clear();
+    let _ = SPARE.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        // A long reply's memory goes back to the system.
+        if spare.len() < 8 && buffer.capacity() <= 1 << 16 {
+            spare.push(buffer);
+        }
+    });
+}
+
 impl Default for Args {
-    /// Room for a few short arguments without growing.
     fn default() -> Self {
-        Self(Vec::with_capacity(64))
+        Self(spare())
+    }
+}
+
+impl Drop for Args {
+    fn drop(&mut self) {
+        keep(std::mem::take(&mut self.0));
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        keep(std::mem::take(&mut self.bytes));
     }
 }
 
@@ -84,10 +117,20 @@ impl Reply {
 
 pub trait Put {
     fn put(&self, out: &mut Vec<u8>);
+    fn put_all(items: &[Self], out: &mut Vec<u8>)
+    where
+        Self: Sized,
+    {
+        out.reserve(size_of_val(items));
+        items.iter().for_each(|item| item.put(out));
+    }
 }
 
 pub trait Take: Sized {
     fn take(reply: &mut Reply) -> Self;
+    fn take_all(reply: &mut Reply, len: usize) -> Vec<Self> {
+        (0..len).map(|_| reply.take()).collect()
+    }
 }
 
 fn put_varint(mut value: u64, out: &mut Vec<u8>) {
@@ -132,10 +175,21 @@ macro_rules! float {
     ($($t:ty)*) => {$(
         impl Put for $t {
             fn put(&self, out: &mut Vec<u8>) { out.extend(self.to_le_bytes()) }
+            fn put_all(items: &[Self], out: &mut Vec<u8>) {
+                let at = out.len();
+                out.resize(at + size_of_val(items), 0);
+                for (slot, item) in out[at..].chunks_exact_mut(size_of::<$t>()).zip(items) {
+                    slot.copy_from_slice(&item.to_le_bytes());
+                }
+            }
         }
         impl Take for $t {
             fn take(reply: &mut Reply) -> Self {
                 Self::from_le_bytes(reply.slice(size_of::<$t>()).try_into().unwrap())
+            }
+            fn take_all(reply: &mut Reply, len: usize) -> Vec<Self> {
+                let bytes = reply.slice(len * size_of::<$t>()).chunks_exact(size_of::<$t>());
+                bytes.map(|b| Self::from_le_bytes(b.try_into().unwrap())).collect()
             }
         }
     )*};
@@ -146,10 +200,16 @@ impl Put for u8 {
     fn put(&self, out: &mut Vec<u8>) {
         out.push(*self)
     }
+    fn put_all(items: &[Self], out: &mut Vec<u8>) {
+        out.extend_from_slice(items)
+    }
 }
 impl Take for u8 {
     fn take(reply: &mut Reply) -> Self {
         reply.byte()
+    }
+    fn take_all(reply: &mut Reply, len: usize) -> Vec<Self> {
+        reply.slice(len).to_vec()
     }
 }
 
@@ -206,8 +266,7 @@ impl<T: Put + ?Sized> Put for &T {
 impl<T: Put> Put for [T] {
     fn put(&self, out: &mut Vec<u8>) {
         put_varint(self.len() as u64, out);
-        out.reserve(size_of_val(self));
-        self.iter().for_each(|item| item.put(out));
+        T::put_all(self, out);
     }
 }
 impl<T: Put> Put for Vec<T> {
@@ -217,7 +276,8 @@ impl<T: Put> Put for Vec<T> {
 }
 impl<T: Take> Take for Vec<T> {
     fn take(reply: &mut Reply) -> Self {
-        (0..reply.varint()).map(|_| reply.take()).collect()
+        let len = reply.varint() as usize;
+        T::take_all(reply, len)
     }
 }
 
@@ -427,7 +487,9 @@ mod native {
     fn ask(call: Call, handle: u64, args: &[u8], out: &mut [u8]) -> Vec<u8> {
         let len = run(call, handle, args, out);
         if len <= out.len() {
-            return out[..len].to_vec();
+            let mut reply = spare();
+            reply.extend_from_slice(&out[..len]);
+            return reply;
         }
         // The reply waits on the Blood side, under the handle written to `out`.
         let waiting = u64::from_le_bytes(out[..8].try_into().unwrap());

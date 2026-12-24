@@ -70,19 +70,31 @@ with Blood yet.
 ## Speed next to Rust
 
 The same functions, ported once to Blood with this tool and once to Rust with rust-anything 6.4.0,
-called from Node on the same Windows PC through N-API. Best of nine rounds, crossing included.
+called from Node on the same Windows PC through N-API. Best of nine rounds, crossing included. The
+Blood column is version 0.1.2, which copies text and lists of numbers across in one step.
 
 | Function and input | Node | Blood | Rust |
 | --- | --- | --- | --- |
-| Edit distance, 256 characters | 784 µs | 95 µs | 86 µs |
-| Edit distance, 10 characters | 1.9 µs | 0.87 µs | 0.68 µs |
-| Slug, 1,000 characters | 10.8 µs | 16.1 µs | 12.4 µs |
-| Slug, 10 characters | 0.12 µs | 0.82 µs | 0.45 µs |
-| Mean of 50,000 numbers | 142 µs | 505 µs | 386 µs |
-| Greatest common divisor | 0.02 µs | 0.24 µs | 0.14 µs |
+| Edit distance, 256 characters | 789 µs | 92 µs | 87 µs |
+| Edit distance, 10 characters | 1.9 µs | 0.76 µs | 0.72 µs |
+| Slug, 1,000 characters | 10.5 µs | 4.4 µs | 12.6 µs |
+| Slug, 10 characters | 0.12 µs | 0.77 µs | 0.47 µs |
+| Mean of 50,000 numbers | 154 µs | 181 µs | 394 µs |
+| Greatest common divisor | 0.02 µs | 0.23 µs | 0.14 µs |
 
 So heavy work is close to Rust, and a function that does very little is slower than in Node with
-either language, because the call has to leave JavaScript. Port the function that holds the loop.
+either language, because the call has to leave JavaScript. Port the function that holds the loop. The
+slug is written over bytes in Blood and over characters in Rust, which is part of its difference.
+
+A batch (`--batch`) gives the biggest gain: it crosses once and runs on all cores. The edit distance
+of one text to many, on the same PC with 12 threads:
+
+| Batch | Node, one by one | Blood batch | Times faster |
+| --- | --- | --- | --- |
+| 1,000 texts of 256 characters | 1,008 ms | 13.5 ms | 75 |
+| 100 texts of 256 characters | 101 ms | 1.7 ms | 59 |
+| 10,000 texts of 10 characters | 20.8 ms | 0.6 ms | 34 |
+| 100 texts of 10 characters | 0.18 ms | 0.04 ms | 5 |
 
 ## Which command covers which language
 

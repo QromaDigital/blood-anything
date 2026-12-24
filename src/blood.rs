@@ -857,7 +857,7 @@ impl PortFn {
         }
         let changed: Vec<usize> = (0..params.len()).filter(|&i| params[i].2).collect();
         if changed.is_empty() && !self.clock {
-            out.push_str("    bridge_send(bridge_pack(v), mut out)\n}\n");
+            out.push_str("    bridge_reply(v, mut out)\n}\n");
         } else {
             out.push_str("    let packed = bridge_pack(v)\n");
             for i in changed {
@@ -1024,7 +1024,7 @@ pub fn generate(manifest: &Manifest, source: &str, blood: &str) -> Result<Option
     }
     let mut glue = GLUE_BLOOD.replace("{NAMESPACE}", &namespace);
     for ty in [
-        "bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "str",
+        "bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32",
     ] {
         let _ = write!(
             glue,
@@ -1145,6 +1145,18 @@ priv fn bridge_put<T: BridgeWire>(value: Result<T, Fail>, mut packed: Vec<u8>) {
             e.message.pack(mut packed.items)
         }
     }
+}
+
+/// The reply of a call that changes none of its arguments.
+priv fn bridge_reply<T: BridgeWire>(value: Result<T, Fail>, mut out: [u8]) -> u64 {
+    if value is .Ok(v) {
+        let n = BridgeWire.short(v, mut out)
+        if n > 0 {
+            out[0] = 0
+            return n + 1
+        }
+    }
+    bridge_send(bridge_pack(value), mut out)
 }
 
 /// Copies the reply into `out`. One that does not fit waits under a handle that `out` names, and

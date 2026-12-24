@@ -201,6 +201,9 @@ fn rust_read_structural(t: &Ty, rust: &str, schema: &str) -> Option<String> {
                 body(&rust_read(inner, rust, &format!("{schema}.inner()"))?)
             ),
         },
+        Ty::List { item, .. } if matches!(**item, Ty::Num | Ty::F64(_)) && rust == "Vec<f64>" => {
+            "r.f64s()?".into()
+        }
         Ty::List { item, .. } => format!(
             "r.list(|r| {})?",
             body(&rust_read(
@@ -310,6 +313,9 @@ fn rust_write_structural(
                     rust_write(inner, rust, expr, &inner_schema, depth + 1)?
                 ),
             }
+        }
+        Ty::List { item, .. } if matches!(**item, Ty::Num | Ty::F64(_)) && rust == "Vec<f64>" => {
+            format!("w.f64s({r});")
         }
         Ty::List { item, .. } => format!(
             "w.tag(1); w.count({r}.len()); for {x} in {r}.iter() {{ {} }}",
@@ -480,7 +486,13 @@ impl<'a> Reader<'a> {
 
     /// A JS string; lone surrogates become U+FFFD, as napi's own conversion does.
     pub fn string16(&mut self) -> Result<String, String> {
-        Ok(String::from_utf16_lossy(&self.units()?))
+        let units = self.units()?;
+        // ASCII, the common case, needs no decoding.
+        if units.iter().all(|u| *u < 128) {
+            let bytes = units.iter().map(|u| *u as u8).collect();
+            return String::from_utf8(bytes).map_err(|e| e.to_string());
+        }
+        Ok(String::from_utf16_lossy(&units))
     }
 
     /// A JS optional value: 0 `undefined`, 1 a value, 2 `null`.
@@ -520,6 +532,16 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    /// `list` of numbers, in one step.
+    pub fn f64s(&mut self) -> Result<Vec<f64>, String> {
+        if self.tag()? == 0 {
+            return Ok(Vec::new());
+        }
+        let n = self.count()?;
+        let bytes = self.take(n.checked_mul(8).ok_or(SHORT)?)?;
+        Ok(bytes.as_chunks::<8>().0.iter().map(|b| f64::from_le_bytes(*b)).collect())
+    }
+
     /// A map's entries; nil reads as empty.
     pub fn map<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T, String>) -> Result<Vec<(String, T)>, String> {
         if self.tag()? == 0 {
@@ -555,6 +577,17 @@ impl Writer {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// A list of numbers, in one step.
+    pub fn f64s(&mut self, items: &[f64]) {
+        self.tag(1);
+        self.count(items.len());
+        let at = self.0.len();
+        self.0.resize(at + size_of_val(items), 0);
+        for (slot, v) in self.0[at..].as_chunks_mut::<8>().0.iter_mut().zip(items) {
+            *slot = v.to_le_bytes();
+        }
+    }
+
     pub fn bool(&mut self, v: bool) {
         self.0.push(u8::from(v));
     }
@@ -568,6 +601,11 @@ impl Writer {
     /// A JS string from a Rust one (well-formed: tag 1).
     pub fn string16(&mut self, s: &str) {
         self.tag(1);
+        if s.is_ascii() {
+            self.count(s.len());
+            self.0.extend(s.bytes().flat_map(|b| [b, 0]));
+            return;
+        }
         let at = self.0.len();
         self.count(0);
         let mut n = 0usize;
@@ -1330,7 +1368,7 @@ mod tests {
         let floats = list(Ty::F64("double".into()));
         assert_eq!(
             rust_write(&floats, "Vec<f64>", "out", "S", 0).unwrap(),
-            "w.tag(1); w.count(out.len()); for x0 in out.iter() { w.f64(*x0); }"
+            "w.f64s(out);"
         );
         assert_eq!(
             schema_expr(&floats),

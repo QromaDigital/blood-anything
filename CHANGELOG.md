@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.2
+
+Speed. The [status page](docs/STATUS.md#speed-next-to-rust) has the measurements.
+
+- TypeScript and JavaScript: text and lists of numbers are copied across in one step instead of one
+  character or number at a time. Text of 1,000 characters runs 3 to 4 times as fast as in 0.1.1, and a
+  list of 50,000 numbers more than twice as fast.
+- Every language: lists of floats and bytes cross into Blood in one step, and short answers and calls
+  reuse their memory.
+- A batch of a few hundred heavy items now uses all cores.
+- The skill says how to write Blood that builds text quickly.
+
+Run `blood-anything refresh` and `blood-anything build` on the ports you already have.
+
 ## 0.1.1
 
 Brings over everything rust-anything 6.4.0 added after the copy 0.1.0 was made from.
