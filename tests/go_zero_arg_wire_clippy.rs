@@ -99,7 +99,7 @@ fn a_zero_argument_go_export_passes_clippy() {
         lib.contains("pub unsafe extern \"C\" fn blood_anything_w_Numbers("),
         "Numbers did not take the wire path:\n{lib}"
     );
-    std::fs::write(out.join("src/port.blood"), PORT).unwrap();
+    std::fs::write(out.join("src/port.rs"), PORT).unwrap();
     if !tool_available("clippy", "cargo", &["clippy", "--version"], Some(&out)) {
         return;
     }
