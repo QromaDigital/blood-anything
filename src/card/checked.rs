@@ -150,7 +150,7 @@ pub(super) fn checked(
                 out.not_known.push(NotKnown {
                     what: gate_answer::saved_phrase(c),
                     why: c.reason.clone(),
-                    command: step.as_ref().and_then(&shown),
+                    command: step.as_ref().and_then(shown),
                     then: step.map(|s| s.why),
                 });
             }
@@ -214,7 +214,7 @@ pub(super) fn checked(
                 crate::report::count(compared.unchecked_messages, "recorded error")
             ),
             why: None,
-            command: step.as_ref().and_then(&shown),
+            command: step.as_ref().and_then(shown),
             then: step.map(|s| s.why),
         });
     }
