@@ -273,7 +273,8 @@ impl Config {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         Ok(Some(
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+            serde_json::from_str(crate::lang::without_bom(&text))
+                .with_context(|| format!("parsing {}", path.display()))?,
         ))
     }
 }
@@ -8430,5 +8431,21 @@ mod tests {
             bases.contains(&scratch.path().join("fixtures")),
             "{bases:?}"
         );
+    }
+
+    #[test]
+    fn a_config_file_with_a_utf8_bom_loads() {
+        let repo = temp_dir("config-bom").unwrap();
+        let dir = repo.join(CASES_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            "\u{feff}{\"schema\":\"s\",\"name\":\"bom-app\",\"run\":[\"true\"]}",
+        )
+        .unwrap();
+        let loaded = Config::load(&repo);
+        let _ = std::fs::remove_dir_all(&repo);
+        let config = loaded.unwrap().unwrap();
+        assert_eq!(config.name, "bom-app");
     }
 }

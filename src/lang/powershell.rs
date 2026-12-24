@@ -20,6 +20,44 @@ fn language() -> tree_sitter::Language {
     tree_sitter_powershell::LANGUAGE.into()
 }
 
+/// Parses PowerShell after repairing one shape the grammar rejects but PowerShell accepts: a
+/// function's `param(...)` block followed on the same line by its body,
+/// `function f { param($x) 1 }`. The grammar wants a statement terminator after the block; a
+/// `;` in place of the whitespace after it is one, and keeps every byte offset and line number
+/// of the source the tree is read against.
+fn parse(source: &str) -> Option<tree_sitter::Tree> {
+    let tree = syntax::parse(&language(), source)?;
+    if !tree.root_node().has_error() {
+        return Some(tree);
+    }
+    let mut fixed = source.as_bytes().to_vec();
+    let mut changed = false;
+    syntax::walk(tree.root_node(), |node| {
+        if node.kind() != "param_block" {
+            return;
+        }
+        let end = node.end_byte();
+        if !matches!(fixed.get(end), Some(b' ' | b'\t')) {
+            return;
+        }
+        let next = source[end..]
+            .trim_start_matches([' ', '\t'])
+            .as_bytes()
+            .first()
+            .copied();
+        if next.is_none_or(|b| matches!(b, b'\n' | b'\r' | b';' | b'}' | b'#')) {
+            return;
+        }
+        fixed[end] = b';';
+        changed = true;
+    });
+    if !changed {
+        return Some(tree);
+    }
+    let fixed = std::str::from_utf8(&fixed).ok()?;
+    syntax::parse(&language(), fixed)
+}
+
 pub(crate) const SKIP_DIRS: &[&str] = &["node_modules", "target", "bin", "obj", "out", "Output"];
 
 /// Windows PowerShell ISE saves UTF-16 with a BOM. A lossy decode is unsafe
@@ -447,7 +485,7 @@ pub fn scan(source: &str) -> FileFacts {
         loc: syntax::loc(source, crate::lang::Lang::Powershell),
         ..FileFacts::default()
     };
-    let Some(tree) = syntax::parse(&language(), source) else {
+    let Some(tree) = parse(source) else {
         return facts;
     };
     let root = tree.root_node();
@@ -1280,7 +1318,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
     if !(lower.ends_with(".psm1") || lower.ends_with(".ps1")) {
         return Vec::new();
     }
-    let Some(tree) = syntax::parse(&language(), source) else {
+    let Some(tree) = parse(source) else {
         return Vec::new();
     };
     let root = tree.root_node();
@@ -1314,7 +1352,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
 /// The byte offset just past the line where the last top-level function ends: where `enable`
 /// puts its block, after every function it redefines and before the script's own code runs.
 pub fn after_functions(source: &str) -> Option<usize> {
-    let tree = syntax::parse(&language(), source)?;
+    let tree = parse(source)?;
     let end = named_children(tree.root_node())
         .into_iter()
         .filter(|n| n.kind() == "statement_list")
@@ -1520,6 +1558,18 @@ mod tests {
         );
         assert!(fns[1].blocker.as_deref().unwrap().starts_with("a filter"));
         assert!(fns[2].blocker.as_deref().unwrap().contains("process"));
+    }
+
+    #[test]
+    fn a_param_block_followed_by_its_body_on_the_same_line_parses() {
+        let source = "function Get-Count {\n    param($value) 1\n}\n";
+        let facts = scan(source);
+        assert_eq!(facts.parse_errors, 0);
+        assert!(facts.risks.contains_key(&Risk::PipelineOutput));
+        let fns = exports("m.psm1", source);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "Get-Count");
+        assert_eq!(fns[0].params[0].name, "value");
     }
 
     #[test]

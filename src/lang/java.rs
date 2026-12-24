@@ -46,6 +46,7 @@ fn is_project_dep(stack: &[&str]) -> bool {
 fn parse_pom(text: &str) -> (Option<String>, Vec<String>, Vec<String>) {
     let pom = syntax::without_xml_comments(super::without_bom(text));
     let (mut deps, mut dev) = (Vec::new(), Vec::new());
+    let (mut seen_deps, mut seen_dev) = (HashSet::new(), HashSet::new());
     let mut project_artifact = None;
     let mut stack: Vec<&str> = Vec::new();
     let (mut group, mut artifact, mut scope) = (String::new(), String::new(), String::new());
@@ -88,10 +89,13 @@ fn parse_pom(text: &str) -> (Option<String>, Vec<String>, Vec<String>) {
             if name == "dependency" && is_project_dep(&stack) {
                 if !group.is_empty() && !artifact.is_empty() {
                     let dep = format!("{group}:{artifact}");
-                    if scope == "test" {
-                        dev.push(dep);
+                    let (target, seen) = if scope == "test" {
+                        (&mut dev, &mut seen_dev)
                     } else {
-                        deps.push(dep);
+                        (&mut deps, &mut seen_deps)
+                    };
+                    if seen.insert(dep.clone()) {
+                        target.push(dep);
                     }
                 }
                 group.clear();
@@ -121,6 +125,8 @@ fn parse_pom(text: &str) -> (Option<String>, Vec<String>, Vec<String>) {
 pub(crate) fn dependencies(text: &str) -> (Vec<String>, Vec<String>) {
     let text = super::without_bom(text);
     let (_, mut deps, mut dev) = parse_pom(text);
+    let mut seen_deps: HashSet<String> = deps.iter().cloned().collect();
+    let mut seen_dev: HashSet<String> = dev.iter().cloned().collect();
     static GRADLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"\b(implementation|api|compile|compileOnly|compileOnlyApi|runtimeOnly|testImplementation|testCompile|testCompileOnly|testRuntimeOnly|androidTestImplementation)\s*(?:\(?\s*['"]([^:'"\s]+:[^:'"\s]+)|\(([^()]*)\))"#).expect("valid Gradle dependency pattern")
     });
@@ -183,10 +189,13 @@ pub(crate) fn dependencies(text: &str) -> (Vec<String>, Vec<String>) {
             };
             format!("{g}:{a}")
         };
-        if kind.starts_with("test") || kind.starts_with("androidTest") {
-            dev.push(name);
+        let (target, seen) = if kind.starts_with("test") || kind.starts_with("androidTest") {
+            (&mut dev, &mut seen_dev)
         } else {
-            deps.push(name);
+            (&mut deps, &mut seen_deps)
+        };
+        if seen.insert(name.clone()) {
+            target.push(name);
         }
     }
     (deps, dev)
@@ -3402,5 +3411,44 @@ class Reader { static String home() { return getenv("HOME"); } }"#;
             resolve("a.b.*", &index, &ws, &dirs),
             crate::lang::Resolution::File(0)
         ));
+    }
+
+    #[test]
+    fn single_pom_and_gradle_manifests_deduplicate_repeated_deps() {
+        let pom = "<project><artifactId>demo</artifactId><dependencies>\
+            <dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId></dependency>\
+            <dependency><groupId>com.google.code.gson</groupId><artifactId>gson</artifactId></dependency>\
+            <dependency><groupId>com.google.guava</groupId><artifactId>guava</artifactId><classifier>sources</classifier></dependency>\
+            <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>\
+            <dependency><groupId>junit</groupId><artifactId>junit</artifactId><scope>test</scope></dependency>\
+            <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>\
+            </dependencies></project>";
+        let (_, pom_deps, pom_dev) = parse_pom(pom);
+        assert_eq!(
+            pom_deps,
+            vec!["com.google.guava:guava", "com.google.code.gson:gson"]
+        );
+        assert_eq!(
+            pom_dev,
+            vec!["org.junit.jupiter:junit-jupiter", "junit:junit"]
+        );
+
+        let gradle = "dependencies {\n\
+            compileOnly 'org.slf4j:slf4j-api:2.0.12'\n\
+            implementation 'com.google.code.gson:gson:2.10.1'\n\
+            runtimeOnly 'org.slf4j:slf4j-api:2.0.12'\n\
+            testCompileOnly 'org.junit.jupiter:junit-jupiter:5.10.2'\n\
+            testImplementation 'junit:junit:4.13.2'\n\
+            testRuntimeOnly 'org.junit.jupiter:junit-jupiter:5.10.2'\n\
+        }\n";
+        let (gradle_deps, gradle_dev) = dependencies(gradle);
+        assert_eq!(
+            gradle_deps,
+            vec!["org.slf4j:slf4j-api", "com.google.code.gson:gson"]
+        );
+        assert_eq!(
+            gradle_dev,
+            vec!["org.junit.jupiter:junit-jupiter", "junit:junit"]
+        );
     }
 }

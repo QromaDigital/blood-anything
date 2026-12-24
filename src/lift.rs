@@ -591,7 +591,14 @@ fn update_cases_test(
         [false, true].into_iter().any(|fresh| {
             let expected = cases_test_body(old_name, binary, &old_refs, reset, &marked, fresh);
             // A `--fresh` test lifted by an earlier version carries that version's helper.
-            let earlier = fresh.then(|| expected.replace(&fresh_helper(), FRESH_HELPER_BEFORE));
+            let earlier: Vec<String> = if fresh {
+                fresh_helpers_before()
+                    .iter()
+                    .map(|before| expected.replace(&fresh_helper(), before))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             std::iter::once(expected)
                 .chain(earlier)
                 .any(|expected| cases_test_tokens(body).eq(cases_test_tokens(&expected)))
@@ -791,6 +798,15 @@ fn fresh_helper() -> String {
 /// [`fresh_helper`] as it was first written, before each run staged its own copy: a test lifted
 /// with it still reads as generated, so a refresh moves it to the current helper.
 const FRESH_HELPER_BEFORE: &str = concat!("\n", include_str!("lift_fresh_cases_v1.rs.in"));
+
+const FRESH_CASES_V2: &str = include_str!("lift_fresh_cases_v2.rs.in");
+
+fn fresh_helpers_before() -> [String; 2] {
+    [
+        FRESH_HELPER_BEFORE.to_string(),
+        format!("\n{FRESH_CASES_FN}\n{FRESH_CASES_V2}"),
+    ]
+}
 
 fn same_code(a: &str, b: &str) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<String>();
@@ -1694,6 +1710,7 @@ fn cases(n: usize) -> &'static str {
 }
 
 const JOURNAL: &str = "blood/lift-commit.json";
+const STAGE_PREFIX: &str = "blood-anything-lift-";
 
 /// The commit of a lift that passed its checks: the checked copy and the folders it is copied
 /// into. It stays on disk until the lift is logged, so a lift that stops part way is finished by
@@ -1719,12 +1736,45 @@ impl Journal {
     fn load(repo: &Path) -> Result<Option<Self>> {
         let path = repo.join(JOURNAL);
         match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map(Some)
-                .with_context(|| format!("parsing {}", path.display())),
+            Ok(text) => {
+                let journal: Self = serde_json::from_str(&text)
+                    .with_context(|| format!("parsing {}", path.display()))?;
+                journal.check_paths(repo)?;
+                Ok(Some(journal))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    fn check_paths(&self, repo: &Path) -> Result<()> {
+        let climbs = |p: &Path| p.components().any(|c| c == std::path::Component::ParentDir);
+        let real = |p: &Path| p.canonical().unwrap_or_else(|_| p.to_path_buf());
+        let stage_name = self.stage.file_name().and_then(|n| n.to_str());
+        ensure!(
+            self.stage.is_absolute()
+                && !climbs(&self.stage)
+                && !self.stage.is_symlink()
+                && stage_name.is_some_and(|n| n.starts_with(STAGE_PREFIX)),
+            "{JOURNAL} names {} as the checked copy, which is not a folder `app lift` made: \
+             nothing was changed; delete {JOURNAL} and lift again",
+            self.stage.display()
+        );
+        let rust = real(&repo.join("blood"));
+        for (from, to) in &self.syncs {
+            ensure!(
+                !climbs(from)
+                    && !climbs(to)
+                    && real(from).starts_with(real(&self.stage))
+                    && real(to).starts_with(&rust)
+                    && real(to) != rust,
+                "{JOURNAL} copies {} over {}, which `app lift` never writes: nothing was changed; \
+                 delete {JOURNAL} and lift again",
+                from.display(),
+                to.display()
+            );
+        }
+        Ok(())
     }
 
     fn save(&self, repo: &Path) -> Result<()> {
@@ -2031,7 +2081,7 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
     }
 
     let stage = std::env::temp_dir().join(format!(
-        "blood-anything-lift-{}-{}",
+        "{STAGE_PREFIX}{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3819,7 +3869,7 @@ mod tests {
         let repo = crate::app::temp_dir(tag).unwrap();
         let app_dir = repo.join(APP_DIR);
         let unit = repo.join("blood/words-blood");
-        let stage = repo.join("stage");
+        let stage = repo.join("blood-anything-lift-stage");
         let stage_app = stage.join("app");
         let stage_unit = stage.join("words-blood");
         for d in [&app_dir, &unit, &stage_app, &stage_unit] {
@@ -3877,16 +3927,71 @@ mod tests {
         Journal::finish(&repo);
         assert!(Journal::load(&repo).unwrap().is_none());
         assert!(
-            !repo.join("stage").exists(),
+            !repo.join("blood-anything-lift-stage").exists(),
             "the checked copy goes once the commit is done"
         );
         std::fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]
+    fn a_journal_that_names_a_folder_lift_did_not_make_changes_nothing() {
+        let (repo, unit, good) = journal_fixture("lift-commit-foreign");
+        let victim = repo.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+        let journal = |stage: PathBuf, syncs: Vec<(PathBuf, PathBuf)>, copied: bool| Journal {
+            stage,
+            library: false,
+            syncs,
+            removed: Vec::new(),
+            copied,
+            replay: None,
+        };
+        let from = good.syncs[0].0.clone();
+        for bad in [
+            journal(victim.clone(), Vec::new(), true),
+            journal(
+                good.stage.join("../blood-anything-lift-x/../victim"),
+                Vec::new(),
+                true,
+            ),
+            journal(
+                good.stage.join("../blood-anything-lift-x/.."),
+                Vec::new(),
+                true,
+            ),
+            journal("blood-anything-lift-x".into(), Vec::new(), true),
+            journal(
+                good.stage.clone(),
+                vec![(from.clone(), victim.clone())],
+                false,
+            ),
+            journal(
+                good.stage.clone(),
+                vec![(from.clone(), unit.join("../../victim"))],
+                false,
+            ),
+            journal(good.stage.clone(), vec![(from, repo.join("blood"))], false),
+            journal(
+                good.stage.clone(),
+                vec![(victim.clone(), unit.clone())],
+                false,
+            ),
+        ] {
+            bad.save(&repo).unwrap();
+            let err = lift(&LiftOptions { repo: &repo }).unwrap_err().to_string();
+            assert!(err.contains("nothing was changed"), "{err}");
+            Journal::finish(&repo);
+            assert!(victim.join("keep.txt").is_file(), "{bad:?}");
+            assert!(unit.join("index.cjs").is_file(), "{bad:?}");
+        }
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
     fn a_missing_staged_crate_stops_the_commit_before_a_file_goes() {
         let (repo, unit, mut journal) = journal_fixture("lift-commit-unit-gone");
-        std::fs::remove_dir_all(repo.join("stage/words-blood")).unwrap();
+        std::fs::remove_dir_all(repo.join("blood-anything-lift-stage/words-blood")).unwrap();
         let err = journal.apply(&repo).unwrap_err().to_string();
         let kept = unit.join("index.cjs").is_file();
         let app_kept = repo.join(APP_DIR).join("src/fallback.rs").is_file();
@@ -3926,7 +4031,7 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(repo.join(crate::audit::FILE)).unwrap();
         let journal = Journal {
-            stage: repo.join("stage"),
+            stage: repo.join("blood-anything-lift-stage"),
             library: true,
             syncs: Vec::new(),
             removed: Vec::new(),
@@ -3946,7 +4051,7 @@ mod tests {
         let repo = crate::app::temp_dir("lift-commit-gone").unwrap();
         std::fs::create_dir_all(repo.join("blood")).unwrap();
         let journal = Journal {
-            stage: repo.join("no-such-stage"),
+            stage: repo.join("blood-anything-lift-no-such-stage"),
             library: false,
             syncs: Vec::new(),
             removed: Vec::new(),
@@ -4370,6 +4475,31 @@ mod fresh_cases_tests {
         include!("lift_fresh_cases.rs.in");
     }
 
+    #[test]
+    fn fs_remove_outside_the_cases_folder_deletes_nothing() {
+        let root = crate::app::temp_dir("fresh-remove-outside").unwrap();
+        let victim = root.join("outside");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+        let from = root.join("app-cases");
+        std::fs::create_dir_all(from.join("files")).unwrap();
+        std::fs::write(from.join("files/a.txt"), "a").unwrap();
+        std::fs::write(
+            from.join("case.toml"),
+            format!(
+                "bin.name = \"tool\"\nargs = []\nfs.remove = [{:?}]\n",
+                victim.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let _ = helper::stage_fresh_cases(&from, &root.join("staged"));
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "fs.remove deleted a folder outside the cases folder"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
@@ -4618,6 +4748,63 @@ mod fresh_cases_tests {
             "{refreshed}"
         );
         assert!(!refreshed.contains("-> std::path::PathBuf"), "{refreshed}");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn a_base_written_with_a_leading_dot_is_still_read() {
+        let root = crate::app::temp_dir("fresh-dot-base").unwrap();
+        let from = root.join("app-cases");
+        write(&from.join("shared.in/a.txt"), "a");
+        write(
+            &from.join("case.toml"),
+            "bin.name = \"tool\"\nargs = []\nfs.base = \"./shared.in\"\n",
+        );
+        let to = root.join("staged");
+        helper::stage_fresh_cases(&from, &to).unwrap();
+        assert!(to.join("case.in/a.txt").is_file());
+        for base in ["../out", ".", "/etc"] {
+            write(
+                &from.join("case.toml"),
+                &format!("bin.name = \"tool\"\nargs = []\nfs.base = \"{base}\"\n"),
+            );
+            assert!(helper::stage_fresh_cases(&from, &to).is_err(), "{base}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_test_lifted_by_6_3_is_refreshed_to_the_guarded_helper() {
+        let repo = crate::app::temp_dir("lift-refresh-fresh-v2").unwrap();
+        let app_dir = repo.join(APP_DIR);
+        let cases = repo.join(crate::app::CASES_DIR);
+        std::fs::create_dir_all(app_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(&cases).unwrap();
+        std::fs::write(
+            app_dir.join("Cargo.toml"),
+            "[package]\nname = \"tool-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join(STATE_FILE),
+            "{\"schema\":\"blood-anything/front-door@1\",\"name\":\"tool\",\"commands\":[],\"units\":[],\"lifted\":true,\"kind\":\"cli\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cases.join(crate::app::CONFIG_FILE),
+            r#"{"schema":"s","name":"tool","run":["x"],"fresh":["fixtures/"],"unordered":{"listing":["stdout"]}}"#,
+        )
+        .unwrap();
+        let lifted = cases_test_rs("tool", "tool-app", &[], None, true).replace(
+            &fresh_helper(),
+            &format!("\n{FRESH_CASES_FN}\n{FRESH_CASES_V2}"),
+        );
+        assert!(!lifted.contains("fn inside("), "{lifted}");
+        let test = app_dir.join(CASES_TEST);
+        std::fs::write(&test, &lifted).unwrap();
+        assert_eq!(refresh_cases_test(&repo).unwrap(), Some(1));
+        let refreshed = std::fs::read_to_string(&test).unwrap();
+        assert!(refreshed.contains("fn inside("), "{refreshed}");
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

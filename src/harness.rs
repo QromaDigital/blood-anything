@@ -8324,6 +8324,23 @@ assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
     }
 
     #[test]
+    fn a_line_nested_past_the_limit_is_an_error_on_a_small_stack() {
+        let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let results = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                [100_000, crate::coverage::MAX_VERIFY_DEPTH + 1].map(|n| parse_deep(&deep(n)))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for result in results {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("nested deeper than"), "{err}");
+        }
+    }
+
+    #[test]
     fn a_recording_allows_just_one_bom_at_the_start_of_the_file() {
         let file = Path::new(CASES);
         let case = r#"{"fn":"f","args":[],"ok":1}"#;
@@ -10025,6 +10042,12 @@ fn oversized_integer(line: &str) -> Option<&str> {
 /// Parses one case line: recorded values (a pretty-printer's document trees) nest deeper than
 /// serde_json's default limit of 128.
 pub(crate) fn parse_deep(text: &str) -> serde_json::Result<Value> {
+    let limit = crate::coverage::MAX_VERIFY_DEPTH;
+    if text.len() > limit && crate::coverage::nesting(text, limit) > limit {
+        return Err(serde::de::Error::custom(format!(
+            "nested deeper than {limit} levels"
+        )));
+    }
     let mut de = serde_json::Deserializer::from_str(text);
     de.disable_recursion_limit();
     let value = Value::deserialize(&mut de)?;

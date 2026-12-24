@@ -1,6 +1,6 @@
 [package]
 name = "blood-anything"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Move code from TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, PowerShell or Swift to Blood, one piece at a time, checked against what the original really does"
 license = "MIT"

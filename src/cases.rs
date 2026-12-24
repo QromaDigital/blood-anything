@@ -45,18 +45,21 @@ pub fn read(crate_dir: &Path) -> Result<Vec<Value>> {
         }
         Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),
     };
-    crate::recording::case_lines(&text)
-        .map(|(number, line)| {
-            let case = crate::harness::parse_recorded(&path, number, line)?;
-            if let Some(field) = crate::recording::unknown_case_field(&case) {
-                bail!(
-                    "{CASES} line {number}: {}",
-                    crate::recording::unknown_field_message(&field)
-                );
-            }
-            Ok(case)
-        })
-        .collect()
+    crate::coverage::inspect_rows(&text, || {
+        crate::recording::case_lines(&text)
+            .map(|(number, line)| {
+                let case = crate::harness::parse_recorded(&path, number, line)?;
+                if let Some(field) = crate::recording::unknown_case_field(&case) {
+                    bail!(
+                        "{CASES} line {number}: {}",
+                        crate::recording::unknown_field_message(&field)
+                    );
+                }
+                Ok(case)
+            })
+            .collect()
+    })
+    .and_then(|cases| cases)
 }
 
 fn owner(case: &Value) -> (&str, bool) {
@@ -914,6 +917,27 @@ pub fn minimize_text(m: &Minimized) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_deep_recording_line_is_an_error_not_an_abort() {
+        let dir = crate::app::temp_dir("deep-cases").unwrap();
+        let depth = 100_000;
+        let line = format!(
+            "{{\"fn\":\"f\",\"args\":[],\"ok\":{}{}}}\n",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        std::fs::write(dir.join("cases.jsonl"), line).unwrap();
+        let read_dir = dir.clone();
+        let result = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || read(&read_dir).map(|cases| cases.len()))
+            .unwrap()
+            .join()
+            .expect("reader thread");
+        assert!(result.is_err(), "a 100k-deep line was accepted: {result:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn cases() -> Vec<Value> {
         let mut cases = vec![

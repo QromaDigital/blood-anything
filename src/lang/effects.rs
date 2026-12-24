@@ -203,13 +203,21 @@ fn prints(lang: Lang) -> &'static [&'static str] {
             "$stdout", "$stderr", "STDOUT", "STDERR", "warn ", "warn(", "pp ", "pp(",
         ],
         Lang::Php => &[
-            "echo ",
-            "print ",
-            "print(",
+            "echo",
+            "print",
             "printf(",
             "vprintf(",
+            // `?>` leaves PHP: the text after it is output. `<?=` is an `echo`.
+            "?>",
+            "<?=",
             "var_dump(",
             "print_r(",
+            "var_export(",
+            "readfile(",
+            "fpassthru(",
+            "passthru(",
+            "debug_print_backtrace(",
+            "phpinfo(",
             "error_log(",
         ],
         Lang::Csharp => &[
@@ -755,6 +763,11 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "SecureRandom",
             ".shuffle",
             ".sample",
+            // `Tempfile.new`, `.open` and `.create` make a file under a fresh random name, so
+            // one recorded case is one name, as with PHP's `tempnam` and C's `mkstemp`.
+            "Tempfile.new",
+            "Tempfile.open",
+            "Tempfile.create",
         ],
         Lang::Php => &[
             "time(",
@@ -940,13 +953,74 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
 fn shared_state(lang: Lang) -> &'static [&'static str] {
     match lang {
         Lang::Python => &["global "],
-        Lang::Php => &["global ", "static $", "$GLOBALS"],
+        // The other superglobals hold the request being served, which no recorded case has:
+        // `$_ENV` and `$_SERVER` are reads of the environment.
+        Lang::Php => &[
+            "global ",
+            "static $",
+            "$GLOBALS",
+            "$_GET",
+            "$_POST",
+            "$_COOKIE",
+            "$_FILES",
+            "$_REQUEST",
+            "$_SESSION",
+        ],
         // A Ruby global (`$counter`) is module state, like the module's instance variable:
         // the wrapper replaces the original file, so the port owns a second copy.
         Lang::Ruby => &["@", "$"],
         Lang::Powershell => &["$script:", "$global:"],
         _ => &[],
     }
+}
+
+/// The text of the PHP heredoc (`<<<SQL`, `<<<"SQL"`) or nowdoc (`<<<'SQL'`) that opens at `at`:
+/// from the line after the opening label to the end of the closing label, which may be indented and
+/// must not be the start of a longer name or sit inside an interpolation (`{$a["..."]}`).
+fn php_heredoc(lang: Lang, code: &str, at: usize) -> Option<(usize, usize)> {
+    if lang != Lang::Php || !code.as_bytes()[at..].starts_with(b"<<<") {
+        return None;
+    }
+    let (opening, _) = code[at + 3..].split_once('\n')?;
+    let from = at + 3 + opening.len() + 1;
+    let label = opening.trim_matches([' ', '\t', '\r']);
+    let label = ['"', '\'']
+        .iter()
+        .find_map(|&q| label.strip_prefix(q)?.strip_suffix(q))
+        .unwrap_or(label);
+    // PHP takes any byte from 0x80 up as part of a name.
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii();
+    if label.is_empty()
+        || !label.chars().all(name)
+        || label.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let b = code.as_bytes();
+    let nowdoc = opening.contains('\'');
+    let mut line_start = from;
+    let mut at = from;
+    for line in code[from..].split_inclusive('\n') {
+        let closing = line.trim_start_matches([' ', '\t']);
+        // `at` is past the start of a line that an interpolation runs into.
+        if at <= line_start
+            && closing
+                .strip_prefix(label)
+                .is_some_and(|rest| !rest.starts_with(name))
+        {
+            let label_start = line_start + line.len() - closing.len();
+            return Some((from, label_start + label.len()));
+        }
+        line_start += line.len();
+        while !nowdoc && at < line_start {
+            at = match interpolation_end(lang, b'"', b, at, at) {
+                Some(end) => end,
+                None if b[at] == b'\\' && at + 1 < line_start => at + 2,
+                None => at + 1,
+            };
+        }
+    }
+    None
 }
 
 /// How many `#` open the Swift raw string at the start of `rest` (`#"..."#`), or 0 when none does.
@@ -984,9 +1058,37 @@ fn block_comment_end(nests: bool, b: &[u8], from: usize) -> Option<usize> {
     Some(k)
 }
 
+/// Where the line comment that opens at `from` ends: at the line break, or in PHP at a `?>`
+/// before it.
+fn line_comment_end(lang: Lang, b: &[u8], from: usize) -> usize {
+    let php = lang == Lang::Php;
+    let line = b[from..]
+        .split(|&x| x == b'\n' || (php && x == b'\r'))
+        .next()
+        .unwrap_or_default();
+    let tag = php
+        .then(|| line.windows(2).position(|w| w == b"?>"))
+        .flatten();
+    from + tag.unwrap_or(line.len())
+}
+
+/// Whether PHP code starts here again: `<?=`, or `<?php` in any case and a space after it.
+fn php_opening_tag(rest: &[u8]) -> bool {
+    rest.starts_with(b"<?=")
+        || rest
+            .get(..5)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(b"<?php"))
+            && rest.get(5).is_none_or(u8::is_ascii_whitespace)
+}
+
 /// `code` with comments and the insides of string literals blanked, so a docstring that says
 /// `print(x)` is not a print. Offsets and line breaks stay.
 pub fn blank(lang: Lang, code: &str) -> String {
+    if lang == Lang::Ruby
+        && let Some(blanked) = blank_ruby(code)
+    {
+        return blanked;
+    }
     let b = code.as_bytes();
     let hash = matches!(
         lang,
@@ -1007,11 +1109,23 @@ pub fn blank(lang: Lang, code: &str) -> String {
     while i < b.len() {
         let c = b[i];
         let rest = &b[i..];
-        if slash && rest.starts_with(b"//") {
-            let end = rest
-                .iter()
-                .position(|&x| x == b'\n')
-                .map_or(b.len(), |p| i + p);
+        if lang == Lang::Php && rest.starts_with(b"?>") {
+            // Everything up to the next `<?php` or `<?=` is output, not code. PHP drops one line
+            // break right after `?>`; when nothing else is left, the tag prints nothing either.
+            let html = i + 2;
+            let end = (html..b.len())
+                .find(|&p| php_opening_tag(&b[p..]))
+                .unwrap_or(b.len());
+            let text = &b[html..end];
+            let text = text
+                .strip_prefix(b"\r\n")
+                .or_else(|| text.strip_prefix(b"\n"))
+                .or_else(|| text.strip_prefix(b"\r"))
+                .unwrap_or(text);
+            blank_range(&mut out, if text.is_empty() { i } else { html }, end);
+            i = end;
+        } else if slash && rest.starts_with(b"//") {
+            let end = line_comment_end(lang, b, i);
             blank_range(&mut out, i, end);
             i = end;
         } else if slash && rest.starts_with(b"/*") {
@@ -1046,12 +1160,25 @@ pub fn blank(lang: Lang, code: &str) -> String {
             blank_range(&mut out, i, end);
             i = end;
         } else if hash && c == b'#' && !(lang == Lang::Php && rest.starts_with(b"#[")) {
-            let end = rest
-                .iter()
-                .position(|&x| x == b'\n')
-                .map_or(b.len(), |p| i + p);
+            let end = line_comment_end(lang, b, i);
             blank_range(&mut out, i, end);
             i = end;
+        } else if let Some((from, to)) = php_heredoc(lang, code, i) {
+            // As in a double-quoted string, `{$x->f()}` runs in a heredoc; a nowdoc is all text.
+            let nowdoc = b[..from].trim_ascii_end().ends_with(b"'");
+            let mut j = from;
+            let mut text = from;
+            while !nowdoc && j < to {
+                if let Some(end) = interpolation_end(lang, b'"', b, i, j) {
+                    blank_range(&mut out, text, j);
+                    j = end.min(to);
+                    text = j;
+                } else {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+            }
+            blank_range(&mut out, text, to);
+            i = to;
         } else if lang == Lang::Powershell && c == b'`' {
             // A backtick escapes the next character, including a line break.
             i = (i + 2).min(b.len());
@@ -1174,6 +1301,49 @@ pub fn blank(lang: Lang, code: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// [`blank`] for Ruby code that parses. Ruby has too many literals to find by their quotes: the
+/// text of a regexp (`/@/`), a percent literal (`%w[puts @x]`), a heredoc or a `?"` character is
+/// not code either, and a quote in one does not open a string. `None` when the code does not
+/// parse, for the scan by quotes to read.
+fn blank_ruby(code: &str) -> Option<String> {
+    let tree = super::syntax::parse(&tree_sitter_ruby::LANGUAGE.into(), code)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let mut out = code.as_bytes().to_vec();
+    let mut globals = std::collections::HashSet::new();
+    super::syntax::walk(tree.root_node(), |n| {
+        if n.kind() == "global_variable" {
+            globals.extend(n.byte_range());
+        }
+        // Code in an interpolation is a sibling of these, so it stays visible.
+        if matches!(
+            n.kind(),
+            "comment"
+                | "string_content"
+                | "heredoc_content"
+                | "escape_sequence"
+                | "character"
+                | "uninterpreted"
+        ) {
+            for byte in &mut out[n.byte_range()] {
+                match *byte {
+                    b'\n' | b'\r' => {}
+                    0x80.. => *byte = b'?',
+                    _ => *byte = b' ',
+                }
+            }
+        }
+    });
+    // Only a global variable's `$` is shared state: not the one of `:$name` or `%q$text$`.
+    for (at, byte) in out.iter_mut().enumerate() {
+        if *byte == b'$' && !globals.contains(&at) {
+            *byte = b' ';
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Whether a `/` after `before` (already blanked) starts a JS regular expression literal rather
@@ -1328,11 +1498,18 @@ fn interpolation_end(lang: Lang, quote: u8, b: &[u8], open: usize, at: usize) ->
                 .unwrap_or(b.len() - k);
             continue;
         }
+        if lang == Lang::Php && b[k] == b'#' && b.get(k + 1) != Some(&b'[') {
+            k += b[k..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .unwrap_or(b.len() - k);
+            continue;
+        }
         match b[k] {
             q @ (b'"' | b'\'') if q != quote || depth > 0 => {
-                // A string inside the interpolation: skip it whole.
+                // A string inside the interpolation: skip it whole. PHP's may span lines.
                 k += 1;
-                while k < b.len() && b[k] != q && b[k] != b'\n' {
+                while k < b.len() && b[k] != q && (b[k] != b'\n' || lang == Lang::Php) {
                     if b[k] == b'\\' {
                         k += 1;
                     }
@@ -1368,6 +1545,13 @@ const NOW_WITHOUT_ARGUMENTS: &[&str] = &[
 
 /// Members whose name is exactly this much: a longer identifier names another property.
 const WHOLE_MEMBERS: &[&str] = &[
+    // `$_GET` is not `$_GETTERS`.
+    "$_GET",
+    "$_POST",
+    "$_COOKIE",
+    "$_FILES",
+    "$_REQUEST",
+    "$_SESSION",
     "os.Args",
     // `sys.argv` is not `sys.argv_bytes` and `sys.executable` is not `sys.executable_path`.
     "sys.argv",
@@ -1508,7 +1692,16 @@ fn call_args(rest: &str) -> Option<&str> {
 /// before the upper bound (`0..Random.nextInt(6)`).
 fn ends_with_member_dot(lang: Lang, before: &str) -> bool {
     // PHP's `.` is string concatenation (`'job: '.tempnam(...)`), not member access.
-    lang != Lang::Php && before.ends_with('.') && !(lang == Lang::Kotlin && before.ends_with(".."))
+    if lang == Lang::Php {
+        return false;
+    }
+    // Ruby allows whitespace after the `.` of a method call (`job. Tempfile.new`).
+    let before = if lang == Lang::Ruby {
+        before.trim_end()
+    } else {
+        before
+    };
+    before.ends_with('.') && !(matches!(lang, Lang::Kotlin | Lang::Ruby) && before.ends_with(".."))
 }
 
 /// Positions of `needle` in `hay` that do not continue a longer name before them, nor, for a
@@ -1518,6 +1711,25 @@ fn ends_with_member_dot(lang: Lang, before: &str) -> bool {
 /// `NOW_WITHOUT_ARGUMENTS` that passes an argument is not one.
 fn find_all<'a>(lang: Lang, hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
     find_all_in_prefix(lang, hay, needle, hay.len(), true)
+}
+
+/// Where `search` occurs in `hay`. PHP keywords, functions and classes are the same name in any
+/// case (`ECHO`, `Time()`, `new datetime()`), so there the case is ignored; PHP variables
+/// (`$_ENV`) keep theirs.
+fn occurrences<'a>(lang: Lang, hay: &'a str, search: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let fold = lang == Lang::Php && !search.starts_with('$');
+    let exact = (!fold).then(|| hay.match_indices(search).map(|(i, _)| i));
+    let folded = fold.then(|| {
+        hay.char_indices().map(|(i, _)| i).filter(move |&i| {
+            hay.as_bytes()
+                .get(i..i + search.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(search.as_bytes()))
+        })
+    });
+    exact
+        .into_iter()
+        .flatten()
+        .chain(folded.into_iter().flatten())
 }
 
 /// Match names in the prefix, allowing their arguments to continue beyond it.
@@ -1547,9 +1759,10 @@ fn find_all_in_prefix<'a>(
     let powershell_variable = lang == Lang::Powershell && whole && needle.starts_with('$');
     let powershell_cmdlet =
         lang == Lang::Powershell && ends_ident && !needle.starts_with('$') && needle.contains('-');
-    hay[..prefix_len]
-        .match_indices(search)
-        .filter_map(move |(i, _)| {
+    Some(&hay[..prefix_len])
+        .into_iter()
+        .flat_map(move |prefix| occurrences(lang, prefix, search))
+        .filter(move |&i| {
             if lang == Lang::Java && needle == "GregorianCalendar()" {
                 let prefix = hay[..i].strip_suffix("java.util.").unwrap_or(&hay[..i]);
                 if !prefix
@@ -1557,7 +1770,26 @@ fn find_all_in_prefix<'a>(
                     .strip_suffix("new")
                     .is_some_and(|s| !s.ends_with(is_ident))
                 {
-                    return None;
+                    return false;
+                }
+            }
+            if lang == Lang::Php
+                && call_open
+                && needle.starts_with(|c: char| c.is_ascii_lowercase())
+            {
+                let head = hay[..i]
+                    .trim_end_matches(|c: char| is_ident(c) || c == '\\')
+                    .trim_end();
+                let word = &head[head.trim_end_matches(is_ident).len()..];
+                if word.eq_ignore_ascii_case("new") {
+                    return false;
+                }
+            }
+            // `f(global : 1)` names an argument, and only looks like the keyword `global`.
+            if lang == Lang::Php && needle.ends_with(' ') {
+                let after = hay[i + search.len()..].trim_start();
+                if after.starts_with(':') && !after.starts_with("::") {
+                    return false;
                 }
             }
             let before = hay[..i].chars().next_back();
@@ -1633,6 +1865,9 @@ fn find_all_in_prefix<'a>(
                 || (before == Some(':') && !hay[..i].ends_with("::") && !rest.starts_with('('))
                 || matches!(before, Some('@' | '$'))
                 || after_def(&hay[..i]));
+            let php_name = lang == Lang::Php
+                && PHP_PRINT_WORDS.contains(&needle)
+                && !php_print_word(&hay[..i], rest);
             // Recording swaps Ruby's $stdout for a capture stream. Only writes
             // to that stream are observed. Rebinding or returning it still reads state.
             let captured_write = lang == Lang::Ruby
@@ -1653,15 +1888,15 @@ fn find_all_in_prefix<'a>(
                                 })
                         })
                 });
-            ((!continues || needle.starts_with('$'))
+            (!continues || needle.starts_with('$'))
                 && !captured_write
+                && !php_name
                 && call_ok
                 && !php_callable
                 && !longer
                 && !fixed
                 && !not_call
-                && !is_inside_braced_var)
-                .then_some(i)
+                && !is_inside_braced_var
         })
 }
 
@@ -1677,6 +1912,40 @@ fn after_def(before: &str) -> bool {
         })
 }
 
+/// PHP's `echo` and `print` are language constructs, not functions: `echo($x)`, `echo"x"`,
+/// `echo$x` and an `echo` whose value is on the next line all print. The needle is the bare word
+/// and `find_all` checks that it is the construct.
+const PHP_PRINT_WORDS: &[&str] = &["echo", "print"];
+
+/// Whether the PHP word between `before` and `rest` prints, rather than being part of a longer
+/// name (`echoes`, the namespaced `echo\strlen`), a named argument (`f(print: true)`), or the name of a method or constant
+/// (`function print($x)`, `const PRINT = 1`).
+fn php_print_word(before: &str, rest: &str) -> bool {
+    let namespaced = rest
+        .strip_prefix('\\')
+        .is_some_and(|r| r.starts_with(|c| is_ident(c) && c != '$'));
+    // PHP takes any character past ASCII as part of a name, and `\echo` is a constant.
+    if namespaced
+        || before.ends_with(|c: char| c == '\\' || !c.is_ascii())
+        || rest.starts_with(|c: char| (is_ident(c) && c != '$') || !c.is_ascii())
+        || rest.trim_start().starts_with([':', '='])
+    {
+        return false;
+    }
+    let head = before.trim_end().trim_end_matches('&').trim_end();
+    let owner = head.trim_end_matches(is_ident);
+    let keyword = &head[owner.len()..];
+    // `C::FUNCTION & print($x)` reads a constant with that name, it declares nothing. So does
+    // `\FUNCTION & print($x)`, and `$a->function & print($x)` reads a property.
+    head.len() == before.len()
+        || ["::", "->", "\\"]
+            .iter()
+            .any(|m| owner.trim_end().ends_with(m))
+        || !["function", "const"]
+            .iter()
+            .any(|k| keyword.eq_ignore_ascii_case(k))
+}
+
 /// Ruby calls that are often written without parentheses (`rand 1..6`, `rand < 0.5`), so the
 /// needle is the bare name and `find_all` checks that the name ends there.
 const RUBY_BARE_CALLS: &[&str] = &["rand"];
@@ -1690,6 +1959,10 @@ const RUBY_BARE_CALLS: &[&str] = &["rand"];
 fn after_member_operator(lang: Lang, before: &str) -> bool {
     let before = before.trim_end();
     if lang == Lang::Python && before.ends_with('.') && !before.ends_with("...") {
+        return true;
+    }
+    // PHP writes its arrow functions with `=>`, so there `->` is always a member.
+    if lang == Lang::Php && before.ends_with("->") {
         return true;
     }
     if let Some(head) = before.strip_suffix("->") {
@@ -2120,6 +2393,24 @@ fn mutation(
         (Lang::Kotlin, "Arrays.parallelSetAll("),
         (Lang::Kotlin, "Arrays.parallelPrefix("),
         (Lang::Kotlin, "Collections.rotate("),
+        (Lang::Python, "heapq.heappush("),
+        (Lang::Python, "heapq.heappop("),
+        (Lang::Python, "heapq.heappushpop("),
+        (Lang::Python, "heapq.heapreplace("),
+        (Lang::Python, "heapq.heapify("),
+        (Lang::Python, "bisect.insort("),
+        (Lang::Python, "bisect.insort_left("),
+        (Lang::Python, "bisect.insort_right("),
+        (Lang::Python, "random.shuffle("),
+        // `from heapq import heappush`, as these are often imported.
+        (Lang::Python, "heappush("),
+        (Lang::Python, "heappop("),
+        (Lang::Python, "heappushpop("),
+        (Lang::Python, "heapreplace("),
+        (Lang::Python, "heapify("),
+        (Lang::Python, "insort("),
+        (Lang::Python, "insort_left("),
+        (Lang::Python, "insort_right("),
         (Lang::Php, "array_push("),
         (Lang::Php, "array_pop("),
         (Lang::Php, "array_shift("),
@@ -2145,6 +2436,10 @@ fn mutation(
     for (_, f) in calls.iter().filter(|(l, _)| *l == lang) {
         let name = call_name(f);
         for at in find_all(lang, code, f) {
+            // A project's own `def heapify(xs)` declares the name.
+            if lang == Lang::Python && after_def(&code[..at]) {
+                continue;
+            }
             // The match starts at the name; step over it and any spaces or tabs before the
             // parenthesis (`sort ($xs)`), then read the first argument (#1499).
             let Some(args) = call_args(&code[at + name.len()..]) else {
@@ -2159,8 +2454,26 @@ fn mutation(
                 };
                 name
             } else {
-                let arg = args.trim_start().trim_start_matches('&');
-                &arg[..arg.len() - arg.trim_start_matches(is_ident).len()]
+                let mut arg = args.trim_start().trim_start_matches('&');
+                // `heapify((xs))` still passes the list itself.
+                let mut groups = 0;
+                while let Some(inner) = arg.strip_prefix('(').filter(|_| lang == Lang::Python) {
+                    groups += 1;
+                    arg = inner.trim_start();
+                }
+                let name = &arg[..arg.len() - arg.trim_start_matches(is_ident).len()];
+                // A Python slice is a copy and a call returns something else: only the
+                // parameter itself changes (`heapify(xs)`, not `heapify(xs[:])`).
+                if lang == Lang::Python {
+                    let mut tail = arg[name.len()..].trim_start();
+                    for _ in 0..groups {
+                        tail = tail.strip_prefix(')').unwrap_or("").trim_start();
+                    }
+                    if !tail.starts_with([',', ')']) {
+                        continue;
+                    }
+                }
+                name
             };
             if let Some(p) = params.iter().find(|p| {
                 !p.is_empty()
@@ -2238,17 +2551,24 @@ fn stdout_printers(lang: Lang) -> &'static [&'static str] {
         // `Console.SetOut` redirects `Console.Out` and `Console.Write*`, while a stream from
         // `Console.OpenStandardOutput` writes directly to the original stdout handle.
         Lang::Csharp => &["Console.Write", "Console.Out."],
-        // `error_log` goes to the log. `print_r($x, true)` returns its text and prints nothing,
-        // which only makes the function "print" for a port that need not. `fwrite(STDOUT, ...)`
-        // writes to the stream, which `ob_start` does not see: see `php_stream_write`.
+        // `error_log` goes to the log. `print_r($x, true)` returns its text and prints nothing:
+        // see `returns_text`. `fwrite(STDOUT, ...)` writes to the stream, which `ob_start` does
+        // not see: see `php_stream_write`.
         Lang::Php => &[
-            "echo ",
-            "print ",
-            "print(",
+            "echo",
+            "print",
             "printf(",
             "vprintf(",
+            "?>",
+            "<?=",
             "var_dump(",
             "print_r(",
+            "var_export(",
+            "readfile(",
+            "fpassthru(",
+            "passthru(",
+            "debug_print_backtrace(",
+            "phpinfo(",
         ],
         _ => &[],
     }
@@ -2359,10 +2679,12 @@ fn observed_in(
         })
         .map(|p| (*p).to_string())
         .collect();
-    let prints = stdout_printers(lang)
-        .iter()
-        .any(|p| find_all(lang, &code, p).any(|at| !writes_elsewhere(lang, call_text(&code, at))))
-        || jvm_print_references(lang, &code).any(|p| p == "System.out");
+    let prints = stdout_printers(lang).iter().any(|p| {
+        find_all(lang, &code, p).any(|at| {
+            let call = call_text(&code, at);
+            !writes_elsewhere(lang, call) && !returns_text(lang, call)
+        })
+    }) || jvm_print_references(lang, &code).any(|p| p == "System.out");
     Observed { mutates, prints }
 }
 
@@ -2371,6 +2693,52 @@ fn writes_elsewhere(lang: Lang, call: &str) -> bool {
     lang == Lang::Python
         && call.strip_prefix("print").and_then(call_args).is_some()
         && call.contains("file=")
+}
+
+/// A PHP `print_r($x, true)` or `var_export($x, true)` returns its text and prints nothing.
+fn returns_text(lang: Lang, call: &str) -> bool {
+    lang == Lang::Php
+        && ["print_r", "var_export"].iter().any(|name| {
+            call.get(..name.len())
+                .filter(|called| called.eq_ignore_ascii_case(name))
+                .and_then(|_| call_args(&call[name.len()..]))
+                .and_then(|args| args.strip_suffix(')'))
+                .is_some_and(php_returns_text)
+        })
+}
+
+/// Whether the second argument of `print_r` or `var_export`, or the one named `return:` wherever
+/// it is written, is the literal `true`. Any other expression may be false at run time, so the
+/// call still prints.
+fn php_returns_text(args: &str) -> bool {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut written = Vec::new();
+    for (i, c) in args.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                written.push(args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    written.push(args[start..].trim());
+    written
+        .iter()
+        .find_map(|arg| {
+            let value = arg.strip_prefix("return")?.trim_start().strip_prefix(':')?;
+            Some(value.trim_start())
+        })
+        .or_else(|| written.get(1).copied())
+        .is_some_and(|mut value| {
+            while let Some(inner) = value.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
+                value = inner.trim();
+            }
+            value.eq_ignore_ascii_case("true")
+        })
 }
 
 /// Why an export with these parameters and this body cannot be checked by its return value:
@@ -3021,7 +3389,8 @@ fn unobserved_print(lang: Lang, hay: &str, observed: bool) -> Option<&'static st
         .iter()
         .copied()
         .find(|p| {
-            let mut calls = find_all(lang, hay, p);
+            let mut calls =
+                find_all(lang, hay, p).filter(|&at| !returns_text(lang, call_text(hay, at)));
             if observed && stdout_printers(lang).contains(p) {
                 calls.any(|at| writes_elsewhere(lang, call_text(hay, at)))
             } else {
@@ -3049,7 +3418,7 @@ fn php_stream_write(lang: Lang, hay: &str) -> Option<&'static str> {
     ["fwrite", "fputs", "fprintf"].into_iter().find(|name| {
         find_all(lang, hay, &format!("{name}(")).any(|at| {
             let args = call_text(hay, at)
-                .strip_prefix(name)
+                .get(name.len()..)
                 .and_then(call_args)
                 .unwrap_or("")
                 .trim_start();
@@ -3624,6 +3993,56 @@ mod tests {
     }
 
     #[test]
+    fn python_library_calls_that_change_a_list_are_seen() {
+        for call in [
+            "heapq.heappush(xs, x)",
+            "return heapq.heappop(xs)",
+            "return heapq.heappushpop(xs, x)",
+            "return heapq.heapreplace(xs, x)",
+            "heapq.heapify(xs)",
+            "heapq.heapify( xs )",
+            "heapq.heapify((xs))",
+            "heapq.heappush(( (xs) ), x)",
+            "bisect.insort(xs, x)",
+            "bisect.insort_left(xs, x)",
+            "bisect.insort_right(\n        xs, x)",
+            "random.shuffle(xs)",
+            "heappush(xs, x)",
+            "insort(xs, x, key=len)",
+        ] {
+            let code = format!("def f(xs, x):\n    {call}");
+            assert_eq!(
+                observed(Lang::Python, &["xs", "x"], &code).mutates,
+                ["xs"],
+                "{code}"
+            );
+        }
+        let own = "def heapify(xs):\n    return sorted(xs)";
+        assert!(observed(Lang::Python, &["xs"], own).mutates.is_empty());
+        for call in [
+            "return bisect.bisect_left(xs, x)",
+            "return heapq.nsmallest(2, xs)",
+            "return heapq.merge(xs, x)",
+            "heapq.heapify(xs[:])",
+            "heapq.heapify((xs[:]))",
+            "heapq.heapify((xs, x))",
+            "random.shuffle(xs.copy())",
+            "heapq.heappush(heap, xs)",
+            "self.heappush(xs, x)",
+            "my_heappush(xs, x)",
+            "'heapq.heapify(xs)'",
+        ] {
+            let code = format!("def f(xs, x):\n    {call}");
+            assert!(
+                observed(Lang::Python, &["xs", "x"], &code)
+                    .mutates
+                    .is_empty(),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
     fn void_returns_are_nothing() {
         for r in ["void", "undefined", "Promise<void>", " null "] {
             assert!(returns_nothing(r), "{r}");
@@ -3826,6 +4245,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn php_echo_and_print_need_no_space_after_them() {
+        // `echo` and `print` are language constructs: no space or parenthesis has to follow.
+        for code in [
+            "function f($a) { echo $a; }",
+            "function f($a) { echo($a); }",
+            "function f($a) { echo ($a); }",
+            "function f($a) { echo\"$a\"; }",
+            "function f($a) { echo'x'; }",
+            "function f($a) { echo$a; }",
+            "function f($a) { echo\n    $a; }",
+            "function f($a) { echo \\strlen($a); }",
+            "function f($a) { print($a); }",
+            "function f($a) { print\"$a\"; }",
+            "function f($a) { $a and print$a; }",
+            "function f($a) { return C::FUNCTION & print($a); }",
+            "function f($a) { return \\FUNCTION & print($a); }",
+            "function f($a) { return $a->function & print($a); }",
+            "function f($a) { return $a?->const & print($a); }",
+        ] {
+            assert!(observed(Lang::Php, &[], code).prints, "{code}");
+            assert!(reason(Lang::Php, &[], code).is_some(), "{code}");
+        }
+        for code in [
+            "function f($a) { return $echo . $a; }",
+            "function f($a) { return echoes($a) . print_text($a); }",
+            "function f($a) { return $a->print($a) . $a->echo; }",
+            "function f($a) { return $a ->print($a) . $a ?->echo($a); }",
+            "function f($a) { return Doc::print($a) . Doc::echo($a); }",
+            "function f($a) { return render($a, print: true); }",
+            "function f($a) { return 'echo ' . \"print $a\"; }",
+            "public static function print($a) { return $a; }",
+            "public static function &echo($a) { return $a; }",
+            "public static FUNCTION echo($a) { return $a; }",
+            "function f($a) { return echo\\strlen($a); }",
+            "function f($a) { return \\echo + N\\print + $a; }",
+            "function f($a) { return echo\u{301}($a) . $\u{301}echo; }",
+            "function f($a) { return new class { const PRINT = 1; const echo = 2; }; }",
+        ] {
+            assert!(!observed(Lang::Php, &[], code).prints, "{code}");
+            assert!(reason(Lang::Php, &[], code).is_none(), "{code}");
+        }
+    }
+
     /// A Swift command line tool writes through FileHandle, which the recording does not
     /// capture: such a function prints, so a port that writes nothing must not pass on its
     /// return value alone.
@@ -3875,6 +4338,41 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn php_text_outside_the_tags_is_output() {
+        // The text outside `<?php ... ?>` is output, and so is the value of `<?= ... ?>`.
+        for code in [
+            "function f($a) { ?><b>it's</b><?php return 2; }",
+            "function f($a) { ?><?= $a ?><?php }",
+            "function f($a) { ?> <?php }",
+            "function f($a) { ?>\n\n<?php }",
+            "function f($a) { ?>\r\r<?php }",
+            "function f($a) { ?><?phpExample<?php }",
+            "function f($a) { // now HTML ?><b><?php }",
+            "function f($a) { # now HTML ?><b><?PHP }",
+            "function f($a) { ?>/*<?php echo $a; }",
+        ] {
+            assert!(observed(Lang::Php, &[], code).prints, "{code}");
+            assert!(reason(Lang::Php, &[], code).is_some(), "{code}");
+        }
+        for code in [
+            "function f($a) { ?><?php return 2; }",
+            "function f($a) { ?>\n<?php return 2; }",
+            "function f($a) { ?>\r\n<?php return 2; }",
+            "function f($a) { ?>\r<?php return 2; }",
+            "function f($a) { // a comment\rreturn '?>'; }",
+            "function f($a) { return '?>' . \"<?=\"; /* ?>x<?php */ }",
+            "function f(?A $a) { return $a?->b > 1 ? $a : null; }",
+        ] {
+            assert!(!observed(Lang::Php, &[], code).prints, "{code}");
+            assert!(reason(Lang::Php, &[], code).is_none(), "{code}");
+        }
+        // HTML is not code: its words are not calls or state.
+        let html = "function f($a) { ?><p>global getenv() warming</p><?php }";
+        let effects = function_reason(Lang::Php, &["a"], html);
+        assert_eq!(effects, None);
     }
 
     #[test]
@@ -5488,6 +5986,69 @@ function f(): string {
     }
 
     #[test]
+    fn php_names_are_the_same_in_any_case() {
+        for code in [
+            "function f($a) { ECHO $a; }",
+            "function f($a) { Print($a); }",
+            "function f($a) { PrintF('%s', $a); }",
+            "function f($a) { \\VAR_DUMP($a); }",
+        ] {
+            assert!(observed(Lang::Php, &[], code).prints, "{code}");
+        }
+        for (params, code, why) in [
+            (
+                vec!["a"],
+                "function f($a) { FWrite(STDOUT, $a); }",
+                "prints",
+            ),
+            (
+                vec!["a"],
+                "function f($a) { return GetEnv($a); }",
+                "environment",
+            ),
+            (
+                vec!["a"],
+                "function f($a) { GLOBAL $n; return $n; }",
+                "state outside",
+            ),
+            (
+                vec!["a"],
+                "function f($a) { Static $n = 0; return ++$n; }",
+                "state outside",
+            ),
+            (vec![], "function f() { return Time(); }", "clock"),
+            (vec![], "function f() { return MT_RAND(1, 6); }", "clock"),
+            (vec![], "function f() { return new datetime(); }", "clock"),
+        ] {
+            let found = reason(Lang::Php, &params, code);
+            assert!(
+                found.as_deref().is_some_and(|r| r.contains(why)),
+                "{code}: {found:?}"
+            );
+        }
+        // Variables and constants keep their case, and a longer or a member name is another one.
+        for code in [
+            "function f($a) { $_env = $a; return $_env; }",
+            "function f($a) { $globals = $a; return $globals; }",
+            "function f($a) { fwrite(stdout, $a); return 1; }",
+            "function f($a) { return MyTime($a) . GetEnvName($a); }",
+            "function f($a) { return $a->Time() . Clock::Time(); }",
+            "function f($a) { return new Sort($a); }",
+            "function f($a) { return identity(GLOBAL : $a) . identity(global : $a); }",
+        ] {
+            assert_eq!(reason(Lang::Php, &["a"], code), None, "{code}");
+        }
+        assert_eq!(
+            reason(
+                Lang::Php,
+                &[],
+                "function f() { return new \\Acme\\Time(1); }"
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn every_php_process_identity_call_reads_the_machine() {
         // The one case this guards: `posix_getegid` was missing while its five siblings were
         // listed, so a PHP function that read the effective group id came back ready. Named here
@@ -5580,6 +6141,47 @@ function f(): string {
             reason(Lang::Php, &[], invoked).is_some(),
             "immediately invoked callable"
         );
+    }
+
+    #[test]
+    fn ruby_tempfile_makes_a_new_name_on_every_call() {
+        // `Tempfile.new`, `.open` and `.create` pick a fresh random path (and make the file), so
+        // one recorded case is one name, as with PHP's `tempnam` and Go's `os.CreateTemp`.
+        for call in [
+            "Tempfile.new('job')",
+            "Tempfile.new(['job', '.txt'])",
+            "Tempfile.open('job')",
+            "Tempfile.create('job')",
+            "::Tempfile.new('job')",
+        ] {
+            let code = format!("require 'tempfile'\ndef f\n  {call}\nend\n");
+            let why = reason(Lang::Ruby, &[], &code);
+            assert!(
+                why.as_deref()
+                    .is_some_and(|why| why.contains("clock or randomness")),
+                "{call}: {why:?}"
+            );
+        }
+        let code = "require 'tempfile'\ndef f\n  Tempfile.new('job')\nend\n";
+        let facts = crate::lang::scan(Lang::Ruby, "x.rb", code);
+        assert!(
+            facts
+                .risks
+                .contains_key(&crate::risks::Risk::ClockAndRandom),
+            "{:?}",
+            facts.risks
+        );
+        // A longer name and a method are other classes or functions.
+        for call in [
+            "MyTempfile.new('job')",
+            "job.Tempfile.new('job')",
+            "job. Tempfile.new('job')",
+            "TempfileFactory.new('job')",
+            "Tempfile.name",
+        ] {
+            let code = format!("require 'tempfile'\ndef f\n  {call}\nend\n");
+            assert_eq!(reason(Lang::Ruby, &[], &code), None, "{call}");
+        }
     }
 
     /// The supplementary group ids are the process's identity as much as its uid and gid: Go's
@@ -6630,6 +7232,46 @@ function f(): string {
     }
 
     #[test]
+    fn ruby_literal_text_is_not_code() {
+        for code in [
+            "def self.f(a)\n  a.split(/@/).last\nend",
+            "def self.f(a)\n  a =~ %r{puts @x} ? 1 : 2\nend",
+            "def self.f(a)\n  %w[puts @x ENV[HOME]].include?(a)\nend",
+            "def self.f(a)\n  %i[@x @@y].include?(a)\nend",
+            "def self.f(a)\n  %q(puts @x) + %Q{print @y} + %(warn $z)\nend",
+            "def self.f(a)\n  <<~SQL + a\n    it's puts @x, ENV['HOME'] and $y\n  SQL\nend",
+            "def self.f(a)\n  <<-'SQL' + a\n    puts #{@x}\n    SQL\nend",
+            "def self.f(a)\n  a == ?@ ? 1 : 2\nend",
+            "def self.f(a)\n  %q$hello$ + a\nend",
+            "def self.f(a)\n  a == :$counter\nend",
+        ] {
+            assert_eq!(reason(Lang::Ruby, &["a"], code), None, "{code}");
+            assert!(!observed(Lang::Ruby, &["a"], code).prints, "{code}");
+            assert_eq!(blank(Lang::Ruby, code).len(), code.len(), "{code}");
+        }
+        assert_eq!(blank(Lang::Ruby, "x = \"a\r\nb\""), "x = \" \r\n \"");
+        // Code in an interpolation runs, in every literal that has one.
+        for code in [
+            "def self.f(a)\n  /#{@x}/.match?(a)\nend",
+            "def self.f(a)\n  %W[a #{@x}].include?(a)\nend",
+            "def self.f(a)\n  <<~SQL + a\n    #{@x}\n  SQL\nend",
+        ] {
+            assert!(reason(Lang::Ruby, &["a"], code).is_some(), "{code}");
+        }
+        // A quote or a `#` in one of them does not hide the code after it.
+        for code in [
+            "def self.f(a)\n  a.gsub(/\"/, '') + @x\nend",
+            "def self.f(a)\n  a.delete(%q(')) + @x\nend",
+            "def self.f(a)\n  a.gsub(/ # /, '') + @x\nend",
+            "def self.f(a)\n  a.count(?\") + @x\nend",
+            "def self.f(a)\n  a + $counter\nend",
+            "def self.f(a)\n  a + $$\nend",
+        ] {
+            assert!(reason(Lang::Ruby, &["a"], code).is_some(), "{code}");
+        }
+    }
+
+    #[test]
     fn value_returns() {
         assert!(has_value_return(Lang::Ts, "function f(){ return 1 }"));
         assert!(!has_value_return(
@@ -6765,6 +7407,45 @@ function f(): string {
     }
 
     #[test]
+    fn php_heredoc_text_is_not_code() {
+        // The words of the text are not effects, whatever the label is quoted with.
+        for code in [
+            "function f($a) {\n  return <<<SQL\n  global scope, getenv() and echo $a\n  SQL;\n}",
+            "function f($a) {\n  return <<<\"SQL\"\n  static $a \\{$a} SQLITE\n  SQL . $a;\n}",
+            "function f($a) {\n  return <<<'SQL'\nglobal {$a->getenv()} {$GLOBALS['a']}\nSQL;\n}",
+            "function f($a) {\r\n  return <<<SQL\r\n  global scope\r\n  SQL;\r\n}",
+            "function f($a) {\n  return <<<Ş😀\n  global scope\n  Ş😀;\n}",
+            "function f($a) {\n  return <<<\u{a0}SQL\n  global scope\n  \u{a0}SQL;\n}",
+            "function f($a) {\n  return <<<SQL\u{a0}\n  global scope\n  SQL\u{a0};\n}",
+            // A label in a string inside an interpolation does not close the text.
+            "function f($a) {\n  return <<<SQL\n{$a[\"\nSQL\n\"]}\nglobal scope\nSQL;\n}",
+            // The label is not code either.
+            "function f($a) {\n  return <<<global\n  text\n  global . $a;\n}",
+        ] {
+            assert_eq!(reason(Lang::Php, &["a"], code), None, "{code}");
+            assert!(!observed(Lang::Php, &[], code).prints, "{code}");
+            assert_eq!(blank(Lang::Php, code).len(), code.len(), "{code}");
+        }
+        // Code in an interpolation runs.
+        let code = "function f($a) {\n  return <<<SQL\n  it's {$GLOBALS['a']} here\n  SQL;\n}";
+        assert!(reason(Lang::Php, &["a"], code).is_some());
+        // A quote in a comment there opens no string.
+        let code = "function f($a) {\n  return <<<SQL\n{$a[ # \"\ngetenv('HOME')]}\nSQL;\n}";
+        assert!(reason(Lang::Php, &["a"], code).is_some());
+        // Nothing in the text opens a comment or a string that would hide the code after it.
+        for text in ["Accept: */*", "/* open", "a \"quote", "{ $a", "SQL_MODE"] {
+            for label in ["SQL", "'SQL'"] {
+                let code =
+                    format!("function f($a) {{\n  $t = <<<{label}\n  {text}\n  SQL; echo $t;\n}}");
+                assert!(observed(Lang::Php, &[], &code).prints, "{code}");
+            }
+        }
+        // A shift is not a heredoc.
+        let code = "function f($a) { $b = $a << 2; echo $b; }";
+        assert!(observed(Lang::Php, &[], code).prints);
+    }
+
+    #[test]
     fn ruby_begin_end_block_comments_are_blanked_preserving_line_numbers() {
         let src = "\
 def self.pure(x)
@@ -6812,6 +7493,40 @@ end
             "{:?}",
             facts.risks
         );
+    }
+
+    #[test]
+    fn php_dumps_print_unless_they_return_their_text() {
+        for code in [
+            "function f($a) { var_export($a); return 2; }",
+            "function f($a) { var_export([$a, true]); return 2; }",
+            "function f($a) { var_export($a, false); return 2; }",
+            "function f($a) { var_export(return: false, value: $a); return 2; }",
+            "function f($a, $r) { return print_r($a, $r); }",
+            "function f($a) { print_r($a, !true); return 2; }",
+            "function f($a) { $s = print_r($a, true); print_r($s); return 2; }",
+            "function f($a) { return readfile($a); }",
+            "function f($a) { return fpassthru($a); }",
+            "function f($a) { passthru($a); return 2; }",
+            "function f($a) { debug_print_backtrace(); return 2; }",
+            "function f($a) { phpinfo(); return 2; }",
+        ] {
+            assert!(observed(Lang::Php, &[], code).prints, "{code}");
+            assert!(reason(Lang::Php, &[], code).is_some(), "{code}");
+        }
+        // With `true` as the second argument the text is returned, not printed.
+        for code in [
+            "function f($a) { return print_r($a, true); }",
+            "function f($a) { return var_export([$a, 1], TRUE); }",
+            "function f($a) { return var_export($a, ((true))); }",
+            "function f($a) { return var_export($a, return: true); }",
+            "function f($a) { return var_export(return: true, value: $a); }",
+            "function f($a) { return print_r (\n    $a,\n    true,\n  ); }",
+        ] {
+            assert!(!observed(Lang::Php, &[], code).prints, "{code}");
+            assert!(reason(Lang::Php, &[], code).is_none(), "{code}");
+            assert!(function_reason(Lang::Php, &[], code).is_none(), "{code}");
+        }
     }
 
     #[test]
@@ -7634,6 +8349,30 @@ end
             reason_with_imports(Lang::Python, &[], "def env2(): return E.get(\"HOME\")", ""),
             None
         );
+    }
+
+    #[test]
+    fn php_request_superglobals_are_state_outside_the_arguments() {
+        for name in ["GET", "POST", "COOKIE", "FILES", "REQUEST", "SESSION"] {
+            for code in [
+                format!("function f($a) {{ return $_{name}[$a] ?? null; }}"),
+                format!("function f($a) {{ return \"{{$_{name}['x']}}$a\"; }}"),
+                format!("function f($a) {{ return count($_{name}); }}"),
+            ] {
+                let why = reason(Lang::Php, &["a"], &code);
+                assert!(
+                    why.as_deref().is_some_and(|w| w.contains("state outside")),
+                    "{code}: {why:?}"
+                );
+            }
+            for code in [
+                format!("function f($a) {{ $_{name}S = $a; return $_{name}S; }}"),
+                format!("function f($a) {{ return '$_{name}' . $a; }}"),
+                format!("function f($a) {{ return $a; /* $_{name} */ }}"),
+            ] {
+                assert_eq!(reason(Lang::Php, &["a"], &code), None, "{code}");
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use crate::walk::Canonical;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::analyze::{self, Bridge, Status};
@@ -1231,6 +1231,7 @@ impl Manifest {
         validate_crate_name(&manifest.crate_name)
             .map(|_| ())
             .with_context(|| format!("parsing {}", path.display()))?;
+        validate_names(&manifest).with_context(|| format!("parsing {}", path.display()))?;
         if manifest.root.is_relative() {
             let resolved = crate_dir.join(&manifest.root);
             let resolved = resolved.canonical().unwrap_or(resolved);
@@ -2853,6 +2854,77 @@ pub(crate) const OLD_DYNAMIC_LOOKUP_BUILD_RS: &str = r#"fn main() {
 }
 "#;
 
+pub(crate) fn plain_name(name: &str) -> bool {
+    let bare = name
+        .strip_prefix('`')
+        .and_then(|n| n.strip_suffix('`'))
+        .or_else(|| name.strip_prefix('@'))
+        .unwrap_or(name);
+    !bare.is_empty()
+        && bare.chars().all(|c| {
+            if c.is_ascii() {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-' | '?' | '!' | '.' | ':')
+            } else {
+                !c.is_control() && !c.is_whitespace()
+            }
+        })
+}
+
+fn plain_path(path: &str, language: crate::lang::Lang) -> bool {
+    use crate::lang::Lang;
+    let unicode_escape =
+        !cfg!(windows) && matches!(language, Lang::Java | Lang::Kotlin) && path.contains("\\u");
+    !unicode_escape
+        && !path.contains("*/")
+        && !path.contains("\"\"\"")
+        && !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn validate_names(m: &Manifest) -> Result<()> {
+    let name = |what: &str, name: &str| -> Result<()> {
+        ensure!(
+            plain_name(name),
+            "invalid {what} name {name:?}: a name written into generated code may hold only \
+             letters, digits, `_`, `$`, `-`, `?`, `!`, `.` and `:`"
+        );
+        Ok(())
+    };
+    let path = |what: &str, path: &str| -> Result<()> {
+        ensure!(
+            plain_path(path, m.language),
+            "invalid {what} path {path:?}: it is written into comments of the generated code, so \
+             it cannot hold a line break, another control character, `*/` or `\"\"\"`"
+        );
+        Ok(())
+    };
+    path("unit", &m.unit)?;
+    for f in m
+        .exports
+        .iter()
+        .chain(m.classes.iter().flat_map(|c| &c.methods))
+    {
+        name("export", &f.name)?;
+        path("source", &f.file)?;
+        for p in &f.params {
+            name("parameter", &p.name)?;
+        }
+    }
+    for b in &m.batches {
+        name("batch function", &b.function)?;
+        name("batch parameter", &b.param)?;
+    }
+    for c in &m.classes {
+        name("class", &c.name)?;
+        path("source", &c.file)?;
+        for p in &c.constructor {
+            name("parameter", &p.name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Rejects Cargo package names that would produce invalid `Cargo.toml` / Rust library names or
 /// write outside `<root>/blood/` via path separators.
 fn validate_crate_name(name: &str) -> Result<&str> {
@@ -3465,6 +3537,7 @@ fn bridge_selected(
         end_state: None,
         domain: Default::default(),
     };
+    validate_names(&manifest)?;
     // A crate inside its repository names the root relatively, so the committed manifest is
     // the same in every clone and holds no path of this machine.
     let mut on_disk = manifest.clone();

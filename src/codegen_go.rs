@@ -1730,14 +1730,23 @@ fn wire_rs_fn(
             format!("        let out = &{call};\n        {w}\n")
         }
     };
+    // A wrapper with no parameters decodes nothing: no reader. Building the input slice from
+    // the ABI's pointer and length relies on the caller's pointer contract; it does not validate it.
+    let no_params = params.is_empty();
+    let input_name = if no_params { "_input" } else { "input" };
+    let reader = if no_params {
+        String::new()
+    } else {
+        "        let r = &mut wire::Reader::new(input);\n".to_string()
+    };
     Some(format!(
         "\n{statics}\n/// `{proto}`: binary wire.\n///\n/// # Safety\n///\n/// Called by the generated Go wrapper with valid pointers.\n\
          // SAFETY: exported unmangled under a name only blood-anything defines.\n#[unsafe(no_mangle)]\n\
          // SAFETY: callers uphold the contract under `# Safety`.\n\
          pub unsafe extern \"C\" fn blood_anything_w_{name}(in_ptr: *const u8, in_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize, held: *mut *mut std::ffi::c_void, err: *mut *mut c_char) -> i32 {{\n    \
-         let input: &[u8] = if in_len == 0 {{\n        &[]\n    }} else {{\n        \
+         let {input_name}: &[u8] = if in_len == 0 {{\n        &[]\n    }} else {{\n        \
          // SAFETY: Go passes its buffer and length.\n        unsafe {{ std::slice::from_raw_parts(in_ptr, in_len) }}\n    }};\n    \
-         let result = run(|| {{\n        let r = &mut wire::Reader::new(input);\n{reads}        let w = &mut wire::Writer::default();\n{write}        \
+         let result = run(|| {{\n{reader}{reads}        let w = &mut wire::Writer::default();\n{write}        \
          Ok(std::mem::take(&mut w.0))\n    }});\n    \
          match result {{\n        \
          // SAFETY: Go passes a buffer of `out_cap` bytes and valid `out_len` and `held`.\n        Ok(bytes) => unsafe {{ give(bytes, out, out_cap, out_len, held) }},\n        \
@@ -1775,7 +1784,7 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
     );
     for f in &m.exports {
         let (results, fallible) = results(f);
-        let _ = writeln!(diff_types, "\tcase {:?}:", f.name);
+        let _ = writeln!(diff_types, "\tcase {}:", crate::codegen::quoted(&f.name));
         if results.len() == 1 {
             let ty = qualify(&results[0]);
             let _ = writeln!(
@@ -1811,7 +1820,7 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
                 "\t\tif value, ok := values[\"args_after\"]; ok {{\n\t\t\tdeclared := []reflect.Type{{{types}}}\n\t\t\tif bloodAnythingTypesHaveStringMap(declared...) {{ values[\"args_after\"] = bloodAnythingNormalizeMapNullList(value, declared...) }}\n\t\t}}"
             );
         }
-        let _ = writeln!(cases, "\tcase \"{}\":", f.name);
+        let _ = writeln!(cases, "\tcase {}:", crate::codegen::quoted(&f.name));
         let mut args = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             let t = qualify(p.native_type.as_deref().unwrap_or("any"));
@@ -1821,7 +1830,7 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
             );
             args.push(format!("a{i}"));
         }
-        let _ = writeln!(prepares, "\tcase \"{}\":", f.name);
+        let _ = writeln!(prepares, "\tcase {}:", crate::codegen::quoted(&f.name));
         for (i, p) in f.params.iter().enumerate() {
             let t = qualify(p.native_type.as_deref().unwrap_or("any"));
             let _ = writeln!(

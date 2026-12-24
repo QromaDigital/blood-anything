@@ -263,13 +263,13 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
         let array = format!("new object?[] {{ {} }}", args.join(", "));
         let call = if ret == "void" {
             format!(
-                "global::BloodAnything.{native}.CallVoid(\"{}\", {array})",
-                f.name
+                "global::BloodAnything.{native}.CallVoid({}, {array})",
+                crate::codegen::quoted(&f.name)
             )
         } else {
             format!(
-                "global::BloodAnything.{native}.Call<{ret}>(\"{}\", {array})",
-                f.name
+                "global::BloodAnything.{native}.Call<{ret}>({}, {array})",
+                crate::codegen::quoted(&f.name)
             )
         };
         let def = if !f.mutates.is_empty() || f.prints {
@@ -281,8 +281,8 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
             let after = local(f, "after");
             let error = local(f, "error");
             let mut body = format!(
-                "var {fx} = {n}.Effects(\"{name}\", {array});\n    var {after} = {fx}.GetProperty(\"after\");\n",
-                name = f.name
+                "var {fx} = {n}.Effects({name}, {array});\n    var {after} = {fx}.GetProperty(\"after\");\n",
+                name = crate::codegen::quoted(&f.name)
             );
             for (i, p) in crate::codegen::changed_params(f, api) {
                 let ty = p.native_type.as_deref().unwrap_or("object");

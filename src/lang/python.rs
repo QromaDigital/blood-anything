@@ -500,7 +500,8 @@ fn normalized_name(name: &str) -> String {
 
 // ---- scanning --------------------------------------------------------------------------------
 
-/// The names `from module import *` binds that `scan` reads the environment or the machine by.
+/// The names `from module import *` binds that `scan` reads the environment or the machine by, and
+/// those that mark a signature as an overload.
 const READ_BY_NAME: &[(&str, &str)] = &[
     ("os", "environ"),
     ("os", "getpid"),
@@ -560,6 +561,9 @@ const READ_BY_NAME: &[(&str, &str)] = &[
     ("sys", "argv"),
     ("sys", "orig_argv"),
     ("sys", "executable"),
+    ("typing", "overload"),
+    ("typing_extensions", "overload"),
+    ("typing_extensions", "deprecated"),
 ];
 
 /// Attributes that read the running process however they are used, not only when called: the
@@ -3105,7 +3109,7 @@ pub fn exports_in(
         }
         class_names.push(name);
     }
-    let overloads = overload_stubs(root, source, &primary_bindings(&aliases));
+    let overloads = overload_stubs(root, source);
     for item in named_children(root) {
         let (decorators, definition) = unwrap_decorated(item, source);
         match definition.kind() {
@@ -4716,32 +4720,111 @@ fn unwrap_decorated<'t>(node: Node<'t>, source: &str) -> (Vec<String>, Node<'t>)
     )
 }
 
+/// A decorator's dotted name, if it has one, and whether it is called (`@deprecated("...")`).
+type Decorator = (Option<String>, bool);
+
 /// The `@overload` signatures of functions the module implements further down. They only tell a
 /// type checker what the implementation accepts; the implementation is the one that runs.
-fn overload_stubs(root: Node, source: &str, aliases: &HashMap<String, String>) -> HashSet<usize> {
+fn overload_stubs(root: Node, source: &str) -> HashSet<usize> {
+    if !source.contains("overload") {
+        return HashSet::new();
+    }
+    // Each top-level function, with the names of its decorators and whether each is called.
+    let items: Vec<(Node, Node, Vec<Decorator>)> = named_children(root)
+        .into_iter()
+        .map(|item| {
+            let (_, definition) = unwrap_decorated(item, source);
+            let decorators = named_children(item)
+                .into_iter()
+                .filter(|n| n.kind() == "decorator")
+                .filter_map(|n| {
+                    named_children(n)
+                        .into_iter()
+                        .find(|c| c.kind() != "comment")
+                })
+                .map(unwrap_parens)
+                .map(|d| match d.child_by_field_name("function") {
+                    Some(callee) => (dotted_reference(callee, source), true),
+                    None => (dotted_reference(d, source), false),
+                })
+                .collect();
+            (item, definition, decorators)
+        })
+        .collect();
+    let roots: BTreeSet<&str> = items
+        .iter()
+        .flat_map(|(_, _, decorators)| decorators)
+        .filter_map(|(name, _)| name.as_deref()?.split('.').next())
+        .collect();
+    // What the decorators' names mean where they are written: a later import can bind them again.
+    let mut bindings = None;
+    let mut signatures = HashSet::new();
+    let mut overloaded = HashSet::new();
+    for (item, definition, decorators) in &items {
+        if definition.kind() == "function_definition" && !decorators.is_empty() {
+            let known = bindings.get_or_insert_with(|| {
+                let before = &source[..item.start_byte()];
+                parse(before)
+                    .map(|tree| module_bindings(tree.root_node(), before))
+                    .unwrap_or_default()
+            });
+            let is = |name: &Option<String>, paths: &[&str]| {
+                name.as_ref().is_some_and(|name| {
+                    let found = resolved_names(name, known);
+                    !found.is_empty() && found.iter().all(|n| paths.contains(&n.as_str()))
+                })
+            };
+            let (overloads, others): (Vec<_>, Vec<_>) =
+                decorators.iter().partition(|(name, called)| {
+                    !called && is(name, &["typing.overload", "typing_extensions.overload"])
+                });
+            if !overloads.is_empty() {
+                overloaded.insert(definition.id());
+                // Any other decorator may keep the function it is given, and call it later.
+                let deprecated = ["warnings.deprecated", "typing_extensions.deprecated"];
+                if others
+                    .iter()
+                    .all(|(name, called)| *called && is(name, &deprecated))
+                {
+                    signatures.insert(definition.id());
+                }
+            }
+        }
+        let rebinds = match (
+            definition.child_by_field_name("name"),
+            definition.child_by_field_name("body"),
+        ) {
+            // A definition binds its own name, and what a `:=` in a default or decorator names.
+            (Some(name), Some(body)) => {
+                roots.contains(text(name, source))
+                    || source[item.start_byte()..body.start_byte()].contains(":=")
+            }
+            // `from typing import *` binds names it does not write.
+            _ => {
+                let statement = text(*item, source);
+                (statement.contains("import") && statement.contains('*'))
+                    || roots.iter().any(|name| statement.contains(name))
+            }
+        };
+        if rebinds {
+            bindings = None;
+        }
+    }
     let mut implemented = HashSet::new();
-    let mut stubs = HashSet::new();
-    for item in named_children(root).into_iter().rev() {
-        let (decorators, definition) = unwrap_decorated(item, source);
+    for (_, definition, _) in items.iter().rev() {
         if definition.kind() != "function_definition" {
             continue;
         }
         let Some(name) = definition.child_by_field_name("name") else {
             continue;
         };
-        let overload = |d: &String| {
-            matches!(
-                resolve_alias(d, aliases).as_str(),
-                "typing.overload" | "typing_extensions.overload"
-            )
-        };
-        if !decorators.iter().any(overload) {
+        if !overloaded.contains(&definition.id()) {
             implemented.insert(text(name, source));
-        } else if implemented.contains(text(name, source)) {
-            stubs.insert(definition.id());
+        } else if !implemented.contains(text(name, source)) {
+            signatures.remove(&definition.id());
         }
     }
-    stubs
+    signatures
 }
 
 /// Unannotated parameters the body uses as numbers (`r - g`, `x * 0.5`, `max(r, g)`, `x < 1`)
@@ -4833,6 +4916,121 @@ fn yields_in_own_scope(body: Node) -> bool {
         stack.extend(children.into_iter().rev());
     }
     false
+}
+
+/// The operators that change the parameter `name` of `function` in place, from the type its
+/// annotation names: a list, dict or set, with or without `None`. A `Sequence` or `Iterable` may
+/// be a tuple, which `+=` replaces, and another union may hold one, so those have none.
+fn in_place_operators(name: &str, function: Node, source: &str) -> &'static [&'static str] {
+    let hint = function
+        .child_by_field_name("parameters")
+        .into_iter()
+        .flat_map(named_children)
+        .find(|p| {
+            p.child_by_field_name("name")
+                .or_else(|| named_children(*p).into_iter().next())
+                .is_some_and(|n| text(n, source) == name)
+        })
+        .and_then(|p| p.child_by_field_name("type"));
+    let Some(hint) = hint else {
+        return &[];
+    };
+    let mut hint = text(hint, source).trim().trim_matches(['"', '\'']);
+    loop {
+        let mut members = Vec::new();
+        let (mut depth, mut start) = (0usize, 0);
+        for (i, c) in hint.char_indices() {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth = depth.saturating_sub(1),
+                '|' if depth == 0 => {
+                    members.push(hint[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        members.push(hint[start..].trim());
+        members.retain(|m| *m != "None");
+        let [only] = members[..] else {
+            return &[];
+        };
+        let (outer, inner) = only.split_once('[').unwrap_or((only, ""));
+        let (module, outer) = outer.trim().rsplit_once('.').unwrap_or(("", outer.trim()));
+        return match outer {
+            "Optional" => {
+                hint = inner.strip_suffix(']').unwrap_or(inner);
+                continue;
+            }
+            "list" | "List" | "MutableSequence" => &["+=", "*="],
+            "dict" | "Dict" => &["|="],
+            // `collections.abc.Set` is the read-only one; `typing.Set` is `set`.
+            "Set" if module.ends_with("abc") => &[],
+            "set" | "Set" | "MutableSet" => &["|=", "&=", "-=", "^="],
+            _ => &[],
+        };
+    }
+}
+
+/// Whether an assignment target gives `name` a new value: `xs`, or `xs` in `xs, ys` and
+/// `[xs, *ys]`. `xs[0]` and `xs.y` change the object and keep the name.
+fn target_binds(target: Node, name: &str, source: &str) -> bool {
+    let mut pending = vec![target];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" if text(node, source) == name => return true,
+            "subscript" | "attribute" => {}
+            _ => pending.extend(named_children(node)),
+        }
+    }
+    false
+}
+
+/// Whether `body` changes the parameter in place with an operator: `xs += [1]` extends the
+/// caller's list and `seen |= other` updates its set or dict, where `n += 1` on a number only
+/// rebinds the name. A parameter the body assigns is left out: the name may hold a copy by then
+/// (`xs = list(xs)`).
+fn changed_by_operator(name: &str, function: Node, body: Node, source: &str) -> bool {
+    let operators = in_place_operators(name, function, source);
+    if operators.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut assigned = false;
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        // A nested function or class has names of its own.
+        if matches!(
+            node.kind(),
+            "function_definition" | "class_definition" | "lambda"
+        ) {
+            continue;
+        }
+        let is_param = |field: &str| {
+            node.child_by_field_name(field)
+                .is_some_and(|n| n.kind() == "identifier" && text(n, source) == name)
+        };
+        match node.kind() {
+            "augmented_assignment" if is_param("left") => {
+                changed |= node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| operators.contains(&text(op, source)));
+            }
+            "assignment" | "for_statement" => {
+                assigned |= node
+                    .child_by_field_name("left")
+                    .is_some_and(|target| target_binds(target, name, source));
+            }
+            // `with ... as xs` and `except ... as xs`.
+            "as_pattern_target" => assigned |= target_binds(node, name, source),
+            // A `case` name is a capture, or a value that is not worth telling from one.
+            "case_pattern" => assigned |= target_binds(node, name, source),
+            "named_expression" => assigned |= is_param("name"),
+            _ => {}
+        }
+        pending.extend(syntax::named_children(node));
+    }
+    changed && !assigned
 }
 
 fn function(
@@ -4928,7 +5126,16 @@ fn function(
     let (mutates, prints) = if method {
         (Vec::new(), false)
     } else {
-        crate::ts::exports::observed_effects(super::Lang::Python, &params, text(node, source))
+        let (mut mutates, prints) =
+            crate::ts::exports::observed_effects(super::Lang::Python, &params, text(node, source));
+        if let Some(body) = body {
+            for p in &params {
+                if !mutates.contains(&p.name) && changed_by_operator(&p.name, node, body, source) {
+                    mutates.push(p.name.clone());
+                }
+            }
+        }
+        (mutates, prints)
     };
     Some(ExportedFn {
         mutates,
@@ -5922,6 +6129,57 @@ mod tests {
         let alone = "from typing import overload\n@overload\ndef f(x: int) -> int: ...\n";
         assert_eq!(names(alone).len(), 1);
         assert_eq!(names("def f(): return 1\ndef f(): return 2\n").len(), 2);
+        // A decorator means what its name was bound to where it is written.
+        let rebound = |first: &str, second: &str| {
+            format!(
+                "from {first} as mark\n@mark\ndef f(x: int) -> int: ...\nfrom {second} as mark\n\
+                 def f(x):\n    return x\n"
+            )
+        };
+        let (overload, abstract_method) = ("typing import overload", "abc import abstractmethod");
+        assert_eq!(names(&rebound(abstract_method, overload)).len(), 2);
+        assert_eq!(names(&rebound(overload, abstract_method)).len(), 1);
+        // Another decorator may register the function; `deprecated` only warns.
+        let beside = |decorator: &str| {
+            format!(
+                "from typing import overload\nfrom warnings import deprecated\nkept = []\n\
+                 def register(f):\n    kept.append(f)\n    return f\n\
+                 @overload\n@{decorator}\ndef f(x: int) -> int: ...\ndef f(x):\n    return x\n"
+            )
+        };
+        let count = |source: &str| names(source).iter().filter(|(n, _)| n == "f").count();
+        assert_eq!(count(&beside("register")), 2);
+        assert_eq!(count(&beside("deprecated(\"use str\")")), 1);
+        assert_eq!(count(&beside("(deprecated(\"use str\"))")), 1);
+        // An import or a `:=` in a default binds the name again, wherever it stands in the statement.
+        let between = |statement: &str| {
+            format!(
+                "from typing import overload as mark\n@mark\ndef g(x: int) -> int: ...\n\
+                 def g(x):\n    return x\n{statement}\n@mark\ndef f(x: int) -> int: ...\n\
+                 def f(x):\n    return x\n"
+            )
+        };
+        assert_eq!(count(&between("kept = []")), 1);
+        for statement in [
+            "from abc import abstractmethod as mark",
+            "from abc import ABC, abstractmethod as mark",
+            "import atexit, abc as mark",
+            "def helper(x=(mark := print)):\n    return x",
+        ] {
+            assert_eq!(count(&between(statement)), 2, "{statement}");
+        }
+        // A wildcard import binds `overload` after an earlier function has read the bindings.
+        let late = "from abc import abstractmethod as overload\n@overload\ndef g(x: int) -> int: ...\n\
+                    from typing import *\nfrom typing_extensions import *\n\
+                    @overload\n@deprecated(\"use str\")\ndef f(x: int) -> int: ...\n\
+                    def f(x):\n    return x\n";
+        assert_eq!(count(late), 1);
+        for module in ["typing", "typing_extensions"] {
+            assert_eq!(
+                count(&stubs(&format!("from {module} import *"), "overload")),
+                1
+            );
+        }
     }
 
     #[test]
@@ -10967,5 +11225,65 @@ def nested_shadow() -> str:
             "Record<string, '(' | ')'>"
         );
         assert_eq!(to_ts_type("\"int\" | \"str\""), "int | string");
+    }
+
+    #[test]
+    fn an_operator_that_changes_a_collection_parameter_is_seen() {
+        let mutates = |signature: &str, body: &str| {
+            let source = format!("def f({signature}):\n    {body}\n");
+            let (functions, _) = exports("f.py", &source);
+            assert_eq!(functions.len(), 1, "{source}");
+            functions[0].mutates.clone()
+        };
+        for (signature, body) in [
+            ("xs: list[int]", "xs += [1]"),
+            ("xs: list", "xs *= 2"),
+            ("xs: list[int] | None", "if xs:\n        xs += [1]"),
+            ("xs: dict[str, int]", "xs |= {'a': 1}"),
+            ("xs: set[int]", "xs -= {1}"),
+            ("xs: list[int], n: int", "n += 1\n    xs += [n]"),
+            ("xs: typing.Optional[typing.List[int]] = None", "xs += [1]"),
+            ("xs: 'list[int]'", "xs += [1]"),
+            ("xs: None | list[int]", "xs += [1]"),
+            ("xs: list[int | str]", "xs += [1]"),
+            ("xs: dict[str, int | None]", "xs |= {'a': None}"),
+            ("xs: typing.Set[int]", "xs |= {1}"),
+            ("xs: list[int]", "ys = xs[0]\n    xs += [ys]"),
+        ] {
+            assert_eq!(mutates(signature, body), ["xs"], "{signature}: {body}");
+        }
+        for (signature, body) in [
+            ("xs: int", "xs += 1"),
+            ("xs: str", "xs += 'a'"),
+            ("xs: tuple[int, ...]", "xs += (1,)"),
+            ("xs: frozenset[int]", "xs |= {1}"),
+            ("xs", "xs += 1"),
+            ("xs: list[int]", "xs = list(xs)\n    xs += [1]"),
+            ("xs: list[int]", "ys = [0]\n    ys += xs"),
+            // A tuple is a `Sequence` too, and `+=` gives the name a new one.
+            ("xs: Sequence[int]", "xs += (1,)"),
+            ("xs: Iterable[int]", "xs += (1,)"),
+            ("xs: list[int] | tuple[int, ...]", "xs += (1,)"),
+            ("xs: collections.abc.Set[int]", "xs |= {1}"),
+            ("xs: list[int]", "xs, = (list(xs),)\n    xs += [1]"),
+            (
+                "xs: list[int]",
+                "match [2]:\n        case xs:\n            xs += [1]",
+            ),
+            (
+                "xs: list[int], ys: int",
+                "xs, ys = list(xs), 1\n    xs += [1]",
+            ),
+            ("xs: list[int]", "[xs, *ys] = [[1], 2]\n    xs += [1]"),
+            (
+                "xs: list[int]",
+                "for i, xs in [(1, [2])]:\n        xs += [1]",
+            ),
+            ("xs: list[int]", "with g() as xs:\n        xs += [1]"),
+            ("xs: list[int]", "if (xs := [2]):\n        xs += [1]"),
+            ("xs: list[int]", "def g(xs):\n        xs += [1]"),
+        ] {
+            assert!(mutates(signature, body).is_empty(), "{signature}: {body}");
+        }
     }
 }

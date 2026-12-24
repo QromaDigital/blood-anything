@@ -390,6 +390,7 @@ fn build(
     scope: Option<&Scope>,
 ) -> Result<Ledger> {
     let root = crate::walk::resolve_root(root)?;
+    let root = crate::rules::repo_of(&root);
     let declared_source = source::read(&root)?;
     let lang = lang.or(declared_source.lang);
     let scope = scope.cloned().unwrap_or_else(|| declared_source.scope());

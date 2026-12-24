@@ -126,6 +126,19 @@ fn program() -> Option<String> {
         .clone()
 }
 
+/// The blood-anything executable that produced a recording. Its digest covers the generated
+/// drivers embedded in the executable as well as the code that selects and runs them. Keep the
+/// version separate so a later comparison can say which part changed without exposing a path.
+pub(crate) fn producer_identity() -> Option<serde_json::Value> {
+    let program = program()?;
+    let (version, sha256) = program.split_once(' ')?;
+    Some(serde_json::json!({
+        "version": version,
+        "sha256": sha256,
+        "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+    }))
+}
+
 fn variables(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, OsString> {
     vars.filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
         .filter(|(name, _)| {
@@ -279,6 +292,15 @@ mod tests {
             change(&mut other);
             assert!(seen.insert(other.id()), "{name} is not in the id");
         }
+    }
+
+    #[test]
+    fn producer_identity_names_the_release_and_executable_digest() {
+        let identity = producer_identity().unwrap();
+        assert_eq!(identity["version"], env!("CARGO_PKG_VERSION"));
+        let executable = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let expected = hex(&Sha256::digest(executable));
+        assert_eq!(identity["sha256"], expected);
     }
 
     #[test]

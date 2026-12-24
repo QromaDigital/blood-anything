@@ -597,7 +597,11 @@ pub fn wrapper(m: &Manifest) -> Result<String, String> {
     for (f, sig, spans) in signatures(m) {
         let names = sig.parameter_names();
         let args: Vec<String> = names.iter().map(|name| format!("{name}.raJSON")).collect();
-        let invoke = format!("raCall(\"{}\", [{}])", f.name, args.join(", "));
+        let invoke = format!(
+            "raCall({}, [{}])",
+            crate::codegen::quoted(&f.name),
+            args.join(", ")
+        );
         let void = export_is_void(f, &sig);
         let body = match (sig.throws, void) {
             (true, true) => format!("    _ = try {invoke}.get()"),

@@ -174,6 +174,9 @@ pub(crate) fn forget(target: &Target, packages: &[String]) -> Result<()> {
 }
 
 fn forget_builds(shared: &Path, name: &str) {
+    if !cargo_name(name) {
+        return;
+    }
     // A symlink inside the target folder points at something that is not this cache; like
     // `clean`, the cleanup stays on real folders instead of following it.
     fn real_dir(path: &Path) -> bool {
@@ -235,11 +238,21 @@ fn names(crate_dir: &Path) -> Option<Vec<String>> {
         .and_then(|l| l.get("name"))
         .and_then(|n| n.as_str())
         .map_or_else(|| package.replace('-', "_"), str::to_string);
+    if !cargo_name(&package) || !cargo_name(&lib) {
+        return Some(Vec::new());
+    }
     let mut names = vec![package];
     if lib != names[0] {
         names.push(lib);
     }
     Some(names)
+}
+
+fn cargo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
 fn has_inner_path_dependency(doc: &toml_edit::DocumentMut, crate_dir: &Path) -> bool {
@@ -452,6 +465,39 @@ mod tests {
             format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_package_name_that_leaves_the_target_folder_deletes_nothing() {
+        let root = scratch("escape");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(shared.join("release").join("build")).unwrap();
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+        let evil = root.join("evil");
+        krate(&evil, "../../../victim");
+
+        let target = target_in(&shared, &evil).unwrap();
+        assert_eq!(target.dir, evil.join("target"));
+        assert!(!target.shared);
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "the folder outside the cache was deleted"
+        );
+
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("Cargo.toml"),
+            "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"../../../victim\"\n",
+        )
+        .unwrap();
+        assert!(!target_in(&shared, &lib).unwrap().shared);
+        assert!(victim.join("keep.txt").is_file());
+        forget_builds(&shared, "../../../victim");
+        assert!(victim.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

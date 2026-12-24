@@ -120,6 +120,41 @@ fn a_private_package_that_analyze_leaves_out_is_not_listed() {
 }
 
 #[test]
+fn a_bridge_crate_folder_stands_for_its_repository_as_analyze_reads_it() {
+    let repo = Repo::new("crate");
+    let crate_dir = repo.path().join("blood/port");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("blood-anything.json"),
+        r#"{ "schema": "blood-anything/bridge@1", "root": "../..", "unit": "cli/main.js", "language": "ts", "kind": "napi", "crate_name": "port", "exports": [], "classes": [], "js_only": [] }"#,
+    )
+    .unwrap();
+    std::fs::write(crate_dir.join("src/main.rs"), "// the bridged port\n").unwrap();
+    let out = Command::new(CLI)
+        .arg("obligations")
+        .arg(&crate_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ledger: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = ledger["obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [GREET]);
+    let ledger = blood_anything::obligations::ledger(&crate_dir, None).unwrap();
+    let ids: Vec<&str> = ledger.obligations.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, [GREET]);
+}
+
+#[test]
 fn package_include_and_exclude_scope_the_ledger_as_they_scope_the_plan() {
     let repo = Repo::new("options");
     assert_eq!(repo.ids(&["--package", "tool-research"]), [SAMPLE, WORDS]);

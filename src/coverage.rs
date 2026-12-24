@@ -21,7 +21,7 @@ const LIMITATIONS: &str = "Recorded inputs only. Distinct inputs include positio
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 1024;
 // Verification can retain evidence for recordings too deep to hash for coverage.
-const MAX_VERIFY_DEPTH: usize = 2 * MAX_DEPTH;
+pub(crate) const MAX_VERIFY_DEPTH: usize = 2 * MAX_DEPTH;
 const MAX_INTERVALS: usize = 16;
 const MAX_KEYS: usize = 1_000_000;
 
@@ -523,7 +523,7 @@ fn on_stack<T: Send>(depth: usize, work: impl FnOnce() -> Result<T> + Send) -> R
 
 // parse_deep disables serde_json's limit. Check nesting before entering the
 // parser, ignoring brackets in strings, including escaped quotes.
-fn nesting(line: &str, limit: usize) -> usize {
+pub(crate) fn nesting(line: &str, limit: usize) -> usize {
     let mut bytes = line.bytes();
     let mut quoted = false;
     let mut depth = 0usize;

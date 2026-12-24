@@ -178,13 +178,15 @@ The finished ports were built and checked again with a development build of 0.0.
 
 ## Summary
 
-- **The engine** (recording, comparing, gating, whole apps) is a fork of rust-anything 6.3.0, which
+- **The engine** (recording, comparing, gating, whole apps) is a fork of rust-anything 6.4.0, which
   its authors ran on real projects in most of these languages. Those runs made Rust, not Blood, so
   they are not counted here.
 - **The Blood part** (the bridge, the generated glue, the build, the checks that read Blood) was run
-  end to end for TypeScript/JavaScript, Python, Java, Kotlin and PowerShell, and called directly for C.
-- **Go, Ruby, PHP, C# and Swift** generate Blood crates with the same glue, but
-  no Blood port was made in them: their tools were not on the PC where the ports were made.
+  end to end for all 11 languages: TypeScript/JavaScript, Python, Java, Kotlin and PowerShell on
+  Windows, and Go, Ruby, PHP, C#, C and Swift on GitHub's Linux machines (Swift on macOS too).
+- **Go, Ruby, PHP, C#, C and Swift** were run on [small originals](../demo/ports) of three or four
+  functions: numbers, text, lists and errors. [This workflow](../.github/workflows/ports.yml) makes
+  those ports again on every push, and checks that one planted mistake is caught in each language.
 - **Tests**, all in one run per system. A test whose tools are missing skips itself and counts as
   passed.
 
@@ -213,15 +215,15 @@ with Blood yet.
 | TypeScript/JavaScript | Run | napi and wasm. Functions, a class, async, JSON objects, UTF-16 offsets, pinned clock and random numbers, `--batch`. The largest unit matched 1455 recorded calls and 674 new inputs |
 | Python | Run | Functions, a class, exceptions, pinned clock and random numbers: 552 recorded calls and 577 new inputs matched. Integers beyond 64 bits raise `OverflowError` |
 | Java | Run | One class of static methods: 335 of 358 recorded calls matched. The other 23 return half of an emoji, which a Blood `str` cannot hold; they pass only as accepted differences |
-| C | Called directly | 120,000 calls equal to the original built with gcc. `record` and `diff` need `fork`, which Windows does not have, so the whole loop was not run |
-| Go | Not run | |
-| Ruby | Not run | |
+| C | Run | A small port matched 594 recorded calls, gate passed (Linux). A larger one was called directly on Windows, 120,000 calls equal to the original. `record` and `diff` need `fork`, which Windows does not have |
+| Go | Run | A small port matched 781 recorded calls, gate passed (Linux) |
+| Ruby | Run | A small port matched 805 recorded calls, gate passed (Linux) |
 | Kotlin | Run | 535 recorded calls match, gate passed (kotlinc 2.2.21) |
 | Kotlin for Android | Not supported | Blood has no Android target |
-| PHP | Not run | |
-| C# | Not run | |
+| PHP | Run | A small port matched 805 recorded calls, gate passed (Linux) |
+| C# | Run | A small port matched 781 recorded calls, gate passed (Linux) |
 | PowerShell | Run | 412 recorded calls match, gate passed (pwsh 7.7) |
-| Swift | Not run | |
+| Swift | Run | A small port matched 568 recorded calls, gate passed (Linux and macOS) |
 
 ## Commands
 

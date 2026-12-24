@@ -21,12 +21,13 @@ pub fn stage_fresh_cases(from: &std::path::Path, to: &std::path::Path) -> std::i
         let own = match fs_entry(&text, "base") {
             Some((line, values)) => {
                 let base = values.into_iter().next().unwrap_or_default();
+                let own = inside(from, &base).ok_or_else(|| not_inside("fs.base", &base))?;
                 let lines: Vec<&str> = text.lines().collect();
                 let key = lines[line].split('=').next().unwrap_or("fs.base").trim_end();
                 let mut rewritten: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
                 rewritten[line] = format!("{key} = \"{name}.in\"");
                 text = rewritten.join("\n") + "\n";
-                from.join(base)
+                own
             }
             None => from.join(format!("{name}.in")),
         };
@@ -36,7 +37,7 @@ pub fn stage_fresh_cases(from: &std::path::Path, to: &std::path::Path) -> std::i
             copy_into(&snapshot, &merged)?;
         }
         for removed in fs_entry(&text, "remove").map(|(_, v)| v).unwrap_or_default() {
-            let target = merged.join(&removed);
+            let target = inside(&merged, &removed).ok_or_else(|| not_inside("fs.remove", &removed))?;
             if target.is_dir() {
                 std::fs::remove_dir_all(&target)?;
             } else if target.exists() {
@@ -50,6 +51,21 @@ pub fn stage_fresh_cases(from: &std::path::Path, to: &std::path::Path) -> std::i
         std::fs::write(to.join(format!("{name}.toml")), text)?;
     }
     Ok(())
+}
+
+fn inside(dir: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let p = std::path::Path::new(path);
+    let stays = p.components().any(|c| matches!(c, Component::Normal(_)))
+        && p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    stays.then(|| dir.join(p))
+}
+
+fn not_inside(key: &str, path: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{key} `{path}` must be a relative path inside the cases folder"),
+    )
 }
 
 fn copy_into(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {

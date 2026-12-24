@@ -31,7 +31,10 @@ mod decisions;
 mod fallbacks;
 mod wildcard;
 
-pub use act::{Attested as AttestOutcome, Waived as WaiveOutcome, attest, waive};
+pub use act::{
+    Attested as AttestOutcome, SizeAllowed as SizeOutcome, Waived as WaiveOutcome, attest, size,
+    waive,
+};
 pub use adr::ADR_FILE;
 pub use decisions::{Attest, DECISIONS_FILE, Decisions, Size, Waive};
 use fallbacks::{Class, Judged};

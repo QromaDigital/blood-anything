@@ -263,6 +263,15 @@ fn unit_crates(root: &Path, refused: &mut Vec<String>) -> Vec<UnitCrate> {
         .collect()
 }
 
+/// The exact unit keys of the bridge crates that belong to `root`. Invalid manifests are not
+/// units, just as they are not when the obligation evidence discovers recorded unit cases.
+pub(in crate::obligations) fn unit_names(root: &Path) -> BTreeSet<String> {
+    unit_crates(root, &mut Vec::new())
+        .into_iter()
+        .map(|unit| unit.manifest.unit)
+        .collect()
+}
+
 fn unit_crate(root: &Path, name: &str, refused: &mut Vec<String>) -> Option<UnitCrate> {
     let folder = format!("blood/{name}");
     if !root.join(&folder).is_dir() {

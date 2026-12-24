@@ -759,14 +759,14 @@ pub fn wrappers(m: &Manifest, api: &crate::codegen::PortApi) -> Vec<(String, Str
             }
         } else if ret == "void" {
             format!(
-                "bloodanything.{native}.invoke(\"{}\", void.class{args});",
-                f.name
+                "bloodanything.{native}.invoke({}, void.class{args});",
+                crate::codegen::quoted(&f.name)
             )
         } else {
             format!(
-                "return ({}) bloodanything.{native}.invoke(\"{}\", new bloodanything.BloodAnythingJson.TypeRef<{}>() {{}}.type(){args});",
+                "return ({}) bloodanything.{native}.invoke({}, new bloodanything.BloodAnythingJson.TypeRef<{}>() {{}}.type(){args});",
                 boxed(ret),
-                f.name,
+                crate::codegen::quoted(&f.name),
                 boxed(ret)
             )
         };

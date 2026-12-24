@@ -247,17 +247,17 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
                 .map(|(n, p)| format!("    ${} = {response}['after'][{n}];\n", p.name))
                 .collect();
             format!(
-                "{{\n    {response} = \\BloodAnything\\{class}::call('{name}', [{args}]);\n{writes}    \
+                "{{\n    {response} = \\BloodAnything\\{class}::call({name}, [{args}]);\n{writes}    \
                  if ({response}['stdout'] !== '') {{\n        echo {response}['stdout'];\n    }}\n    \
                  if ({response}['error'] !== null) {{\n        throw \\BloodAnything\\Codec::error((string) {response}['error']);\n    }}\n    \
                  return {response}['ret'];\n}}",
-                name = f.name,
+                name = php_literal(&f.name),
                 args = args.join(", "),
             )
         } else {
             format!(
-                "{{\n    return \\BloodAnything\\{class}::call('{name}', [{args}]);\n}}",
-                name = f.name,
+                "{{\n    return \\BloodAnything\\{class}::call({name}, [{args}]);\n}}",
+                name = php_literal(&f.name),
                 args = args.join(", "),
             )
         };
@@ -678,6 +678,18 @@ const DRIVER_PHP: &str = r#"namespace {
     }
 }
 "#;
+
+fn php_literal(text: &str) -> String {
+    let mut out = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
 
 #[cfg(test)]
 mod tests {

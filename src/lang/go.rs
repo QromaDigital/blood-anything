@@ -464,7 +464,7 @@ pub fn host_applies(name: &str, source: &str) -> bool {
     file_applies(name, source) == Some(true)
 }
 
-fn file_applies(name: &str, source: &str) -> Option<bool> {
+pub(crate) fn file_applies(name: &str, source: &str) -> Option<bool> {
     if name.starts_with(['_', '.']) || !file_suffix_holds(name) {
         return Some(false);
     }
@@ -665,8 +665,8 @@ fn structs(root: Node, source: &str) -> Structs {
     let codecs = custom_codecs(root, source, &aliases);
     let codec_types = codec_types(&codecs, &aliases);
     let map_key_types = defined_string_keys_from(&defined, &aliases, &codec_types);
-    collect_structs(&mut out, root, source, &map_key_types);
     insert_codec_errors(&mut out, &mut defined, codec_types);
+    collect_structs(&mut out, root, source, &map_key_types);
     resolve_defined(&mut out, &defined, &aliases);
     out
 }
@@ -1065,6 +1065,9 @@ fn collect_structs(out: &mut Structs, root: Node, source: &str, map_key_types: &
                 continue;
             }
             let type_name = text(name, source).to_string();
+            if matches!(out.get(&type_name), Some(Err(_))) {
+                continue;
+            }
             let mut scoped_map_key_types = map_key_types.clone();
             if let Some(parameters) = spec.child_by_field_name("type_parameters") {
                 for declaration in named_children(parameters)
@@ -1122,11 +1125,7 @@ fn collect_structs(out: &mut Structs, root: Node, source: &str, map_key_types: &
                             )
                         });
                     }
-                    match nested_go_to_ts_with_map_keys(
-                        &field_type,
-                        &HashMap::new(),
-                        &scoped_map_key_types,
-                    ) {
+                    match nested_go_to_ts_with_map_keys(&field_type, out, &scoped_map_key_types) {
                         Ok(t) => {
                             let key = json_name.clone().filter(|j| !j.is_empty()).unwrap_or(field);
                             if keys.iter().any(|seen| seen == &key) {
@@ -1586,15 +1585,23 @@ pub(crate) fn package_exports<'a>(
             .codecs
             .extend(custom_codecs(tree.root_node(), source, &context.aliases));
     }
-    for (_, source, _, tree, key) in &trees {
-        let context = packages.get_mut(key).expect("package collected above");
-        let codecs = codec_types(&context.codecs, &context.aliases);
-        let keys = defined_string_keys_from(&context.defined, &context.aliases, &codecs);
-        collect_structs(&mut context.structs, tree.root_node(), source, &keys);
-    }
     for context in packages.values_mut() {
         let codecs = codec_types(&context.codecs, &context.aliases);
         insert_codec_errors(&mut context.structs, &mut context.defined, codecs);
+    }
+    loop {
+        let before: usize = packages.values().map(|c| c.structs.len()).sum();
+        for (_, source, _, tree, key) in &trees {
+            let context = packages.get_mut(key).expect("package collected above");
+            let codecs = codec_types(&context.codecs, &context.aliases);
+            let keys = defined_string_keys_from(&context.defined, &context.aliases, &codecs);
+            collect_structs(&mut context.structs, tree.root_node(), source, &keys);
+        }
+        if packages.values().map(|c| c.structs.len()).sum::<usize>() == before {
+            break;
+        }
+    }
+    for context in packages.values_mut() {
         context.wire = resolve_defined(&mut context.structs, &context.defined, &context.aliases);
     }
     trees
@@ -3912,6 +3919,14 @@ require "test.invalid/\u0061" v1.0.0"#;
     }
 
     #[test]
+    fn a_struct_field_with_a_custom_codec_blocks_the_struct_that_holds_it() {
+        let source = "package demo\ntype Inner struct { N int }\nfunc (i Inner) MarshalJSON() ([]byte, error) { return nil, nil }\ntype Box struct { Inner Inner }\nfunc Echo(b Box) Box { return b }";
+        let out = exports("x.go", source);
+        let echo = out.iter().find(|e| e.name == "Echo").unwrap();
+        assert!(echo.blocker.is_some(), "{echo:?}");
+    }
+
+    #[test]
     fn comments_inside_codec_types_do_not_hide_the_method() {
         for method in [
             "func (ID) MarshalJSON() ([]/* note */byte, error) { return nil, nil }",
@@ -5558,6 +5573,26 @@ func Slice(v []*Inner) []*Inner { return v }
             fns[4].prototype.as_deref(),
             Some("func Move(p Point) Point")
         );
+    }
+
+    #[test]
+    fn a_struct_field_of_another_struct_of_plain_fields_crosses() {
+        for source in [
+            "package x\ntype Inner struct { N int }\ntype Box struct { Inner Inner }\nfunc Echo(b Box) Box { return b }",
+            "package x\ntype Box struct { Inner Inner }\ntype Inner struct { N int }\nfunc Echo(b Box) Box { return b }",
+        ] {
+            let f = &exports("x.go", source)[0];
+            assert_eq!(f.blocker, None, "{source}: {f:?}");
+            assert_eq!(f.params[0].ts_type, "{ Inner: { N: int } }", "{source}");
+            assert_eq!(f.returns, "{ Inner: { N: int } }", "{source}");
+        }
+        let cross = exports_with_sources(
+            "box.go",
+            "package x\ntype Box struct { Inner Inner }\nfunc Echo(b Box) Box { return b }",
+            &["package x\ntype Inner struct { N int }"],
+        );
+        assert_eq!(cross[0].blocker, None, "{cross:?}");
+        assert_eq!(cross[0].params[0].ts_type, "{ Inner: { N: int } }");
     }
 
     #[test]

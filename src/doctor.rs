@@ -709,7 +709,7 @@ fn node_project_check(dir: &Path, node: Option<&str>) -> Option<Check> {
     let mut unread = Vec::new();
     let mut met = Vec::new();
     for r in &wanted {
-        match crate::node_engines::satisfies(node, &r.spec) {
+        match r.met_by(node) {
             Some(true) => met.push(named(r)),
             Some(false) => missed.push(named(r)),
             None => unread.push(named(r)),
@@ -2433,6 +2433,33 @@ mod tests {
         let both = node_project_check(&sub, Some("v24.16.0")).expect("a check");
         assert_eq!(both.status, Status::Warn, "{both:?}");
         assert!(both.detail.contains("`22` (.nvmrc in"), "{both:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_node_check_reads_tool_versions_prereleases_and_oversized_versions() {
+        let dir = scratch("engines-shared");
+        let check = |file: &str, text: &str| {
+            std::fs::write(dir.join(file), text).unwrap();
+            let check = node_project_check(&dir, Some("v22.23.1")).expect("a check");
+            std::fs::remove_file(dir.join(file)).unwrap();
+            check
+        };
+        let asdf = check(".tool-versions", "nodejs 18.1.0 20.1.0\n");
+        assert_eq!(asdf.status, Status::Warn, "{asdf:?}");
+        assert!(
+            asdf.detail
+                .contains("`18.1.0 || 20.1.0` (.tool-versions in"),
+            "{asdf:?}"
+        );
+        let met = check(".tool-versions", "nodejs 18.1.0 22.23.1\n");
+        assert_eq!(met.status, Status::Ok, "{met:?}");
+        let candidate = check(".nvmrc", "22.23.1-rc.1\n");
+        assert_eq!(candidate.status, Status::Warn, "{candidate:?}");
+        for range in ["<=", "^", "~", ">"] {
+            let engines = format!(r#"{{"engines":{{"node":"{range}18446744073709551615"}}}}"#);
+            check("package.json", &engines);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

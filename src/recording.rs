@@ -856,6 +856,44 @@ fn runtime_note(saved: &Value, now: Option<&Value>, crate_dir: &Path) -> Option<
     ))
 }
 
+/// The note for a recording written by another blood-anything executable. The executable digest
+/// covers the embedded record drivers, so this catches a changed driver even when a development
+/// build kept the same package version. Recordings from before this identity was saved say so too.
+fn producer_note(saved: &Value, now: Option<&Value>, crate_dir: &Path) -> Option<String> {
+    let identity = saved.get("producer").and_then(|was| {
+        let version = was.get("version")?.as_str()?;
+        let digest = was.get("sha256")?.as_str()?;
+        Some((version, digest))
+    });
+    let Some((was_version, was_digest)) = identity else {
+        return Some(format!(
+            "the recording does not identify the blood-anything driver that wrote it (it was made \
+             by an older release or its producer identity was edited): record it again \
+             (`blood-anything record {}`) before relying on a comparison",
+            crate::app::cli_path(crate_dir)
+        ));
+    };
+    let now = now?;
+    let (now_version, now_digest) = (now["version"].as_str()?, now["sha256"].as_str()?);
+    if (was_version, was_digest) == (now_version, now_digest) {
+        return None;
+    }
+    if was_version == now_version && saved["producer"]["target"] != now["target"] {
+        return None;
+    }
+    let changed = if was_version == now_version {
+        format!("another build of blood-anything {was_version}")
+    } else {
+        format!("blood-anything {was_version}")
+    };
+    Some(format!(
+        "the recording was written by {changed}, but this comparison uses blood-anything \
+         {now_version}: its generated driver may have changed. Record again with this executable \
+         (`blood-anything record {}`) before attributing a mismatch to the port",
+        crate::app::cli_path(crate_dir)
+    ))
+}
+
 fn data_note(was: &Value, now: &Value, crate_dir: &Path) -> Option<String> {
     let differ: Vec<String> = [
         ("icu", "ICU"),
@@ -955,7 +993,7 @@ fn describe_zone(zone: &Value) -> String {
         Some(Value::String(s)) => match s.strip_prefix("sha256:") {
             Some(digest) => format!(
                 "the zone in {LOCALTIME}, a copied zone file (sha256 {}...)",
-                &digest[..digest.len().min(12)]
+                digest.chars().take(12).collect::<String>()
             ),
             None => format!("`{s}` ({LOCALTIME})"),
         },
@@ -1115,7 +1153,26 @@ pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>
     let Some(snapshot) = snapshot(m) else {
         return Ok(());
     };
-    save_recorded_from(crate_dir, m, &snapshot, coverage, json!({}))
+    let producer = saved_producer_for_cases(crate_dir);
+    save_recorded_from_with_producer(crate_dir, m, &snapshot, coverage, json!({}), producer)
+}
+
+/// A fingerprint refresh did not run a recording driver, so it may only carry forward producer
+/// evidence from a receipt that names these exact cases.
+fn saved_producer_for_cases(crate_dir: &Path) -> Option<Value> {
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let text = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)).ok()?;
+    let n = text.lines().count();
+    if saved.get("cases")?.as_u64()? != n as u64
+        || saved.get("cases_hash")?.as_str()? != cases_hash(&text, n)
+    {
+        return None;
+    }
+    let producer = saved.get("producer")?;
+    producer.get("version")?.as_str()?;
+    producer.get("sha256")?.as_str()?;
+    Some(producer.clone())
 }
 
 /// Writes `recorded-from.json` in one step: the `snapshot` of the unit (taken before the
@@ -1130,6 +1187,24 @@ pub(crate) fn save_recorded_from(
     coverage: Option<&Value>,
     counts: Value,
 ) -> Result<()> {
+    save_recorded_from_with_producer(
+        crate_dir,
+        m,
+        snapshot,
+        coverage,
+        counts,
+        crate::verifier::producer_identity(),
+    )
+}
+
+fn save_recorded_from_with_producer(
+    crate_dir: &Path,
+    m: &Manifest,
+    snapshot: &Snapshot,
+    coverage: Option<&Value>,
+    counts: Value,
+    producer: Option<Value>,
+) -> Result<()> {
     let path = crate_dir.join(RECORDED_FROM);
     let mut saved = json!({
         "unit": m.unit,
@@ -1138,6 +1213,12 @@ pub(crate) fn save_recorded_from(
         FILE_DIGESTS: snapshot.digests,
         "closure": CLOSURE,
     });
+    // Producer identity is evidence about the checker, next to the runtime identity in real
+    // recordings. The executable digest covers every embedded/generated driver without writing a
+    // machine-specific executable path into the committed file.
+    if let Some(producer) = producer {
+        saved["producer"] = producer;
+    }
     // What the comparison allowed when the recording was made: a later change to either setting
     // (a hand edit of blood-anything.json) fails `verify` instead of loosening every diff.
     saved["loosened"] = json!({
@@ -1804,9 +1885,9 @@ pub struct VerifyOptions {
     /// `record` dropped this many cases and the caller has looked at them
     /// (`gate --accept-dropped N`).
     pub accept_dropped: Option<u64>,
-    /// Compare the runtime the recording was made under with the one on this machine now, and
-    /// note a difference (`diff`, `gate`). Off where the check would start a program per crate
-    /// for nothing the caller prints (`map`).
+    /// Compare the runtime and blood-anything producer the recording was made under with this run,
+    /// and note a difference (`diff`, `gate`). Off where the runtime check would start a program
+    /// per crate for nothing the caller prints (`map`).
     pub runtime: bool,
 }
 
@@ -2233,9 +2314,15 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
         Some(saved) => {
             v.generated = saved["generated"].as_u64();
             v.dropped = saved["dropped"].as_u64();
-            if opts.runtime && saved.get("runtime").is_some() {
-                let now = runtime_identity(m.language);
-                if let Some(note) = runtime_note(saved, now.as_ref(), crate_dir) {
+            if opts.runtime {
+                if saved.get("runtime").is_some() {
+                    let now = runtime_identity(m.language);
+                    if let Some(note) = runtime_note(saved, now.as_ref(), crate_dir) {
+                        v.notes.push(note);
+                    }
+                }
+                let producer = crate::verifier::producer_identity();
+                if let Some(note) = producer_note(saved, producer.as_ref(), crate_dir) {
                     v.notes.push(note);
                 }
             }
@@ -3193,6 +3280,16 @@ pub(crate) fn rehash_cases(crate_dir: &Path, prior: &str, mut note: Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zone_digest_is_cut_on_a_character_boundary() {
+        let zone = serde_json::json!({ "localtime": "sha256:aaaaaaaaaaa\u{e9}" });
+        let out = std::panic::catch_unwind(|| describe_zone(&zone));
+        assert!(
+            out.is_ok(),
+            "describe_zone panicked on a 2-byte character at byte 12"
+        );
+    }
 
     #[test]
     fn every_field_a_recorder_writes_is_known_and_a_misspelled_one_is_named() {
@@ -4237,6 +4334,124 @@ mod verify_tests {
         // will say that itself).
         assert_eq!(runtime_note(&json!({}), Some(&newer), dir), None);
         assert_eq!(runtime_note(&saved, None, dir), None);
+    }
+
+    #[test]
+    fn a_recording_names_the_release_and_driver_producer() {
+        let (dir, m) = recorded("producer-saved");
+        let fingerprint = snapshot(&m).unwrap();
+        save_recorded_from(&dir, &m, &fingerprint, None, json!({})).unwrap();
+        let saved = saved(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved["producer"]["version"], env!("CARGO_PKG_VERSION"));
+        let digest = saved["producer"]["sha256"].as_str().unwrap();
+        assert_eq!(digest.len(), 64, "{saved}");
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn fingerprinting_existing_cases_does_not_claim_to_have_recorded_them() {
+        let (dir, _) = recorded("producer-not-claimed");
+        let saved = saved(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(saved.get("producer").is_none(), "{saved}");
+    }
+
+    #[test]
+    fn fingerprinting_preserves_only_the_producer_of_the_same_cases() {
+        let (dir, m) = recorded("producer-preserved");
+        let path = dir.join(RECORDED_FROM);
+        let producer = json!({ "version": "6.2.0", "sha256": "aa" });
+        let mut receipt = saved(&dir);
+        receipt["producer"] = producer.clone();
+        std::fs::write(&path, receipt.to_string()).unwrap();
+
+        save_fingerprint(&dir, &m, None).unwrap();
+        assert_eq!(saved(&dir)["producer"], producer);
+
+        std::fs::write(
+            dir.join(crate::harness::CASES),
+            "{\"fn\":\"f\",\"args\":[4],\"ok\":4}\n",
+        )
+        .unwrap();
+        save_fingerprint(&dir, &m, None).unwrap();
+        let changed = saved(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(changed.get("producer").is_none(), "{changed}");
+    }
+
+    #[test]
+    fn a_recording_from_another_producer_is_noted() {
+        let dir = Path::new("/repo/blood/a-rs");
+        let now = json!({ "version": "6.3.0", "sha256": "bb" });
+        let another_release = json!({
+            "producer": { "version": "6.2.0", "sha256": "aa" }
+        });
+        let release_note = producer_note(&another_release, Some(&now), dir).unwrap();
+        assert!(
+            release_note.contains("written by blood-anything 6.2.0")
+                && release_note.contains("uses blood-anything 6.3.0")
+                && release_note.contains("`blood-anything record /repo/blood/a-rs`"),
+            "{release_note}"
+        );
+
+        let another_build = json!({
+            "producer": { "version": "6.3.0", "sha256": "aa" }
+        });
+        let build_note = producer_note(&another_build, Some(&now), dir).unwrap();
+        assert!(
+            build_note.contains("another build of blood-anything 6.3.0"),
+            "{build_note}"
+        );
+        assert_eq!(
+            producer_note(&json!({ "producer": now.clone() }), Some(&now), dir),
+            None
+        );
+    }
+
+    #[test]
+    fn a_recording_from_before_producer_identity_is_noted() {
+        let dir = Path::new("/repo/blood/a-rs");
+        let now = json!({ "version": "6.3.0", "sha256": "bb" });
+        let note = producer_note(&json!({}), Some(&now), dir).unwrap();
+        assert!(
+            note.contains("does not identify the blood-anything driver")
+                && note.contains("older release")
+                && note.contains("`blood-anything record /repo/blood/a-rs`"),
+            "{note}"
+        );
+        let malformed = json!({ "producer": { "version": "6.3.0" } });
+        assert!(producer_note(&malformed, Some(&now), dir).is_some());
+        assert!(producer_note(&malformed, None, dir).is_some());
+        assert!(producer_note(&json!({}), None, dir).is_some());
+        assert_eq!(producer_note(&json!({ "producer": now }), None, dir), None);
+    }
+
+    #[test]
+    fn verify_notes_the_producer_only_when_runtime_identity_is_asked_for() {
+        let (dir, m) = recorded("producer-note");
+        let mut recorded = saved(&dir);
+        recorded["producer"] = json!({ "version": "0.0.1", "sha256": "another" });
+        std::fs::write(dir.join(RECORDED_FROM), recorded.to_string()).unwrap();
+        let quiet = verify(&dir, &m, VerifyOptions::default());
+        let compared = verify(
+            &dir,
+            &m,
+            VerifyOptions {
+                runtime: true,
+                ..VerifyOptions::default()
+            },
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(quiet.notes.is_empty(), "{:?}", quiet.notes);
+        assert!(
+            compared
+                .notes
+                .iter()
+                .any(|note| note.contains("written by blood-anything 0.0.1")),
+            "{:?}",
+            compared.notes
+        );
     }
 
     #[test]

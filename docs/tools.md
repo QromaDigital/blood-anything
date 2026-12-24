@@ -72,7 +72,7 @@ Runs the original's code or commands.
 | `module` | string |  | JS only: import the original from this JS module instead of the TS source. |
 | `resolve_from` | string |  | Resolve npm packages from this folder's node_modules. |
 | `float_tolerance` | number |  | Numeric code: floats match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the crate for diff and gate; 0 removes it. Above 1e-6 needs allow_large_tolerance: it forgives differences that are not rounding. |
-| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. |
+| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. Only the user decides this: refused unless they started the server with `--allow-loosening`. |
 | `ignore_key_order` | boolean |  | Compare objects regardless of key order, now and in every later diff, gate, enable and report; false saves the opposite. |
 | `messages` | boolean |  | Compare error messages as well as error classes, now and in every later diff and gate. Off by default: a thrown error matches on its class only, except in Go, C and Swift, whose errors match on their text. false saves the opposite, and in Go also lets an error match any error (a recorded sentinel still has to agree) and in Swift compares the type and enum case only: ask the user before setting it to false. |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
@@ -139,7 +139,7 @@ Runs the built port against recorded cases.
 | `module` | string |  | Test this JS module instead of the crate's `index.cjs`. |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
 | `float_tolerance` | number |  | Floats match within this tolerance for this run (the one saved by record otherwise). Above 1e-6 needs allow_large_tolerance. |
-| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. |
+| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. Only the user decides this: refused unless they started the server with `--allow-loosening`. |
 | `redact` | boolean |  | Mismatches as shapes only: where they differ, types, lengths and hashes, never values or arguments. The hashes are unsalted, so a short or guessable value can be found by trying candidates: read it before you paste it anywhere public. |
 | `fn` | string[] |  | Compare only the recorded cases of these functions or classes; `left_out` counts the rest. Leaves last-diff.json alone. |
 | `group` | string |  | Return the mismatches of one distinct difference, by the id in `groups`. |
@@ -516,7 +516,7 @@ Runs the original's code or commands.
 | `ready_timeout` | integer |  | Servers: seconds to wait for the port before giving up (default 60). Implies http; saved with the cases and used by replay and the front door; 0 restores the default. |
 | `ready` | string |  | Servers: a request that says the app is ready once it answers 2xx, e.g. "GET /health", for a framework that opens its port before its routes work. Implies http; saved with the cases and used by replay and the front door. |
 | `float_tolerance` | number |  | Numeric output: numbers match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the cases; 0 removes it. Above 1e-6 needs allow_large_tolerance: it forgives differences that are not rounding. |
-| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. |
+| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. Only the user decides this: refused unless they started the server with `--allow-loosening`. |
 | `float_file` | string[] |  | Written files of raw floats, compared value by value within float_tolerance: `PATH=f32le` or `PATH=f64le`. Saved with the cases. |
 | `sandbox` | boolean |  | Run the original with no network, the repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. On macOS loopback stays open for http and effects; on Linux they do not combine with it. |
 

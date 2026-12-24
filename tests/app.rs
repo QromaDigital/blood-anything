@@ -2542,11 +2542,11 @@ fn app_record_takes_a_float_tolerance_above_one_in_a_million_only_when_asked() {
     let allowed_saved = saved();
     let small = record(&["--float-tolerance", "1e-9"]);
     let small_saved = saved();
-    let mcp_allowed = call(serde_json::json!({
+    let mcp_asked = call(serde_json::json!({
         "repo": repo, "run": ["python3", "cli.py"], "inputs": repo.join("in.jsonl"),
         "traps": false, "float_tolerance": 0.5, "allow_large_tolerance": true,
     }));
-    let mcp_allowed_saved = saved();
+    let mcp_asked_saved = saved();
     std::fs::remove_dir_all(&repo).unwrap();
 
     assert!(!refused.status.success(), "{refused:?}");
@@ -2563,8 +2563,11 @@ fn app_record_takes_a_float_tolerance_above_one_in_a_million_only_when_asked() {
     assert_eq!(allowed_saved, Some(serde_json::json!(0.5)));
     assert!(small.status.success(), "{small:?}");
     assert_eq!(small_saved, Some(serde_json::json!(1e-9)));
-    assert_ne!(mcp_allowed["result"]["isError"], true, "{mcp_allowed}");
-    assert_eq!(mcp_allowed_saved, Some(serde_json::json!(0.5)));
+    assert_eq!(
+        mcp_asked["result"]["structuredContent"]["code"], "owner_decision_required",
+        "{mcp_asked}"
+    );
+    assert_eq!(mcp_asked_saved, Some(serde_json::json!(1e-9)));
 }
 
 #[test]

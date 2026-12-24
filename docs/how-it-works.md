@@ -287,8 +287,11 @@ they also compare what it did besides returning:
   `printf`, `putc`, `p`, `pp` and `$stdout` in Ruby (the `STDOUT` constant is not swapped, so a
   function that writes there stays in the original), `fmt.Print*` in Go (`os.Stdout` is swapped for
   a pipe), `System.out` in Java and Kotlin and `println` and `print` in Kotlin, `echo`, `print`,
-  `printf`, `vprintf`, `var_dump` and `print_r` in PHP and `Console.Write*` and `Console.Out` in C#.
+  `printf`, `vprintf`, `var_dump`, `print_r`, `var_export`, `readfile`, `fpassthru`, `passthru`,
+  `phpinfo` and `debug_print_backtrace` in PHP (not `print_r` or `var_export` with `true`, which
+  return their text) and `Console.Write*` and `Console.Out` in C#.
   PHP and C# kept this as `output` before and still do.
+  In PHP the text after `?>` and the value of `<?=` are output too.
   Standard error and `print(..., file=f)` are not captured, so a function that writes there stays
   in the original (`bridge` says why).
 - Every line `record` writes for a function carries `"post": true`. A line without it comes from
@@ -856,7 +859,7 @@ error is compared as its `Type: message` text.
 | Past `enable`'s checks | `enable --force` | Printed and written to `blood/audit.jsonl` with each check it skipped |
 | Few recorded cases | `go --min-cases N` (default 20 cases where the original did not throw) | A thin recording proves little |
 | No held-out inputs | `gate --held-out-cases 0` | A port that matches only the recorded cases passes |
-| A larger port | a `[[size]]` decision in `blood/obligations-decisions.toml` with its ADR | A port that re-implements what a crate provides, or handles cases one by one, passes `size` |
+| A larger port | `obligations size` writes a `[[size]]` decision and its ADR | A port that re-implements what a crate provides, or handles cases one by one, passes `size` |
 
 ### A larger port by decision
 
@@ -871,16 +874,29 @@ and leaves static findings on the full library open.
 
 `gate`'s `size` check fails a port longer than 3x the original's lines plus 50: past that, a port
 usually re-implements what a crate provides. Its line says what it counted on each side: the lines
-and files of Blood (the port's `src/` without the bindings, and its path dependencies but gated
-blood-anything crates, named), and the lines and files of the original. For a TS/JS unit those are
-the files the recorded cases ran, which `record` takes from V8 coverage and saves as `ran` in
-`recorded-from.json`; for a recording without them, and for the other languages, they are the unit
-and what the import walk finds it imports. Some originals lean on a library no crate
-reproduces: a Python unit that calls `BeautifulSoup(html, "html.parser")` has to rebuild
+and files of Blood (the port's `src/` without the bindings, plus its path dependencies except gated
+blood-anything crates, which are named), and the lines and files of the original. A path dependency with a
+valid `[[size]]` decision for its own unit is also left out: its reviewed size budget belongs to
+that crate rather than every crate that consumes it. It is still read by the `runtime`, `literals`
+and `spawns` checks. For a TS/JS unit the original files are the files the recorded cases ran,
+which `record` takes from V8 coverage and saves as `ran` in `recorded-from.json`; for a recording
+without them, they are the unit and its local imports. A Go unit includes every non-test source
+file in same-module packages imported directly or transitively. This lets a small adapter under
+`testdata/` measure the package it drives, even when that package is above the manifest's `root`;
+standard-library and external-module imports are not counted. Some originals lean on a library no
+crate reproduces: a Python unit that calls `BeautifulSoup(html, "html.parser")` has to rebuild
 `html.parser` and bs4's tree builder to give the same tree on malformed HTML, and TASK.md allows
-no new dependency. For such a unit a person can allow more, with a reason a reviewer reads. Write
-an ADR in `blood/DECISIONS.md` that names the unit between backticks, then an entry that cites it
-in `blood/obligations-decisions.toml`:
+no new dependency. For such a unit a person can allow more, with a reason a reviewer reads:
+
+```sh
+blood-anything obligations size src/scrape.py --max 6 \
+  --reason "re-implements html.parser and the bs4 tree builder, which no crate reproduces" \
+  --repo .
+```
+
+From anywhere, `--crate-dir blood/scrape-rs` can replace the unit and `--repo`; the crate's
+`blood-anything.json` supplies both. The command writes an ADR in `blood/DECISIONS.md` that names the
+unit between backticks, then an entry that cites it in `blood/obligations-decisions.toml`:
 
 ```toml
 [[size]]
@@ -891,12 +907,22 @@ unit = "src/scrape.py"   # as the crate's blood-anything.json names it
 max = 6                  # times the original's lines, plus 50; more than 3
 ```
 
+The five fields are required: `adr` is the `ADR-NNN` heading in `DECISIONS.md`; `date` is its
+decision date (`YYYY-MM-DD`); `reason` is one printable line; `unit` exactly matches the `unit` in
+the crate's `blood-anything.json`; and `max` is a number greater than 3. `gate` resolves the
+manifest's `root` first and reads `<root>/blood/obligations-decisions.toml` and
+`<root>/blood/DECISIONS.md`. It does not use the crate folder or ascend to a surrounding Git
+repository when `root` names a source subtree, so keep the decision files under that configured
+root. A crate whose original is an adapter in its own
+`testdata/` may name `testdata` as its root, and then its entry and its ADR go in `testdata/blood/`.
+
 `gate` then passes `size` up to `max`, and says so: the detail ends with
 `allowed up to 6x by ADR-004: <reason>`, and a `note:` line above the checks names the ADR and
 the reason. A port over `max` times the original's lines plus 50 still fails. The file is read strictly, as for `obligations waive`: an ADR that is
 missing or does not name the unit, a `max` of 3 or less, or an unknown key makes `size` fail, with
-the fault, for a port over 3x. The last entry for a unit counts. No command writes it and the porting
-agent must not: the skill and TASK.md leave it to the user.
+the fault, for a port over 3x. The last entry for a unit counts. The decision still belongs to the
+user: the skill and TASK.md tell a porting agent to ask, never to run the command or write the entry
+on its own. One decision covers one crate: a second crate that names the same unit is counted.
 
 ## Does the checking work?
 
@@ -1193,4 +1219,3 @@ For a whole CLI or server, `app drift` replays the original and the build agains
 cases and lists documented examples no case records; see
 [Keep up with the original](whole-apps.md#keep-up-with-the-original) for it and a GitHub Actions
 workflow that runs it.
-

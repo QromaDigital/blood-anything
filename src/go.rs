@@ -368,7 +368,7 @@ pub fn task(crate_dir: &Path, pick: &Pick, command: &[String]) -> String {
          - Never hard-code recorded outputs or weaken tests; gate checks both.\n\
          - Keep the port within 3x the original's lines plus 50 (gate's `size` check). If matching \
            the original needs more, say so instead of dropping behavior: only the user can allow \
-           more, with a `[[size]]` decision; do not write one.\n\n\
+           more, with a `[[size]]` decision; do not write one or run `obligations size`.\n\n\
          {rules}\
          ## Loop\n\n\
          ```sh\n\

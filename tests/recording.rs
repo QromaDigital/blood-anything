@@ -1650,23 +1650,26 @@ fn a_failed_record_puts_its_comparison_settings_back_from_the_cli_and_mcp() {
     assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
     assert!(!pin.exists());
 
-    let response = blood_anything::mcp::handle(&serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "record",
-            "arguments": {
-                "crate": crate_dir,
-                "count": 0,
-                "inputs": inputs,
-                "float_tolerance": 0.5,
-                "allow_large_tolerance": true,
-                "ignore_key_order": true,
-                "pin_clock": true,
+    let response = blood_anything::mcp::handle_as(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "record",
+                "arguments": {
+                    "crate": crate_dir,
+                    "count": 0,
+                    "inputs": inputs,
+                    "float_tolerance": 0.5,
+                    "allow_large_tolerance": true,
+                    "ignore_key_order": true,
+                    "pin_clock": true,
+                },
             },
-        },
-    }))
+        }),
+        true,
+    )
     .unwrap();
     let manifest_after = std::fs::read(&manifest_path).unwrap();
     let pinned = pin.exists();

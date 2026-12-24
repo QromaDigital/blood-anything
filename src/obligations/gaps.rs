@@ -460,28 +460,45 @@ fn strings(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Whether the source file the compiled `target` comes from is inventoried.
-fn inventoried(target: &str, sources: &HashSet<String>) -> bool {
-    if sources.contains(target) {
+/// `path` without a `.extension` on its final component only, so a dotted directory
+/// (`dist/v1.0/cli`) is not split at the directory's dot.
+fn without_extension(path: &str) -> String {
+    let (head, file) = match path.rsplit_once('/') {
+        Some((head, file)) => (Some(head), file),
+        None => (None, path),
+    };
+    let stem = if file == "." || file == ".." {
+        file
+    } else {
+        file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+    };
+    match head {
+        Some(head) => format!("{head}/{stem}"),
+        None => stem.to_string(),
+    }
+}
+
+/// Whether the source file the compiled `target` (a path from the package in `dir`) comes from
+/// is inventoried.
+fn inventoried(dir: &str, target: &str, sources: &HashSet<String>) -> bool {
+    let join = |path: &str| crate::ts::discover::join(dir, path);
+    if sources.contains(&join(target)) {
         return true;
     }
-    let stem = target
-        .rsplit_once('.')
-        .map_or(target, |(stem, _)| stem)
-        .to_string();
+    let stem = without_extension(target);
     let swapped = target.split_once('/').and_then(|(first, rest)| {
-        OUTPUT_DIRS.contains(&first).then(|| {
-            let rest_stem = rest.rsplit_once('.').map_or(rest, |(s, _)| s);
-            format!("src/{rest_stem}")
-        })
+        OUTPUT_DIRS
+            .contains(&first)
+            .then(|| format!("src/{}", without_extension(rest)))
     });
     let bases = [Some(stem), swapped];
     bases.iter().flatten().any(|base| {
-        CODE.iter()
-            .any(|e| sources.contains(&format!("{base}.{e}")))
-            || CODE
-                .iter()
-                .any(|e| sources.contains(&format!("{base}/index.{e}")))
+        let last = base.rsplit('/').next().unwrap_or("");
+        let directory_index = !matches!(last, "" | "." | "..");
+        CODE.iter().any(|e| {
+            sources.contains(&join(&format!("{base}.{e}")))
+                || (directory_index && sources.contains(&join(&format!("{base}/index.{e}"))))
+        })
     })
 }
 
@@ -564,7 +581,7 @@ fn manifest_targets(
                 continue;
             }
             let path = crate::ts::discover::join(&package.dir, relative);
-            if !inventoried(&path, sources) {
+            if !inventoried(&package.dir, relative, sources) {
                 gaps.push(Gap {
                     families,
                     site: format!("{manifest}:1"),
@@ -604,11 +621,28 @@ mod tests {
     #[test]
     fn a_compiled_target_is_backed_by_its_source() {
         let sources = set(&["src/cli.ts", "src/lib/index.ts"]);
-        assert!(inventoried("dist/cli.js", &sources));
-        assert!(inventoried("dist/lib/index.js", &sources));
-        assert!(inventoried("dist/lib", &sources));
-        assert!(!inventoried("dist/other.js", &sources));
-        assert!(inventoried("src/cli.ts", &sources));
+        assert!(inventoried("", "dist/cli.js", &sources));
+        assert!(inventoried("", "dist/lib/index.js", &sources));
+        assert!(inventoried("", "dist/lib", &sources));
+        assert!(!inventoried("", "dist/other.js", &sources));
+        assert!(inventoried("", "src/cli.ts", &sources));
+        let nested = set(&["packages/cli/src/cli.ts"]);
+        assert!(inventoried("packages/cli", "dist/cli.js", &nested));
+        assert!(!inventoried("packages/other", "dist/cli.js", &nested));
+        let dotted_dir = set(&["packages/cli/src/v1.ts"]);
+        assert!(!inventoried("packages/cli", "dist/v1.0/cli", &dotted_dir));
+        let dotted_real = set(&["packages/cli/src/v1.0/cli.ts"]);
+        assert!(inventoried("packages/cli", "dist/v1.0/cli", &dotted_real));
+        let absolute = set(&["src/cli.ts"]);
+        assert!(!inventoried("", "/src/cli.js", &absolute));
+        let dotted_file = set(&["dist.ts"]);
+        assert!(!inventoried("", "dist/..js", &dotted_file));
+        assert!(!inventoried("", "dist/..js", &set(&["src/index.ts"])));
+        assert!(!inventoried("", "dist/...js", &set(&["index.ts"])));
+        let parent = set(&["packages/cli/index.ts"]);
+        assert!(!inventoried("packages/cli", "..", &parent));
+        let through_file = set(&["src/tool.ts"]);
+        assert!(!inventoried("", "src/blocker.ts/../tool.js", &through_file));
     }
 
     #[test]
@@ -670,5 +704,49 @@ mod tests {
             Some("pkg/build")
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_package_target_is_backed_by_its_src_file() {
+        let root = (0_u64..)
+            .find_map(|id| {
+                let candidate = std::env::temp_dir().join(format!(
+                    "blood-anything-gaps-workspace-{}-{id}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => Some(candidate),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("creating {}: {e}", candidate.display()),
+                }
+            })
+            .expect("a fresh temp directory");
+        std::fs::create_dir_all(root.join("packages/cli/src")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/cli/package.json"),
+            "{\"name\":\"cli\",\"version\":\"1.0.0\",\"bin\":{\"cli\":\"dist/cli.js\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/cli/src/cli.ts"),
+            "export function run() { return 1 }\n",
+        )
+        .unwrap();
+        let ledger = crate::obligations::ledger(&root, Some(Lang::Ts)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            ledger
+                .obligations
+                .iter()
+                .any(|o| o.id == "export:packages/cli/src/cli.ts#run"),
+            "{:?}",
+            ledger.obligations
+        );
+        assert!(ledger.unresolved.is_empty(), "{:?}", ledger.unresolved);
     }
 }

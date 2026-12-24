@@ -1052,6 +1052,10 @@ impl Graph {
             (s.ctor, path)
         };
         let mut plan = Plan::default();
+        if runs.len() > cap {
+            runs.truncate(cap);
+            plan.capped = true;
+        }
         let taken = self.transitions.len().min(cap.saturating_sub(runs.len()));
         if taken < self.transitions.len() {
             plan.capped = true;
@@ -2385,6 +2389,45 @@ mod tests {
                 && !line.contains("checking the state"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn terminal_states_respect_the_scenario_cap() {
+        let domain = Domain {
+            ctors: (0..5).map(|n| vec![json!(n)]).collect(),
+            calls: Vec::new(),
+            ignore: Vec::new(),
+        };
+        let mut run = |cases: &[Value]| {
+            Ok(cases
+                .iter()
+                .map(|case| {
+                    Some(json!({
+                        "class": case["class"],
+                        "ctor": case["ctor"],
+                        "calls": [],
+                        "results": [{ "ok": true }],
+                        "state": { "value": case["ctor"][0] },
+                    }))
+                })
+                .collect())
+        };
+        let graph = explore(
+            "Terminal",
+            domain,
+            Bounds {
+                states: 10,
+                depth: 10,
+            },
+            &mut run,
+        )
+        .unwrap();
+
+        assert_eq!(graph.states.len(), 5);
+        let plan = graph.plan_within(2);
+        assert!(plan.capped);
+        assert_eq!(plan.runs.len(), 2);
+        assert_eq!(plan.runs, vec![(0, Vec::new()), (1, Vec::new())]);
     }
 
     #[test]

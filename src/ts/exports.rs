@@ -1635,6 +1635,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_export_name_that_is_not_an_identifier_stays_in_js() {
+        let source = "const f = (n: number): number => n\nexport { f as \"x'] = 1; run(); //\" }\n";
+        let found = exported_functions("a.ts", source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].blocker.as_deref(),
+            Some("its export name is not a JavaScript identifier")
+        );
+    }
+
+    #[test]
     fn reads_function_and_arrow_exports() {
         let found = exported_functions(
             "a.ts",

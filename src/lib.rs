@@ -67,6 +67,8 @@ pub mod fuzz;
 pub mod gate;
 pub mod gate_answer;
 pub mod gate_settings;
+#[cfg(test)]
+mod generated_names_tests;
 pub mod go;
 pub mod guard;
 pub mod harness;

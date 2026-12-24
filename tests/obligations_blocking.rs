@@ -1320,6 +1320,103 @@ fn check_fails_while_something_blocks_and_passes_once_it_is_decided() {
 }
 
 #[test]
+fn size_command_writes_a_decision_that_the_reader_accepts() {
+    let root = repo("ts-cli", "cli-size");
+    let repo_arg = root.to_str().unwrap();
+    let done = run(&[
+        "obligations",
+        "size",
+        "src/cli.ts",
+        "--max",
+        "6.5",
+        "--reason",
+        "the parser has no equivalent crate",
+        "--repo",
+        repo_arg,
+    ]);
+    assert!(done.status.success(), "{}", out(&done));
+    assert!(
+        out(&done).contains("Allowed src/cli.ts up to 6.5x under ADR-001"),
+        "{}",
+        out(&done)
+    );
+    let decisions = get(&root, DECISIONS_FILE);
+    for text in [
+        "[[size]]",
+        "adr = \"ADR-001\"",
+        "reason = \"the parser has no equivalent crate\"",
+        "unit = \"src/cli.ts\"",
+        "max = 6.5",
+    ] {
+        assert!(decisions.contains(text), "{text}\n{decisions}");
+    }
+    let adr = get(&root, ADR_FILE);
+    assert!(adr.contains("`src/cli.ts`"), "{adr}");
+    // Reading the standing reads and validates every decision, including this size entry.
+    standing(&root).unwrap();
+}
+
+#[test]
+fn size_command_rejects_a_max_at_or_below_the_normal_limit_without_writing() {
+    for (tag, max) in [("cli-size-equal", "3"), ("cli-size-below", "2.5")] {
+        let root = repo("ts-cli", tag);
+        let done = run(&[
+            "obligations",
+            "size",
+            "src/cli.ts",
+            "--max",
+            max,
+            "--reason",
+            "too small",
+            "--repo",
+            root.to_str().unwrap(),
+        ]);
+        assert_eq!(done.status.code(), Some(2), "{}", out(&done));
+        assert!(out(&done).contains("greater than 3"), "{}", out(&done));
+        nothing_written(&root);
+    }
+}
+
+#[test]
+fn size_command_uses_an_adapter_root_from_the_crate_manifest() {
+    let outer = scratch("cli-size-adapter");
+    let adapter = outer.join("adapter");
+    let crate_dir = adapter.join("blood/unit-rs");
+    put(&adapter, "src/unit.py", "value = 1\n");
+    put(
+        &crate_dir,
+        blood_anything::bridge::MANIFEST,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "schema": blood_anything::bridge::SCHEMA,
+            "root": "../..",
+            "unit": "src/unit.py",
+            "language": "python",
+            "kind": "pyo3",
+            "crate_name": "unit_rs",
+            "exports": []
+        }))
+        .unwrap(),
+    );
+
+    let done = run(&[
+        "obligations",
+        "size",
+        "--crate-dir",
+        crate_dir.to_str().unwrap(),
+        "--max",
+        "8",
+        "--reason",
+        "the adapter needs the original parser",
+    ]);
+    assert!(done.status.success(), "{}", out(&done));
+    let decisions = get(&adapter, DECISIONS_FILE);
+    assert!(decisions.contains("unit = \"src/unit.py\""), "{decisions}");
+    assert!(adapter.join(ADR_FILE).is_file());
+    assert!(!outer.join(DECISIONS_FILE).exists());
+    standing(&adapter).unwrap();
+}
+
+#[test]
 fn check_json_has_a_schema_and_the_blocking_items() {
     let root = repo("ts-cli", "cli-json");
     let o = run(&["obligations", root.to_str().unwrap(), "--check", "--json"]);

@@ -1627,6 +1627,7 @@ fn reads_static_field(
 struct ExportScope<'a> {
     qualified: &'a str,
     class: &'a str,
+    generic_owner: bool,
     path: &'a str,
     source: &'a str,
     fields: &'a [String],
@@ -1634,14 +1635,26 @@ struct ExportScope<'a> {
     project_alias_collisions: &'a std::collections::HashSet<String>,
 }
 
+/// Whether a written type names the declaring type (unqualified or qualified, possibly nested in
+/// generics/arrays/nullable): `Point`, `Ns.Point`, `List<Point>`. The wrapper's static class reuses
+/// the owner's name, so such a signature would refer to the wrapper class and fail to compile.
+fn type_names_owner(ty: &str, class: &str) -> bool {
+    let class = class.trim_start_matches('@');
+    ty.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '@' || c == '.'))
+        .flat_map(|part| part.split('.'))
+        .any(|part| part.trim_start_matches('@') == class)
+}
+
 fn class_type_parameters(method: Node<'_>, source: &str) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     let mut ancestor = method.parent();
     while let Some(node) = ancestor {
-        if node.kind() == "class_declaration"
-            && let Some(parameters) = named_children(node)
-                .into_iter()
-                .find(|child| child.kind() == "type_parameter_list")
+        if matches!(
+            node.kind(),
+            "class_declaration" | "struct_declaration" | "record_declaration"
+        ) && let Some(parameters) = named_children(node)
+            .into_iter()
+            .find(|child| child.kind() == "type_parameter_list")
         {
             syntax::walk(parameters, |parameter| {
                 if parameter.kind() == "identifier" {
@@ -1752,6 +1765,19 @@ fn method_export(method: Node, scope: &ExportScope<'_>, out: &mut Vec<ExportedFn
             blocker.get_or_insert(reason);
             "unknown".into()
         });
+    if params.iter().any(|p| {
+        p.native_type
+            .as_deref()
+            .is_some_and(|ty| type_names_owner(ty, scope.class))
+    }) || type_names_owner(&ret, scope.class)
+    {
+        blocker.get_or_insert_with(|| {
+            format!(
+                "takes or returns its own type `{}`, which the wrapper replaces with a static class of the same name",
+                scope.class
+            )
+        });
+    }
     if blocker.is_none() {
         blocker = reads_static_field(method, source, scope.class, scope.fields);
     }
@@ -1759,6 +1785,12 @@ fn method_export(method: Node, scope: &ExportScope<'_>, out: &mut Vec<ExportedFn
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
         blocker =
             super::effects::function_reason(super::Lang::Csharp, &names, text(method, source));
+    }
+    if blocker.is_none() && scope.generic_owner {
+        blocker = Some(
+            "is a static method of a generic type, whose instantiation the bridge cannot select"
+                .into(),
+        );
     }
     // Effect classification needs the type the alias denotes, while the manifest and generated
     // wrapper must retain the spelling from the source signature.
@@ -2124,7 +2156,7 @@ fn collect(
                     active_project_alias_collisions.insert(alias.name);
                 }
             }
-            "class_declaration" => {
+            "class_declaration" | "struct_declaration" | "record_declaration" => {
                 if !modifiers(child, source).iter().any(|m| m == "public") {
                     continue;
                 }
@@ -2139,6 +2171,9 @@ fn collect(
                 } else {
                     format!("{namespace}.{class}")
                 };
+                let generic_owner = named_children(child)
+                    .iter()
+                    .any(|c| c.kind() == "type_parameter_list");
                 if let Some(body) = child.child_by_field_name("body") {
                     let fields = static_mutable_fields(body, source);
                     for member in named_children(body) {
@@ -2148,6 +2183,7 @@ fn collect(
                                 &ExportScope {
                                     qualified: &qualified,
                                     class: &class,
+                                    generic_owner,
                                     path,
                                     source,
                                     fields: &fields,
@@ -2581,6 +2617,54 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("type `Row`"))
         );
+    }
+
+    #[test]
+    fn generic_struct_and_record_owners_are_blocked() {
+        let src = "public struct Box<T> { public static int One() => 1; }\n\
+                   public record Bag<T> { public static int Two() => 2; }";
+        let fns = exports("Api.cs", src);
+        assert_eq!(fns.len(), 2, "{fns:?}");
+        for f in &fns {
+            assert!(
+                f.blocker
+                    .as_deref()
+                    .is_some_and(|r| r.contains("generic type")),
+                "{f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn struct_type_parameters_hide_aliases() {
+        let src = "using Row = System.Collections.Generic.List<int>;\n\
+                   public struct Box<Row> { public static Row Echo(Row value) => value; }";
+        let f = &exports("Api.cs", src)[0];
+        assert_eq!(f.params[0].ts_type, "unknown");
+        assert_eq!(f.returns, "unknown");
+        assert!(
+            f.blocker
+                .as_deref()
+                .is_some_and(|r| r.contains("type `Row`"))
+        );
+    }
+
+    #[test]
+    fn record_methods_that_use_the_declaring_type_are_blocked() {
+        SHAPES.with(|shapes| {
+            shapes
+                .borrow_mut()
+                .insert("Point".into(), Some(vec![("X".into(), "double".into())]));
+        });
+        let src = "public record Point(double X) { public static Point Echo(Point p) => p; }";
+        let f = &exports("Api.cs", src)[0];
+        assert!(
+            f.blocker
+                .as_deref()
+                .is_some_and(|r| r.contains("own type `Point`")),
+            "{f:?}"
+        );
+        SHAPES.with(|shapes| shapes.borrow_mut().clear());
     }
 
     #[test]
@@ -3766,6 +3850,27 @@ mod tests {
                 .contains("`Holder.Amount` uses `decimal`")
         );
         SHAPES.with(|s| s.borrow_mut().clear());
+    }
+
+    #[test]
+    fn public_static_methods_of_structs_and_records_are_exports() {
+        let src = "namespace Calc;\n\
+                   public readonly struct MathUtil { public static int Add(int a, int b) => a + b; }\n\
+                   public record Helpers { public static string Shout(string text) => text.ToUpper(); }\n\
+                   public record struct Pair { public static int One(int value) => value; }\n";
+        let fns = exports("Api.cs", src);
+        assert_eq!(fns.len(), 3, "{fns:?}");
+        let find = |name: &str| fns.iter().find(|f| f.name == name).unwrap();
+        for (name, prototype, ts) in [
+            ("Add", "Calc.MathUtil.Add(int a, int b)", "int"),
+            ("Shout", "Calc.Helpers.Shout(string text)", "string"),
+            ("One", "Calc.Pair.One(int value)", "int"),
+        ] {
+            let f = find(name);
+            assert_eq!(f.prototype.as_deref(), Some(prototype), "{f:?}");
+            assert_eq!(f.returns, ts, "{f:?}");
+            assert_eq!(f.blocker, None, "{f:?}");
+        }
     }
 
     #[test]

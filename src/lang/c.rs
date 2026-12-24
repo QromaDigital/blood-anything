@@ -466,7 +466,8 @@ fn declared(node: Node, base: &str, source: &str) -> (String, Option<String>) {
 }
 
 /// Whether an abstract function declarator is `(n)`: one bare name. `int (n)` declares an `n`, and
-/// the grammar cannot tell it from a function that takes an `n`.
+/// the grammar cannot tell it from a function that takes an `n`. It is one when `n` is a typedef
+/// of this file or of the project.
 fn names_one_word(decl: Node, source: &str) -> bool {
     let params: Vec<Node> = decl
         .child_by_field_name("parameters")
@@ -482,9 +483,16 @@ fn names_one_word(decl: Node, source: &str) -> bool {
     // `(__attribute__((unused)) n)` and `(n [[maybe_unused]])` still name one word.
     parts.retain(|p| {
         !matches!(p.kind(), "attribute_specifier" | "attribute_declaration")
-            || !keeps_type(text(*p, source))
+            || !keeps_type(&syntax::text_without_comments(*p, source))
     });
-    parts.len() == 1 && parts[0].kind() == "type_identifier"
+    let [word] = parts.as_slice() else {
+        return false;
+    };
+    let name = text(*word, source);
+    word.kind() == "type_identifier"
+        && !TYPEDEFS.with(|t| t.borrow().contains_key(name))
+        && !STRUCTS.with(|s| s.borrow().contains_key(name))
+        && !typedef_before(decl, name, source, false)
 }
 
 /// Whether no attribute in `__attribute__((unused))` or `[[gnu::unused]]` can change the type it
@@ -663,6 +671,74 @@ fn collect_typedefs_in(root: Node, source: &str, out: &mut HashMap<String, Strin
             }
         }
     });
+}
+
+/// Whether a file-scope `typedef` written before `at` declares `name`. With `certain`, one that
+/// depends on a condition nobody evaluated does not count, unless `at` depends on it too.
+fn typedef_before(at: Node, name: &str, source: &str, certain: bool) -> bool {
+    let root = std::iter::successors(Some(at), |n| n.parent())
+        .last()
+        .unwrap_or(at);
+    declares_type(root, at.start_byte(), name, source, certain)
+}
+
+/// Whether a `typedef` in `scope`, or in a block of it that is not `#if 0`, declares `name` before
+/// `end`.
+fn declares_type(scope: Node, end: usize, name: &str, source: &str, certain: bool) -> bool {
+    let holds_end = |n: Node| n.start_byte() < end && end < n.end_byte();
+    let conditional = matches!(
+        scope.kind(),
+        "preproc_if" | "preproc_ifdef" | "preproc_elif" | "preproc_elifdef"
+    );
+    let alternative = scope.child_by_field_name("alternative");
+    let condition = scope.child_by_field_name("condition").map(|c| {
+        text(c, source).trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+    });
+    named_children(scope)
+        .into_iter()
+        .take_while(|n| n.start_byte() < end)
+        .filter(|n| {
+            // `#if 0` leaves only its `#else`, and `#if 1` leaves it out.
+            let other = alternative.is_some_and(|alt| alt.id() == n.id());
+            match condition {
+                Some("0") => other,
+                Some("1") => !other,
+                _ if !certain || !conditional => true,
+                _ if other => holds_end(*n),
+                _ => holds_end(scope) && !alternative.is_some_and(holds_end),
+            }
+        })
+        .any(|n| match n.kind() {
+            "type_definition" if n.end_byte() <= end => {
+                let mut cursor = n.walk();
+                n.children_by_field_name("declarator", &mut cursor)
+                    .any(|decl| declared_type(decl, source) == Some(name))
+            }
+            "preproc_if"
+            | "preproc_ifdef"
+            | "preproc_else"
+            | "preproc_elif"
+            | "preproc_elifdef"
+            | "linkage_specification"
+            | "declaration_list" => declares_type(n, end, name, source, certain),
+            _ => false,
+        })
+}
+
+/// The name a `typedef` declarator gives: the `Callback` of `typedef int (*Callback)(int);`.
+fn declared_type<'s>(decl: Node, source: &'s str) -> Option<&'s str> {
+    std::iter::successors(Some(decl), |n| {
+        n.child_by_field_name("declarator").or_else(|| {
+            named_children(*n).into_iter().rfind(|c| {
+                !matches!(
+                    c.kind(),
+                    "comment" | "attribute_declaration" | "attribute_specifier"
+                )
+            })
+        })
+    })
+    .find(|n| n.kind() == "type_identifier")
+    .map(|n| text(n, source))
 }
 
 /// The fields of a struct definition as written, when each is a plain named field (no
@@ -1575,7 +1651,8 @@ const VARIADIC: &str = "is variadic";
 const OLD_STYLE: &str = "has an old-style (K&R) parameter list, where C passes `char` and `short` as `int` and `float` as `double`";
 
 /// Whether `param` is the `a` of `int f(a) { return a; }`, an `int` without a declaration. The
-/// grammar reads it as an unnamed parameter of type `a`, but the body uses it as a value.
+/// grammar reads it as an unnamed parameter of type `a`, but the body uses it as a value. When `a`
+/// is a typedef, it is the type, and the value is a local of the same name.
 fn undeclared(param: Node, function: Node, source: &str) -> bool {
     let parts = named_children(param);
     let ([only], Some(body)) = (parts.as_slice(), function.child_by_field_name("body")) else {
@@ -1586,7 +1663,9 @@ fn undeclared(param: Node, function: Node, source: &str) -> bool {
         used |=
             n.kind() == "identifier" && text(n, source) == text(*only, source) && !sized_type(n);
     });
-    only.kind() == "type_identifier" && used
+    only.kind() == "type_identifier"
+        && used
+        && !typedef_before(param, text(*only, source), source, true)
 }
 
 /// Whether `n` is the `T` of `sizeof(T)` or `sizeof(T[2])`, which the grammar reads as a value even
@@ -2247,7 +2326,8 @@ mod tests {
              int sized(T) { return sizeof(T) + sizeof(T[2]); }\n\
              int both(a) { return sizeof(a) + a; }\n\
              int bound(a) { return sizeof(int[a]); }\n\
-             int plain(a) { return sizeof a; }\n",
+             int plain(a) { return sizeof a; }\n\
+             int shadowed(T) { int T = 1; return T; }\n",
         );
         let kept: Vec<(&str, bool)> = found
             .iter()
@@ -2265,9 +2345,43 @@ mod tests {
                 ("sized", false),
                 ("both", true),
                 ("bound", true),
-                ("plain", true)
+                ("plain", true),
+                ("shadowed", false)
             ]
         );
+        // With the project's typedefs read, `shadowed` takes its one `int` across.
+        TYPEDEFS.with(|t| t.borrow_mut().insert("T".into(), "int".into()));
+        let typed = exports(
+            "t.c",
+            "typedef int T;\nint shadowed(T) { int T = 1; return T; }\n",
+        );
+        TYPEDEFS.with(|t| t.borrow_mut().remove("T"));
+        assert_eq!(typed[0].params.len(), 1);
+        assert!(typed[0].blocker.is_none() && crosses_abi(&typed[0]));
+        // A `typedef` that is not compiled leaves the parameter an undeclared `int`.
+        for (before, old) in [
+            ("#if 0\ntypedef float a;\n#endif\n", true),
+            ("#if (0)\ntypedef float a;\n#endif\n", true),
+            ("#if (A) || (0)\ntypedef float a;\n#endif\n", true),
+            ("#if (/* off */ 0)\ntypedef float a;\n#endif\n", true),
+            ("#if 1\nint x;\n#else\ntypedef float a;\n#endif\n", true),
+            ("#if 0\nint x;\n#else\ntypedef float a;\n#endif\n", false),
+            ("#if 1\ntypedef float a;\n#endif\n", false),
+            ("#ifndef A_H\n#define A_H\ntypedef float a;\n#endif\n", true),
+            // The function is under the same condition, or in the other branch of it.
+            ("#ifdef A\ntypedef float a;\n", false),
+            ("#ifdef A\ntypedef float a;\n#else\n", true),
+            ("#ifdef A\nint x;\n#else\ntypedef float a;\n", false),
+        ] {
+            let open = before.matches("#if").count() - before.matches("#endif").count();
+            let close = "#endif\n".repeat(open);
+            let found = exports(
+                "off.c",
+                &format!("{before}int f(a) {{ return a; }}\n{close}"),
+            );
+            let blocked = found[0].blocker.as_deref() == Some(OLD_STYLE);
+            assert_eq!(blocked, old, "{before}");
+        }
         assert!(found[2].blocker.is_none() && found[3].blocker.is_none());
         assert!(!crosses_abi(&found[0]) && crosses_abi(&found[3]));
     }
@@ -2519,9 +2633,10 @@ mod tests {
              int short_form(int (__attribute((unused)) n)) { return 0; }\n\
              int two(int (__attribute__(( unused, __deprecated__ )) n)) { return 0; }\n\
              int c23(int (n [[maybe_unused]])) { return 0; }\n\
-             int scoped(int (n [[gnu::unused]])) { return 0; }\n",
+             int scoped(int (n [[gnu::unused]])) { return 0; }\n\
+             int noted(int (__attribute__((unused /* not read */)) n)) { return 0; }\n",
         );
-        assert_eq!(found.len(), 5);
+        assert_eq!(found.len(), 6);
         for f in &found {
             assert_eq!(f.blocker, None, "{}", f.name);
             assert_eq!(
@@ -2540,9 +2655,15 @@ mod tests {
              int two(int (int a, int b)) { return 0; }\n\
              int wide(int (__attribute__((vector_size(16))) n)) { return 0; }\n\
              int mixed(int (__attribute__((unused, vector_size(16))) n)) { return 0; }\n\
-             int (accept(int (void))) { return 0; }\n",
+             int (accept(int (void))) { return 0; }\n\
+             typedef int Word;\n\
+             int (typed(int (Word))) { return 0; }\n\
+             typedef int (*Callback)(int);\n\
+             int nested(int (Callback)) { return 0; }\n\
+             typedef int (*Marked [[deprecated]])(int);\n\
+             int marked(int (Marked)) { return 0; }\n",
         );
-        assert_eq!(found.len(), 7);
+        assert_eq!(found.len(), 10);
         for f in &found {
             assert_eq!(
                 f.blocker.as_deref(),
@@ -2551,6 +2672,14 @@ mod tests {
                 f.name
             );
         }
+        // A typedef that comes later, or inside a function, does not name the type here.
+        let found = exports(
+            "late.c",
+            "int first(int (Word)) { typedef int Local; return 0; }\n\
+             typedef int Word;\n\
+             int second(int (Local)) { return 0; }\n",
+        );
+        assert!(found.iter().all(|f| f.blocker.is_none()));
         assert!(defines_main("int (main)(void) { return 0; }\n"));
         let found = exports(
             "a.c",

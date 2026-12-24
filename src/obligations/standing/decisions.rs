@@ -1,5 +1,6 @@
 //! The human decisions: `blood/obligations-decisions.toml`, outside the regenerated registry. The
-//! tool writes it (`obligations waive`, `obligations attest`) and a person can read and fix it.
+//! tool writes it (`obligations waive`, `obligations attest`, `obligations size`) and a person can
+//! read and fix it.
 //!
 //! ```toml
 //! [[waive]]

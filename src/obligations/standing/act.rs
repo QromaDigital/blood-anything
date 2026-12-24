@@ -1,5 +1,6 @@
-//! The two acts of a person: waiving obligations (`waive`) and attesting families (`attest`).
-//! Each writes the decision to `blood/DECISIONS.md` first, then the entry of
+//! The acts of a person: waiving obligations (`waive`), attesting families (`attest`) and
+//! allowing a larger port (`size`). Each writes the decision to `blood/DECISIONS.md` first, then
+//! the entry of
 //! `blood/obligations-decisions.toml` that cites it: an entry without an ADR would be refused on
 //! reading. A refusal writes nothing; what is written is written under the repository's file
 //! guard, one command at a time (`blood/.blood-anything/obligations.lock`).
@@ -77,6 +78,14 @@ pub struct Waived {
 pub struct Attested {
     pub adr: String,
     pub families: Vec<Family>,
+}
+
+/// What a `size` decision wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SizeAllowed {
+    pub adr: String,
+    pub unit: String,
+    pub max: f64,
 }
 
 /// Waives obligations. An argument equal to an id the repository knows (an obligation, a wildcard
@@ -319,6 +328,83 @@ pub fn attest(repo: &Path, families: &[Family], reason: &str) -> Result<Attested
     })
 }
 
+/// Allows the Blood port of `unit` to take up to `max` times the original's lines, plus the fixed
+/// allowance used by `gate`. The unit is named exactly as the crate's `blood-anything.json` names
+/// it. A bad unit, reason or maximum is refused before the repository lock or either file is
+/// written.
+pub fn size(repo: &Path, unit: &str, max: f64, reason: &str) -> Result<SizeAllowed> {
+    if let Some(fault) = decisions::reason_fault(reason) {
+        bail!("{fault}");
+    }
+    if unit.trim().is_empty() {
+        bail!("nothing to allow: name the unit as its blood-anything.json does");
+    }
+    if unit.contains('\n')
+        || unit.contains('\r')
+        || unit.chars().any(|c| c.is_control() && c != '\t')
+    {
+        bail!("the unit must be printable text on one line");
+    }
+    let cap = crate::gate::MAX_GROWTH;
+    if !max.is_finite() || max <= cap {
+        bail!("the maximum must be a number greater than {cap}");
+    }
+
+    let root = crate::walk::resolve_root(repo)?;
+    let units = super::super::evidence::sources::unit_names(&root);
+    if !units.is_empty() && !units.contains(unit) {
+        let valid = units
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("unknown unit `{unit}`; valid unit names are: {valid}");
+    }
+    // When no lock exists yet, refuse a malformed decisions file without creating the lock or
+    // its parent folder. Read it again under the lock: that read is authoritative if another
+    // command already had (or creates) the lock and changes the file while this command waits.
+    if !root.join(LOCK_FILE).is_file() {
+        decisions::read(&root)?;
+    }
+    let _turn = lock(&root)?;
+    // Refuse an invalid file before adding a decision to it. Unlike `waive` and `attest`, a size
+    // decision does not need to list the repository's obligations.
+    decisions::read(&root)?;
+
+    let existing = adr::read(&root)?;
+    let id = adr::next_id(existing.as_deref());
+    let date = adr::today();
+    let record = adr::Record {
+        title: &format!("Allow `{unit}` a larger port"),
+        context: &format!(
+            "the Blood port of `{unit}` needs more than {cap} times the original's lines, plus the fixed allowance"
+        ),
+        decision: &format!(
+            "allow up to {max} times the original's lines, because {}",
+            reason.trim()
+        ),
+        consequences: "`gate` accepts the unit's `size` check only while the port stays within this limit; a larger port still fails",
+    };
+    let section = adr::with_section(existing.as_deref(), &id, &date, &record);
+    adr::verify(existing.as_deref(), &section, &id, &[unit])?;
+
+    let mut doc = open_doc(&root)?;
+    let mut table = Table::new();
+    table["adr"] = value(id.as_str());
+    table["date"] = value(date.as_str());
+    table["reason"] = value(reason.trim());
+    table["unit"] = value(unit);
+    table["max"] = value(max);
+    push(&mut doc, "size", table);
+
+    commit(&root, &id, &section, &doc)?;
+    Ok(SizeAllowed {
+        adr: id,
+        unit: unit.to_string(),
+        max,
+    })
+}
+
 /// Is `arg` the exact id of something the repository knows: an obligation of the registry, a
 /// wildcard that was read, or an id already waived? Then it is never a pattern, whether it
 /// blocks or not: a `*` in an id (a route `/files/*`) is part of it.
@@ -551,6 +637,25 @@ pub(super) fn write(root: &Path, rel: &str, text: &str, names: TempNames) -> Res
 mod tests {
     use super::*;
 
+    fn bridge_manifest(root: &Path, unit: &str) {
+        let crate_dir = root.join("blood/unit-rs");
+        fs::create_dir_all(&crate_dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": "../..",
+            "unit": unit,
+            "language": "python",
+            "kind": "pyo3",
+            "crate_name": "unit_rs",
+            "exports": []
+        });
+        fs::write(
+            crate_dir.join(crate::bridge::MANIFEST),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn a_star_matches_any_run_of_characters_and_nothing_else_does() {
         assert!(glob("export:*", "export:a.ts#f"));
@@ -719,6 +824,59 @@ mod tests {
             doc.get("schema").and_then(|s| s.as_str()),
             Some("blood-anything/decisions@1")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_preserves_the_manifest_unit_key_exactly() {
+        let root = scratch("size-whitespace");
+        let unit = " src/unit.py ";
+        bridge_manifest(&root, unit);
+
+        let allowed = size(&root, unit, 4.0, "the parser needs more code").unwrap();
+
+        assert_eq!(allowed.unit, unit);
+        let decisions = decisions::read(&root).unwrap();
+        assert_eq!(
+            decisions.size(unit).map(|entry| entry.unit.as_str()),
+            Some(unit)
+        );
+        assert!(decisions.size(unit.trim()).is_none());
+        let journal = fs::read_to_string(root.join(adr::ADR_FILE)).unwrap();
+        assert!(journal.contains("` src/unit.py `"), "{journal}");
+        let toml = fs::read_to_string(root.join(DECISIONS_FILE)).unwrap();
+        assert!(toml.contains("unit = \" src/unit.py \""), "{toml}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_rejects_an_unknown_manifest_unit_before_locking() {
+        let root = scratch("size-unknown");
+        bridge_manifest(&root, "src/unit.py");
+
+        let err = size(&root, "src/other.py", 4.0, "the parser needs more code")
+            .expect_err("the unit is not in a repository crate manifest");
+        let message = format!("{err:#}");
+
+        assert!(message.contains("unknown unit `src/other.py`"), "{message}");
+        assert!(message.contains("`src/unit.py`"), "{message}");
+        assert!(!root.join(LOCK_FILE).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_decisions_do_not_create_lock_artifacts() {
+        let root = scratch("size-malformed-decisions");
+        let decisions_file = root.join(DECISIONS_FILE);
+        fs::create_dir_all(decisions_file.parent().unwrap()).unwrap();
+        fs::write(&decisions_file, "[[size]\n").unwrap();
+
+        let err = size(&root, "src/unit.py", 4.0, "the parser needs more code")
+            .expect_err("the malformed decisions file is refused");
+
+        assert!(format!("{err:#}").contains("invalid blood/obligations-decisions.toml"));
+        assert!(!root.join(LOCK_FILE).exists());
+        assert!(!root.join("blood/.blood-anything").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

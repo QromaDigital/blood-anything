@@ -7884,14 +7884,17 @@ fn refresh_no_batch_does_not_remove_a_file_outside_the_java_folder() {
     std::fs::write(&victim, "keep me").unwrap();
     let manifest = dir.join(bridge::MANIFEST);
     let text = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(
-        &manifest,
-        text.replace("\"spaced\"", "\"../../../../../Victim\""),
-    )
-    .unwrap();
-
-    bridge::drop_batches(&dir, &[]).unwrap();
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    let path = "\"../../../../../Victim\"";
+    for bad in [
+        text.replace("\"spaced\"", path),
+        text.replace("\"function\": \"spaced\"", &format!("\"function\": {path}")),
+    ] {
+        assert_ne!(bad, text);
+        std::fs::write(&manifest, bad).unwrap();
+        let err = format!("{:#}", bridge::drop_batches(&dir, &[]).unwrap_err());
+        assert!(err.contains("invalid"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    }
 }
 
 /// A crate bridged under a repository whose own `Cargo.toml` is a workspace builds on its own:
