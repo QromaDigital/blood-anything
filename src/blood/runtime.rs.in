@@ -338,10 +338,14 @@ mod native {
     use super::*;
     use std::cell::RefCell;
     use std::ffi::{CStr, c_char};
+    #[cfg(not(target_os = "android"))]
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    #[cfg(not(target_os = "android"))]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::sync::{LazyLock, OnceLock};
 
+    #[cfg(not(target_os = "android"))]
     static LIBRARY: &[u8] =
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/.blood-anything/port.cdylib"));
 
@@ -382,6 +386,7 @@ mod native {
 
     /// The user's own cache folder: a shared one would let another account swap the library
     /// between the comparison and the load.
+    #[cfg(not(target_os = "android"))]
     fn cache() -> Option<PathBuf> {
         let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         if cfg!(windows) {
@@ -393,6 +398,14 @@ mod native {
         .map(|dir| dir.join("blood-anything").join("ports"))
     }
 
+    /// An app may not load a library it wrote itself, so `build --profile android` installs the port
+    /// next to the JNI library and the linker finds it by name.
+    #[cfg(target_os = "android")]
+    fn unpack() -> std::io::Result<PathBuf> {
+        Ok(PathBuf::from("lib{NAMESPACE}.so"))
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn unpack() -> std::io::Result<PathBuf> {
         let hash = LIBRARY.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
@@ -425,10 +438,12 @@ mod native {
         Ok(file)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn same(file: &Path) -> bool {
         std::fs::read(file).is_ok_and(|bytes| bytes == LIBRARY)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn write(dir: &Path, file: &Path) -> std::io::Result<()> {
         let part = dir.join(format!(
             "{}.{}.{:?}.part",

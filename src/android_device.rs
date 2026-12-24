@@ -96,6 +96,25 @@ impl Device {
         Ok(Some(std::fs::read_to_string(local)?))
     }
 
+    /// Whether the device runs Blood ports: ARM64, or an emulator image that translates it.
+    fn runs_blood(&self) -> Result<()> {
+        let runs = adb(
+            Some(&self.serial),
+            &["shell", "getprop", "ro.product.cpu.abilist"],
+            "device ABIs",
+            Duration::from_secs(10),
+        )?;
+        let arm64 = crate::android::Abi::Arm64.name();
+        if !runs.trim().split(',').any(|abi| abi == arm64) {
+            bail!(
+                "Blood compiles for {arm64} only on Android, and this device runs {}; use a 64-bit \
+                 ARM phone, or an emulator with Android 11 or newer",
+                runs.trim()
+            );
+        }
+        Ok(())
+    }
+
     fn abi(&self) -> Result<String> {
         let out = adb(
             Some(&self.serial),
@@ -316,6 +335,213 @@ fn tool(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A throwaway app around the driver. ART loads a translated library only inside an app, and the
+/// two libraries of a Blood port find each other there as they do in the app that ships them.
+struct App<'a> {
+    device: &'a Device,
+    name: String,
+}
+
+impl Drop for App<'_> {
+    fn drop(&mut self) {
+        let _ = adb(
+            Some(&self.device.serial),
+            &["uninstall", &self.name],
+            "uninstall the test app",
+            Duration::from_secs(60),
+        );
+    }
+}
+
+impl<'a> App<'a> {
+    /// Packages the classes `package` left in `work`, and `libraries`, and installs the app.
+    fn install(device: &'a Device, work: &Path, libraries: &[&Path]) -> Result<Self> {
+        let (d8, android_jar) = sdk_tools()?;
+        let tools = d8.parent().context("d8 has no folder")?;
+        let script = |name: &str| {
+            tools.join(if cfg!(windows) {
+                format!("{name}.bat")
+            } else {
+                name.to_string()
+            })
+        };
+        let abi = crate::android::Abi::Arm64.name();
+        // Unique per run, as two hosts may share a device.
+        let app = Self {
+            device,
+            name: format!(
+                "bloodanything.run{}",
+                device
+                    .dir
+                    .rsplit("blood-anything-")
+                    .next()
+                    .unwrap_or("0")
+                    .replace('-', "_")
+            ),
+        };
+
+        let source = work.join("BloodAnythingRunner.java");
+        std::fs::write(&source, include_str!("android/BloodAnythingRunner.java"))?;
+        let classes = work.join("driver-classes.jar");
+        let classpath = std::env::join_paths([&classes, &android_jar])?;
+        let runner = work.join("runner");
+        std::fs::create_dir_all(&runner)?;
+        tool(
+            Command::new("javac")
+                .args(["--release", "11", "-encoding", "UTF-8", "-cp"])
+                .arg(classpath)
+                .arg("-d")
+                .arg(&runner)
+                .arg(&source),
+            "javac (test app)",
+        )?;
+        let runner_jar = work.join("runner.jar");
+        tool(
+            Command::new("jar")
+                .arg("cf")
+                .arg(&runner_jar)
+                .arg("-C")
+                .arg(&runner)
+                .arg("."),
+            "jar (test app)",
+        )?;
+        // The driver is dexed already, so the runner goes in as the app's second dex file.
+        let runner_dex = work.join("runner-dex");
+        std::fs::create_dir_all(&runner_dex)?;
+        let min_api = crate::android::BLOOD_MIN_API.to_string();
+        tool(
+            Command::new(&d8)
+                .args(["--min-api", &min_api, "--lib"])
+                .arg(&android_jar)
+                .arg("--classpath")
+                .arg(&classes)
+                .arg("--output")
+                .arg(&runner_dex)
+                .arg(&runner_jar),
+            "d8 (test app)",
+        )?;
+
+        let files = work.join("app");
+        let native = files.join("lib").join(abi);
+        std::fs::create_dir_all(&native)?;
+        std::fs::copy(work.join("dex/classes.dex"), files.join("classes.dex"))?;
+        std::fs::copy(runner_dex.join("classes.dex"), files.join("classes2.dex"))?;
+        for library in libraries {
+            let name = library.file_name().context("a library without a name")?;
+            std::fs::copy(library, native.join(name))
+                .with_context(|| format!("reading {}", library.display()))?;
+        }
+        let manifest = work.join("AndroidManifest.xml");
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{name}">
+  <application android:hasCode="true" android:extractNativeLibs="true"/>
+  <instrumentation android:name="bloodanything.BloodAnythingRunner" android:targetPackage="{name}"/>
+</manifest>
+"#,
+                name = app.name
+            ),
+        )?;
+        let unaligned = work.join("unaligned.apk");
+        tool(
+            Command::new(tools.join("aapt2"))
+                .arg("link")
+                .arg("-I")
+                .arg(&android_jar)
+                .arg("--manifest")
+                .arg(&manifest)
+                .args([
+                    "--min-sdk-version",
+                    &min_api,
+                    "--target-sdk-version",
+                    "35",
+                    "-o",
+                ])
+                .arg(&unaligned),
+            "aapt2 (test app)",
+        )?;
+        tool(
+            Command::new("jar")
+                .arg("ufM")
+                .arg(&unaligned)
+                .arg("-C")
+                .arg(&files)
+                .arg("."),
+            "jar (test app)",
+        )?;
+        let apk = work.join("driver.apk");
+        tool(
+            Command::new(tools.join("zipalign"))
+                .args(["-f", "4"])
+                .arg(&unaligned)
+                .arg(&apk),
+            "zipalign (test app)",
+        )?;
+        // Android installs signed apps only. The key signs this one app, and protects nothing.
+        let key = work.join("key.p12");
+        let password = "blood-anything";
+        tool(
+            Command::new("keytool")
+                .args([
+                    "-genkeypair",
+                    "-alias",
+                    "test",
+                    "-keyalg",
+                    "RSA",
+                    "-dname",
+                    "CN=test",
+                ])
+                .args(["-storetype", "PKCS12", "-storepass", password, "-keystore"])
+                .arg(&key),
+            "keytool (test app)",
+        )?;
+        tool(
+            Command::new(script("apksigner"))
+                .args(["sign", "--ks-pass", &format!("pass:{password}"), "--ks"])
+                .arg(&key)
+                .arg(&apk),
+            "apksigner (test app)",
+        )?;
+        adb(
+            Some(&device.serial),
+            &["install", "-t", "--abi", abi, &apk.to_string_lossy()],
+            "install the test app",
+            Duration::from_secs(180),
+        )?;
+        Ok(app)
+    }
+
+    fn diff(&self, m: &Manifest, targets: &str, cases: &str, local: &Path) -> Result<()> {
+        let runner = format!("{}/bloodanything.BloodAnythingRunner", self.name);
+        let mut args = vec!["shell", "am", "instrument", "-w"];
+        args.extend(["-e", "targets", targets, "-e", "cases", cases]);
+        if m.messages {
+            args.extend(["-e", "messages", "true"]);
+        }
+        if m.ignore_key_order {
+            args.extend(["-e", "keyorder", "sort"]);
+        }
+        args.push(&runner);
+        let out = adb(
+            Some(&self.device.serial),
+            &args,
+            "driver (diff)",
+            crate::process::BUILD,
+        )?;
+        // `Activity.RESULT_OK`; a crash of the app prints another code, or none.
+        let remote = out
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("INSTRUMENTATION_RESULT: out="));
+        match remote {
+            Some(remote) if out.contains("INSTRUMENTATION_CODE: -1") => {
+                self.device.pull(remote.trim(), local)
+            }
+            _ => bail!("the Android driver failed:\n{}", out.trim()),
+        }
+    }
+}
+
 fn work_dir(crate_dir: &Path, mode: &str) -> Result<PathBuf> {
     let dir = crate_dir
         .join(crate::harness::WORK_DIR)
@@ -436,8 +662,13 @@ pub(crate) fn diff_from(
         );
     }
     let device = Device::connect(device)?;
-    let raw_abi = device.abi()?;
-    let abi = crate::android::Abi::parse(&raw_abi)?.name();
+    let blood = crate::blood::is_blood(crate_dir);
+    let abi = if blood {
+        device.runs_blood()?;
+        crate::android::Abi::Arm64.name()
+    } else {
+        crate::android::Abi::parse(&device.abi()?)?.name()
+    };
     let lib_name = m.lib_name();
     anyhow::ensure!(
         !lib_name.is_empty()
@@ -472,6 +703,13 @@ pub(crate) fn diff_from(
     let remote_jar = device.push(&jar, "driver.jar")?;
     let remote_targets = device.push(&targets, "targets.json")?;
     let remote_cases = device.push(&cases, "cases.jsonl")?;
+    if blood {
+        let port = lib.with_file_name(crate::blood::android_library(m));
+        let app = App::install(&device, &work, &[&lib, &port])?;
+        let local = crate::harness::fresh_result(crate_dir, "diff-android")?;
+        app.diff(m, &remote_targets, &remote_cases, &local)?;
+        return crate::harness::read_result(crate_dir, &local, "Android driver (diff)");
+    }
     let remote_lib = device.push(&lib, "port.so")?;
     let remote_out = format!("{}/diff.json", device.dir);
     let lib_property = format!("blood-anything.lib.{}", m.lib_name());

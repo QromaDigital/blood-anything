@@ -21,7 +21,7 @@ jobs:
         include:
           - os: ubuntu-latest
             blood: linux-x86_64
-            languages: go ruby php csharp c swift
+            languages: go ruby php csharp java c swift
           - os: macos-latest
             blood: macos-arm64
             languages: swift
@@ -34,6 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Install Blood
         env:
@@ -48,6 +49,6 @@ jobs:
           dirname "$blood" >> "$GITHUB_PATH"
       - name: Show the languages
         run: |
-          for t in go ruby php dotnet cc swift; do printf '%s: ' "$t"; command -v $t || echo none; done
+          for t in go ruby php dotnet javac cc swift; do printf '%s: ' "$t"; command -v $t || echo none; done
       - run: cargo build --locked
       - run: scripts/real-ports.sh target/debug/blood-anything ${{ matrix.languages }}

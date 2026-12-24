@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3
+
+- **Android:** Java and Kotlin ports in Blood build for Android and run there.
+  `blood-anything build <crate> --profile android` writes two libraries to ship in `jniLibs/arm64-v8a`,
+  and `diff <crate> --profile android` runs the port inside a small app that it installs for the run
+  and removes afterwards. 64-bit ARM and Android 9 or newer, which is what Blood compiles for.
+  [blood-native](https://github.com/erkamyaman/blood-native) showed that Blood runs there.
+- Java has a small original in `demo/ports` too, ported on GitHub on every push.
+
+Run `blood-anything refresh` on a Java or Kotlin port before you build it for Android.
+
 ## 0.1.2
 
 Speed. The [status page](docs/STATUS.md#speed-next-to-rust) has the measurements.

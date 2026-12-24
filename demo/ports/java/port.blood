@@ -1,0 +1,35 @@
+namespace text_port
+
+pub fn slug(text: str) -> str fails { Fail } {
+    let out = ""
+    let dash = false
+    for ch: u32 in text.chars() {
+        let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            if dash { out.push("-") }
+            out.push_scalar(c)
+            dash = false
+        } else if out.len() > 0 {
+            dash = true
+        }
+    }
+    out
+}
+
+pub fn gcd(a: i64, b: i64) -> i64 fails { Fail } {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+pub fn mean(xs: Vec<f64>) -> f64 fails { Fail } {
+    if xs.len() == 0 { fail Fail.new("java.lang.IllegalArgumentException: empty") }
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}

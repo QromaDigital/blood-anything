@@ -1662,9 +1662,43 @@ pub fn build(crate_dir: &Path, target: Option<&str>) -> Result<()> {
     let made = crate_dir.join(".blood-anything/blood-build");
     std::fs::create_dir_all(&made)?;
     let made = made.join(file.file_name().unwrap_or_default());
-    let mut cmd = command(crate_dir)?;
-    cmd.args(["build", &namespace(&manifest), "--emit", "cdylib", "-o"])
-        .arg(&made);
+    compile(
+        &mut command(crate_dir)?,
+        &namespace(&manifest),
+        &made,
+        target,
+    )?;
+    // Cargo compiles the crate again when the file's date changes, so an equal one stays.
+    let bytes = std::fs::read(&made).with_context(|| format!("reading {}", made.display()))?;
+    if std::fs::read(&file).ok().as_deref() != Some(&bytes[..]) {
+        std::fs::write(&file, bytes).with_context(|| format!("writing {}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// The file `src/port/blood.rs` loads the port from on Android.
+pub fn android_library(manifest: &Manifest) -> String {
+    format!("lib{}.so", namespace(manifest))
+}
+
+/// Compiles the port for an ARM64 phone and returns the library, ready to install beside the JNI one.
+pub fn build_android(crate_dir: &Path, manifest: &Manifest, ndk: &Path) -> Result<PathBuf> {
+    let made = crate_dir.join(".blood-anything/blood-build");
+    std::fs::create_dir_all(&made)?;
+    // The linker writes this name into the library as its soname.
+    let made = made.join(android_library(manifest));
+    compile(
+        command(crate_dir)?.env("ANDROID_NDK_HOME", ndk),
+        &namespace(manifest),
+        &made,
+        Some(crate::android::Abi::Arm64.triple()),
+    )?;
+    Ok(made)
+}
+
+fn compile(cmd: &mut Command, namespace: &str, made: &Path, target: Option<&str>) -> Result<()> {
+    cmd.args(["build", namespace, "--emit", "cdylib", "-o"])
+        .arg(made);
     if let Some(target) = target {
         cmd.args(["--target", target]);
     }
@@ -1677,11 +1711,6 @@ pub fn build(crate_dir: &Path, target: Option<&str>) -> Result<()> {
                 .join("\n")
                 .trim()
         );
-    }
-    // Cargo compiles the crate again when the file's date changes, so an equal one stays.
-    let bytes = std::fs::read(&made).with_context(|| format!("reading {}", made.display()))?;
-    if std::fs::read(&file).ok().as_deref() != Some(&bytes[..]) {
-        std::fs::write(&file, bytes).with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(())
 }

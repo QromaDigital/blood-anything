@@ -370,10 +370,10 @@ enum Cmd {
         /// Target: this machine, or Android (needs the NDK and the Rust Android targets).
         #[arg(long, value_enum, default_value_t = Profile::Host)]
         profile: Profile,
-        /// Android ABI to build; repeatable. Defaults to arm64-v8a, armeabi-v7a and x86_64.
+        /// Android ABI to build; a Blood port has arm64-v8a only, its default.
         #[arg(long)]
         abi: Vec<String>,
-        /// Android API level the libraries target (at least 26; defaults to 26).
+        /// Android API level the libraries target (at least 28, Android 9, which is the default).
         #[arg(long)]
         api: Option<u32>,
         /// Android NDK root; found from ANDROID_NDK_HOME or the SDK when omitted.

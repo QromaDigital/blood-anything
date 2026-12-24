@@ -1347,12 +1347,12 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "build",
-            "description": "Build the crate: the napi-rs .node, wasm-bindgen output, Python extension or shared library. With `profile: \"android\"`, build the JNI library for Android ABIs into `jniLibs/` (Blood has no Android target yet, so this refuses a Blood port).",
+            "description": "Build the crate: the napi-rs .node, wasm-bindgen output, Python extension or shared library. With `profile: \"android\"`, build the JNI library for Android ABIs into `jniLibs/` (a Blood port runs on arm64-v8a only).",
             "inputSchema": { "type": "object", "properties": {
                 "crate": crate_dir,
                 "profile": { "type": "string", "enum": ["host", "android"], "description": "Build for this machine (default) or for Android." },
-                "abi": { "type": "array", "items": { "type": "string", "enum": ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"] }, "description": "Android ABIs; defaults to arm64-v8a, armeabi-v7a and x86_64." },
-                "api": { "type": "integer", "description": "Android API level (at least 26; default 26)." },
+                "abi": { "type": "array", "items": { "type": "string", "enum": ["arm64-v8a", "armeabi-v7a", "x86_64", "x86"] }, "description": "Android ABIs; a Blood port has arm64-v8a only, its default." },
+                "api": { "type": "integer", "description": "Android API level (at least 28, Android 9, which is the default)." },
                 "ndk": { "type": "string", "description": "Android NDK root; found from ANDROID_NDK_HOME or the SDK when omitted." },
                 "jni_libs": { "type": "string", "description": "Where to install the Android libraries; defaults to `<crate>/jniLibs`." },
             }, "required": ["crate"] },

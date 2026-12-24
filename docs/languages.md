@@ -38,17 +38,19 @@ with Maven, `mvn dependency:build-classpath`. Without it, `javac` or `kotlinc` f
 types and the error says to set it.
 
 For Android, `blood-anything build <crate> --profile android` builds the same JNI library with the
-NDK for `arm64-v8a`, `armeabi-v7a` and `x86_64` (or the `--abi` values you pass) and installs it
-into `<crate>/jniLibs/<abi>/`; `--api` sets the API level (minimum 26, which the generated Java
-runtime needs). It finds the NDK from `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT` or the SDK, needs the
-Rust targets (`rustup target add aarch64-linux-android armv7-linux-androideabi
-x86_64-linux-android`), links 64-bit libraries with 16 KB page alignment, and checks that every
-JNI entry point is exported. Gradle looks in `src/main/jniLibs` by default, so pass
+NDK and installs it into `<crate>/jniLibs/arm64-v8a/`, with the compiled Blood next to it as
+`lib<unit>_port.so`: ship both. Blood compiles for 64-bit ARM and Android 9 (API 28) or newer only, so
+there is no build for 32-bit phones; on an x86_64 emulator with Android 11 or newer the library runs
+translated. The build finds the NDK from `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT` or the SDK, needs the
+Rust target (`rustup target add aarch64-linux-android`), links with 16 KB page alignment, and checks
+that every JNI entry point is exported. Gradle looks in `src/main/jniLibs` by default, so pass
 `--jni-libs app/src/main/jniLibs` or add `<crate>/jniLibs` to `sourceSets.main.jniLibs.srcDirs`.
 `blood-anything record <crate> --profile android` runs the original Kotlin unit under ART on a
 connected device (adb), dexes the generated driver with `d8` from the SDK's build-tools, and pulls
 the results back as the same `cases.jsonl`; `diff <crate> --profile android` replays them against
-the `.so` built for the device's ABI. Both need `adb`, a device, `kotlinc`, an SDK with build-tools
+the two libraries inside a small app, which it installs for the run and removes afterwards. Record on
+the device when the port is for Android: its regular expressions, for one, do not match everything
+desktop Java's do. Both need `adb`, a device, `kotlinc`, an SDK with build-tools
 and a platform, and `--device <serial>` when more than one device is connected. The profile covers
 logic units: Activity/Compose/XML UI, lifecycle and SDK-only classes stay in Kotlin, and each call
 crosses JNI, so prefer the generated batch wrappers for hot loops. On a host, `record` and `diff`

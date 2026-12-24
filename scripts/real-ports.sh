@@ -24,6 +24,7 @@ port() {
     ruby) unit=lib/text.rb ;;
     php) unit=src/text.php ;;
     csharp) unit=Text.cs ;;
+    java) unit=src/main/java/demo/Text.java ;;
     swift) unit=Sources/Text/Text.swift ;;
     c) unit=src/text.c ;;
     *) echo "no original for $lang" && return 1 ;;
@@ -48,8 +49,14 @@ port() {
   tail -1 "$work/out.txt" | sed "s/^/$lang: /"
   step gate "$tool" gate $crate || return 1
   echo "$lang: wrong port caught, gate passed"
+  # `diff --profile android` needs a phone or an emulator; the build needs the NDK only.
+  if [ "$lang" = java ] && [ -n "${ANDROID_NDK_HOME:-}" ]; then
+    step "Android build" "$tool" build $crate --profile android || return 1
+    [ -s $crate/jniLibs/arm64-v8a/libtext_port.so ] || { echo "$lang: no Android port"; return 1; }
+    echo "$lang: built for Android"
+  fi
 }
-for lang in ${*:-go ruby php csharp swift c}; do
+for lang in ${*:-go ruby php csharp java swift c}; do
   (port) || failed="$failed $lang"
 done
 [ -z "$failed" ] || { echo "Failed:$failed"; exit 1; }
