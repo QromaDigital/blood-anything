@@ -64,8 +64,8 @@ port() {
     if [ -n "${DEVICE_ABIS:-}" ]; then
       abi=${DEVICE_ABIS%% *}
       sed 's/while y != 0 {/while y > 0 {/' "$work/right.blood" > $crate/src/port.blood
-      step "wrong Android build" "$tool" build $crate --profile android --abi "$abi" || return 1
-      if "$tool" diff $crate --profile android > "$work/wrong.txt" 2>&1; then echo "$lang on $abi: the wrong port PASSED"; return 1; fi
+      step "wrong Android build" "$tool" build $crate --profile android --abi "$abi" --jni-libs "$work/wrong" || return 1
+      if "$tool" diff $crate --profile android --jni-libs "$work/wrong" > "$work/wrong.txt" 2>&1; then echo "$lang on $abi: the wrong port PASSED"; return 1; fi
       grep -qi gcd "$work/wrong.txt" || { cat "$work/wrong.txt"; return 1; }
       echo "$lang on $abi: wrong port caught"
     fi
