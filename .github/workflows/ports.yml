@@ -22,6 +22,10 @@ jobs:
           - os: ubuntu-latest
             blood: linux-x86_64
             languages: go ruby php csharp java c swift
+          - os: ubuntu-latest
+            blood: linux-x86_64
+            languages: java
+            device_abis: armeabi-v7a arm64-v8a x86_64
           - os: macos-latest
             blood: macos-arm64
             languages: swift
@@ -51,4 +55,22 @@ jobs:
         run: |
           for t in go ruby php dotnet javac cc swift; do printf '%s: ' "$t"; command -v $t || echo none; done
       - run: cargo build --locked
+      # An Android 11 image runs ARM libraries too: it translates them.
+      - name: Start an Android emulator
+        if: matrix.device_abis
+        timeout-minutes: 15
+        run: |
+          sudo chmod 666 /dev/kvm
+          image='system-images;android-30;google_apis;x86_64'
+          tools=$ANDROID_HOME/cmdline-tools/latest/bin
+          "$tools/sdkmanager" --install emulator platform-tools "$image" > /dev/null
+          echo no | "$tools/avdmanager" create avd -n test -k "$image"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          adb=$ANDROID_HOME/platform-tools/adb
+          "$adb" wait-for-device
+          until [ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; do sleep 3; done
+          "$adb" shell getprop ro.product.cpu.abilist
       - run: scripts/real-ports.sh target/debug/blood-anything ${{ matrix.languages }}
+        env:
+          DEVICE_ABIS: ${{ matrix.device_abis }}

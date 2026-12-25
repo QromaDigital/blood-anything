@@ -49,13 +49,26 @@ port() {
   tail -1 "$work/out.txt" | sed "s/^/$lang: /"
   step gate "$tool" gate $crate || return 1
   echo "$lang: wrong port caught, gate passed"
-  # `diff --profile android` needs a phone or an emulator; the build needs the NDK only.
+  # The build needs the NDK only. DEVICE_ABIS names the ABIs to run on the connected device.
   if [ "$lang" = java ] && [ -n "${ANDROID_NDK_HOME:-}" ]; then
     step "Android build" "$tool" build $crate --profile android || return 1
     for library in arm64-v8a/libtext_port.so armeabi-v7a/libtext_blood.so x86_64/libtext_blood.so; do
       [ -s "$crate/jniLibs/$library" ] || { echo "$lang: no $library"; return 1; }
     done
     echo "$lang: built for Android"
+    for abi in ${DEVICE_ABIS:-}; do
+      mkdir -p "$work/$abi" && cp -R "$crate/jniLibs/$abi" "$work/$abi/"
+      step "diff on $abi" "$tool" diff $crate --profile android --jni-libs "$work/$abi" || return 1
+      grep -i match "$work/out.txt" | tail -1 | sed "s/^/$lang on $abi: /"
+    done
+    if [ -n "${DEVICE_ABIS:-}" ]; then
+      abi=${DEVICE_ABIS%% *}
+      sed 's/while y != 0 {/while y > 0 {/' "$work/right.blood" > $crate/src/port.blood
+      step "wrong Android build" "$tool" build $crate --profile android --abi "$abi" || return 1
+      if "$tool" diff $crate --profile android > "$work/wrong.txt" 2>&1; then echo "$lang on $abi: the wrong port PASSED"; return 1; fi
+      grep -qi gcd "$work/wrong.txt" || { cat "$work/wrong.txt"; return 1; }
+      echo "$lang on $abi: wrong port caught"
+    fi
   fi
 }
 for lang in ${*:-go ruby php csharp java swift c}; do
