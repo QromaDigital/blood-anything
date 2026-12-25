@@ -26,6 +26,23 @@ pub trait BridgeWire {
     fn short(_x: Self, mut _out: [u8]) -> u64 { 0 }
 }
 
+/// A whole number as `bind` packs it, read without what `bind` adds for untrusted bytes.
+priv fn bridge_number(bytes: [u8], mut r: bind.Reader) -> u64 fails { std.Malformed } {
+    match bind.read_uleb128(bytes, r.at) {
+        .Ok { value, next } => {
+            r.at = next
+            value
+        }
+        _ => fail std.Malformed { at: r.at }
+    }
+}
+
+/// `BridgeWire.short` for a whole number, which takes at most 10 bytes.
+priv fn bridge_short(mut out: [u8], x: u64) -> u64 {
+    if out.len() < 11 { return 0 }
+    bind.put_u64_varint(mut out, 1, x)
+}
+
 impl BridgeWire for std.json.Value {
     fn put(x: Self, mut out: buf<u8>) { std.json.encode(x).pack(mut out) }
     fn take(bytes: [u8], mut r: bind.Reader) -> std.json.Value fails { std.Malformed } {
@@ -74,7 +91,7 @@ impl<T: BridgeWire> BridgeWire for Vec<T> {
         for i in 0..x.len() { BridgeWire.put(x[i], mut out) }
     }
     fn take(bytes: [u8], mut r: bind.Reader) -> Vec<T> fails { std.Malformed } {
-        let n: u64 = bind.Pack.unpack(bytes, mut r)?
+        let n = bridge_number(bytes, mut r)?
         let v: Vec<T> = Vec.with_capacity(if n < bytes.len() { n } else { bytes.len() })
         for _i in 0..n { v.push(BridgeWire.take(bytes, mut r)?) }
         v

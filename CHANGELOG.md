@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.5
+
+- **Fixed on Android chips other than 64-bit ARM:** every crash of the port that the app caught kept some
+  of the port's stack, so after a few thousand of them every call failed. The message of such a crash was
+  unreadable; it now has Blood's trap number.
+- **Faster small calls:** whole numbers and the lengths of lists cross without `bind`'s checks for
+  untrusted bytes, and a whole number comes back without an allocation. On a Windows PC the Blood side of
+  `gcd(48, 18)` went from 80 to 51 ns, and of the mean of 100 numbers from about 550 to 250 ns.
+- **Faster WebAssembly on Android:** calls use the port's memory and functions again instead of looking
+  them up each time. The same `gcd` call went from 6.0 to 0.45 µs, measured on that PC and not on a phone.
+
+Run `blood-anything refresh` and then `build` on an existing port to get this.
+
 ## 0.1.4
 
 - **Android on every chip:** `build --profile android` makes `arm64-v8a`, `armeabi-v7a` and `x86_64`

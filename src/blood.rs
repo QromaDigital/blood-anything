@@ -1023,9 +1023,35 @@ pub fn generate(manifest: &Manifest, source: &str, blood: &str) -> Result<Option
         extra.push_str(REGEXP_RS);
     }
     let mut glue = GLUE_BLOOD.replace("{NAMESPACE}", &namespace);
-    for ty in [
-        "bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32",
+    for (ty, wide) in [
+        ("u16", ".to_u64()"),
+        ("u32", ".to_u64()"),
+        ("u64", ""),
+        ("i16", ".to_i64()"),
+        ("i32", ".to_i64()"),
+        ("i64", ""),
     ] {
+        let narrow = if wide.is_empty() {
+            String::new()
+        } else {
+            format!(".to_{ty}()")
+        };
+        let (number, bits) = if ty.starts_with('i') {
+            (
+                "bind.unzigzag(bridge_number(bytes, mut r)?)",
+                format!("bind.zigzag(x{wide})"),
+            )
+        } else {
+            ("(bridge_number(bytes, mut r)?)", format!("x{wide}"))
+        };
+        let _ = write!(
+            glue,
+            "\nimpl BridgeWire for {ty} {{\n    fn put(x: Self, mut out: buf<u8>) {{ x.pack(mut out) }}\n    \
+             fn take(bytes: [u8], mut r: bind.Reader) -> {ty} fails {{ std.Malformed }} {{ {number}{narrow} }}\n    \
+             fn short(x: Self, mut out: [u8]) -> u64 {{ bridge_short(mut out, {bits}) }}\n}}\n"
+        );
+    }
+    for ty in ["bool", "u8", "i8", "f32"] {
         let _ = write!(
             glue,
             "\nimpl BridgeWire for {ty} {{\n    fn put(x: Self, mut out: buf<u8>) {{ x.pack(mut out) }}\n    \
@@ -1696,9 +1722,69 @@ pub fn build(crate_dir: &Path, target: Option<&str>) -> Result<()> {
     install(&made, &file)
 }
 
+/// The module with its stack pointer, the linker's first global, exported: `src/port/blood.rs`
+/// puts it back after a trap.
+fn with_stack_pointer(wasm: &[u8]) -> Option<Vec<u8>> {
+    const EXPORT: &[u8] = b"\x0f__stack_pointer\x03\x00";
+    fn number(bytes: &[u8], at: &mut usize) -> Option<usize> {
+        let (mut value, mut shift) = (0, 0);
+        loop {
+            let byte = *bytes.get(*at)?;
+            *at += 1;
+            value |= usize::from(byte & 127).checked_shl(shift)?;
+            if byte < 128 {
+                return Some(value);
+            }
+            shift += 7;
+        }
+    }
+    fn put(mut value: usize, out: &mut Vec<u8>) {
+        while value >= 128 {
+            out.push(value as u8 | 128);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let mut out = wasm.get(..8)?.to_vec();
+    let (mut at, mut global, mut exported) = (8, false, false);
+    while at < wasm.len() {
+        let (start, id) = (at, wasm[at]);
+        at += 1;
+        let len = number(wasm, &mut at)?;
+        let body = wasm.get(at..at.checked_add(len)?)?;
+        at += len;
+        let mut from = 0;
+        match id {
+            // A mutable i32.
+            6 => {
+                number(body, &mut from)?;
+                global = body.get(from..from + 2)? == [0x7f, 1];
+            }
+            7 => {
+                exported = true;
+                let mut made = Vec::new();
+                put(number(body, &mut from)? + 1, &mut made);
+                made.extend_from_slice(&body[from..]);
+                made.extend_from_slice(EXPORT);
+                out.push(id);
+                put(made.len(), &mut out);
+                out.extend_from_slice(&made);
+                continue;
+            }
+            _ => {}
+        }
+        out.extend_from_slice(&wasm[start..at]);
+    }
+    (global && exported).then_some(out)
+}
+
 /// Cargo compiles the crate again when the file's date changes, so an equal one stays.
 fn install(made: &Path, file: &Path) -> Result<()> {
-    let bytes = std::fs::read(made).with_context(|| format!("reading {}", made.display()))?;
+    let mut bytes = std::fs::read(made).with_context(|| format!("reading {}", made.display()))?;
+    if made.extension().is_some_and(|e| e == "wasm") {
+        bytes = with_stack_pointer(&bytes)
+            .with_context(|| format!("{} has an unexpected layout", made.display()))?;
+    }
     if std::fs::read(file).ok().as_deref() != Some(&bytes[..]) {
         std::fs::write(file, bytes).with_context(|| format!("writing {}", file.display()))?;
     }
@@ -1817,6 +1903,31 @@ pub fn run(crate_dir: &Path, args: &[&str]) -> Result<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stack_pointer_joins_the_exports_of_a_module() {
+        let head = b"\0asm\x01\0\0\0";
+        let global = b"\x06\x06\x01\x7f\x01\x41\x00\x0b";
+        let wasm = [
+            &head[..],
+            global,
+            b"\x07\x05\x01\x01a\x03\x00",
+            b"\x00\x01x",
+        ]
+        .concat();
+        let made = [
+            &head[..],
+            global,
+            b"\x07\x17\x02\x01a\x03\x00\x0f__stack_pointer\x03\x00",
+            b"\x00\x01x",
+        ]
+        .concat();
+        assert_eq!(with_stack_pointer(&wasm).unwrap(), made);
+        // An immutable global is no stack pointer, and a cut module is refused.
+        let fixed = [&head[..], b"\x06\x06\x01\x7f\x00\x41\x00\x0b", &wasm[16..]].concat();
+        assert_eq!(with_stack_pointer(&fixed), None);
+        assert_eq!(with_stack_pointer(&wasm[..wasm.len() - 1]), None);
+    }
 
     #[test]
     fn a_jvm_crate_brings_the_engine_for_the_android_chips_blood_has_no_target_for() {

@@ -539,21 +539,35 @@ mod native {
 #[cfg(all(target_os = "android", not(target_arch = "aarch64")))]
 mod interpreted {
     use super::*;
-    use std::sync::{LazyLock, Mutex};
-    use wasmi::{Engine, Instance, Linker, Memory, Module, Store, WasmParams, WasmResults};
+    use std::sync::{LazyLock, Mutex, OnceLock};
+    use wasmi::{
+        Engine, Global, Instance, Linker, Memory, Module, Store, TypedFunc, Val, WasmParams,
+        WasmResults,
+    };
 
     static MODULE: &[u8] =
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/.blood-anything/port.wasm"));
+
+    type Call = TypedFunc<(i64, i32, i32, i32, i32), i64>;
+
+    /// Memory of the port that calls use again.
+    struct Block {
+        at: i32,
+        len: usize,
+    }
 
     struct Port {
         store: Store<()>,
         instance: Instance,
         memory: Memory,
+        /// The port's stack pointer, and where it stands between calls.
+        stack: (Global, Val),
+        input: Block,
+        output: Block,
     }
 
     // One instance for every thread, because a handle made on one may be used on another.
-    // shortcut: calls run one at a time, and a trap keeps the stack it had in the port's memory;
-    // an instance per thread and a new one after a trap when that shows.
+    // shortcut: calls run one at a time; an instance per thread when that shows.
     static PORT: LazyLock<Mutex<Port>> = LazyLock::new(|| {
         let engine = Engine::default();
         let module = Module::new(&engine, MODULE).expect("the Blood port is a wasm module");
@@ -562,68 +576,92 @@ mod interpreted {
             .instantiate_and_start(&mut store, &module)
             .expect("the Blood port starts");
         let memory = instance.get_memory(&store, "memory").expect("the Blood port has a memory");
-        let mut port = Port { store, instance, memory };
+        let stack = instance
+            .get_global(&store, "__stack_pointer")
+            .expect("`blood-anything build` exports the stack pointer");
+        let stack = (stack, stack.get(&store));
+        let none = || Block { at: 0, len: 0 };
+        let mut port = Port { store, instance, memory, stack, input: none(), output: none() };
         port.invoke::<_, ()>("__wasm_call_ctors", ());
         Mutex::new(port)
     });
 
     impl Port {
+        fn find<P: WasmParams, R: WasmResults>(&self, name: &str) -> TypedFunc<P, R> {
+            self.instance
+                .get_typed_func(&self.store, name)
+                .unwrap_or_else(|e| panic!("the Blood port has no `{name}`: {e}"))
+        }
+
         fn invoke<P: WasmParams, R: WasmResults>(&mut self, name: &str, args: P) -> R {
-            let function = self
-                .instance
-                .get_typed_func::<P, R>(&self.store, name)
-                .unwrap_or_else(|e| panic!("the Blood port has no `{name}`: {e}"));
-            function.call(&mut self.store, args).unwrap_or_else(|e| match self.trap() {
-                Some(message) => panic!("{message}"),
-                None => panic!("{e}"),
+            let function = self.find(name);
+            self.ask(function, args)
+        }
+
+        fn ask<P: WasmParams, R: WasmResults>(&mut self, function: TypedFunc<P, R>, args: P) -> R {
+            function.call(&mut self.store, args).unwrap_or_else(|e| {
+                // A trap leaves the frames it stopped in on the port's stack.
+                let (stack, top) = &self.stack;
+                let _ = stack.set(&mut self.store, top.clone());
+                match self.trap_code() {
+                    Some(code) => panic!("trap {code}: {e}"),
+                    None => panic!("{e}"),
+                }
             })
         }
 
-        /// What Blood says about the trap that stopped the call.
-        fn trap(&mut self) -> Option<String> {
-            let at = self
-                .instance
-                .get_typed_func::<(), i32>(&self.store, "__blood_last_trap_ptr")
-                .ok()?
-                .call(&mut self.store, ())
-                .ok()?;
-            let text = self.memory.data(&self.store).get(at as u32 as usize..)?;
-            let text = &text[..text.iter().position(|byte| *byte == 0)?];
-            (at != 0 && !text.is_empty()).then(|| String::from_utf8_lossy(text).into_owned())
+        /// Blood's number for the trap that stopped the call: its record is a state, then the code.
+        fn trap_code(&mut self) -> Option<u32> {
+            let record = self.find::<(), i32>("__blood_last_trap_ptr");
+            let at = record.call(&mut self.store, ()).ok()? as u32 as usize;
+            let code = self.memory.data(&self.store).get(at + 4..at + 8)?;
+            Some(u32::from_le_bytes(code.try_into().ok()?))
         }
 
-        fn block(&mut self, len: usize) -> i32 {
-            let at: i32 = self.invoke("blood_alloc", (len.max(1) as i32, 16_i32));
+        /// A block of at least `len` bytes in place of `old`.
+        fn block(&mut self, old: Block, len: usize) -> Block {
+            if old.at != 0 {
+                self.invoke::<_, ()>("blood_free", (old.at, old.len as i32));
+            }
+            let at: i32 = self.invoke("blood_alloc", (len as i32, 16_i32));
             assert!(at != 0, "the Blood port is out of memory");
-            at
+            Block { at, len }
         }
 
-        fn run(&mut self, name: &str, handle: u64, args: &[u8], room: usize) -> (Vec<u8>, usize) {
-            let (input, out) = (self.block(args.len()), self.block(room));
+        fn run(&mut self, call: Call, handle: u64, args: &[u8], room: usize) -> (Vec<u8>, usize) {
+            if args.len() > self.input.len {
+                let old = std::mem::replace(&mut self.input, Block { at: 0, len: 0 });
+                self.input = self.block(old, args.len());
+            }
+            let room = room.max(FIRST_REPLY);
+            if room > self.output.len {
+                let old = std::mem::replace(&mut self.output, Block { at: 0, len: 0 });
+                self.output = self.block(old, room);
+            }
             self.memory
-                .write(&mut self.store, input as u32 as usize, args)
+                .write(&mut self.store, self.input.at as u32 as usize, args)
                 .expect("the arguments fit");
-            let len: i64 = self.invoke(
-                name,
-                (handle as i64, input, args.len() as i32, out, room as i32),
-            );
-            let len = len as usize;
-            let mut bytes = vec![0; len.min(room)];
-            self.memory
-                .read(&self.store, out as u32 as usize, &mut bytes)
-                .expect("the reply fits");
-            self.invoke::<_, ()>("blood_free", (input, args.len().max(1) as i32));
-            self.invoke::<_, ()>("blood_free", (out, room.max(1) as i32));
+            let room = self.output.len;
+            let len = self.ask(
+                call,
+                (handle as i64, self.input.at, args.len() as i32, self.output.at, room as i32),
+            ) as usize;
+            let mut bytes = spare();
+            let from = self.output.at as u32 as usize;
+            bytes.extend_from_slice(&self.memory.data(&self.store)[from..from + len.min(room)]);
             (bytes, len)
         }
     }
 
     /// One exported function of the port.
-    pub struct Export(&'static str);
+    pub struct Export {
+        name: &'static str,
+        call: OnceLock<Call>,
+    }
 
     impl Export {
         pub const fn new(name: &'static str) -> Self {
-            Self(name)
+            Self { name, call: OnceLock::new() }
         }
 
         pub fn call(&'static self, args: Args) -> Reply {
@@ -633,10 +671,12 @@ mod interpreted {
         pub(super) fn with(&'static self, handle: u64, args: Args) -> Reply {
             // A trap poisons the lock, and the next call may still run, as on every other system.
             let mut port = PORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (mut bytes, len) = port.run(self.0, handle, &args.0, FIRST_REPLY);
-            if len > FIRST_REPLY {
+            let call = *self.call.get_or_init(|| port.find(self.name));
+            let (mut bytes, len) = port.run(call, handle, &args.0, 0);
+            if len > bytes.len() {
                 let waiting = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-                bytes = port.run(TAKE, waiting, &[], len).0;
+                let take = port.find(TAKE);
+                bytes = port.run(take, waiting, &[], len).0;
             }
             Reply { bytes, at: 0 }
         }

@@ -427,7 +427,8 @@ fn records_the_calls_a_go_test_suite_makes_without_changing_its_files() {
     if !common::have("go") {
         return;
     }
-    let source = "package textkit\n\nimport \"strings\"\n\nfunc Tag(s string, times int) string {\n\treturn s + strings.Repeat(\"!\", times)\n}\n\nfunc Add(a, b int) int { return a + b }\n\nfunc Maps(values map[string]int) map[string]int { return values }\n\nfunc Skip(_ int) int { return 0 }\n";
+    // `%100`: a generated count in the billions can end the driver for want of memory.
+    let source = "package textkit\n\nimport \"strings\"\n\nfunc Tag(s string, times int) string {\n\treturn s + strings.Repeat(\"!\", times%100)\n}\n\nfunc Add(a, b int) int { return a + b }\n\nfunc Maps(values map[string]int) map[string]int { return values }\n\nfunc Skip(_ int) int { return 0 }\n";
     let root = project(
         "go",
         &[
