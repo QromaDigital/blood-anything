@@ -4,6 +4,8 @@
 
 - **Fixed:** `diff --profile android` failed on Android 11, which does not let adb read the folder the
   test app wrote its result to.
+- **Fixed:** after the first `build --profile android` of a port, `diff` on a 64-bit ARM phone asked for
+  that chip to be built again.
 
 ## 0.1.5
 

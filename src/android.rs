@@ -160,6 +160,10 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
             }
         }
     }
+    if blood {
+        // The other chips embed the port, a source more, and a new source drops the builds before it.
+        abis.sort_by_key(|abi| *abi == Abi::Arm64);
+    }
     check_targets(crate_dir, &abis)?;
     let api = if blood && abis.contains(&Abi::Arm64) {
         opts.api.max(BLOOD_MIN_API)
