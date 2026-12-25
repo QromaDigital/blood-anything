@@ -6,6 +6,9 @@
   test app wrote its result to.
 - **Fixed:** after the first `build --profile android` of a port, `diff` on a 64-bit ARM phone asked for
   that chip to be built again.
+- **Simpler start to a whole-app port:** the agent sends one numbered list of decisions, compares each
+  dependency with its Blood replacement, and leaves your cutover steps as a checklist in
+  `blood/CUTOVER.md` in place of the script `blood/cutover.sh`.
 
 ## 0.1.5
 

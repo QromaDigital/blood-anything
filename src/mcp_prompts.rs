@@ -38,7 +38,7 @@ pub fn list() -> Value {
         {
             "name": "port_whole_app",
             "title": "Port a whole app to Blood",
-            "description": "Rewrite a whole app (CLI, server or library) as a pure Blood app: grill the decisions, record the app, front door, port every unit, lift.",
+            "description": "Rewrite a whole app (CLI, server or library) as a pure Blood app: settle the decisions, record the app, front door, port every unit, lift.",
             "arguments": [
                 { "name": "path", "description": "Repository root.", "required": true },
                 issue, domain,

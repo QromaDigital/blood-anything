@@ -14,7 +14,7 @@ Read-only.
 | --- | --- | --- | --- |
 | `root` | string | yes | Repository root. |
 | `lang` | string |  | Source language; detected from the repository when omitted. |
-| `whole_app` | boolean |  | Plan a whole-app port: entry points and shape (cli, server, library), every dependency imported or declared with its crate and fit, pieces in port order (units that import each other together), and numbered decisions with a recommended answer for the grilling round. |
+| `whole_app` | boolean |  | Plan a whole-app port: entry points and shape (cli, server, library), every dependency imported or declared with its crate and fit, pieces in port order (units that import each other together), and numbered decisions with a recommended answer, to settle with the user. |
 | `package` | string[] |  | Plan only these packages (name or folder). Without `package` or `include`, the plan covers the published code: packages not marked private, from their entry files (package.json exports/main/bin, tsconfig paths), leaving out demo, docs and example folders and tool configs; `scope` says what was left out. |
 | `include` | string[] |  | Plan only files matching these gitignore-style patterns. `**` plans everything. |
 | `exclude` | string[] |  | Leave out files matching these gitignore-style patterns. |

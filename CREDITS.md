@@ -4,9 +4,8 @@ Blood Anything builds on the work of other open source projects. Thank you to th
 
 - [rust-anything](https://github.com/erkamyaman/rust-anything) by Erkam Yaman. Blood Anything is a fork of it, with Blood as the target in place of Rust. The recording, checking and app tooling is theirs.
 - [Blood](https://github.com/anomalyco/blood) by Anomaly, the language that code is ported to.
-- [Matt Pocock's skills](https://github.com/mattpocock/skills), from which the questions, research and working practices for porting a whole app are adapted.
 
-Blood Anything is not affiliated with any of these projects.
+Blood Anything is not affiliated with either project.
 
 ## Reading the original's source
 

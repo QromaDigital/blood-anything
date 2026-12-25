@@ -1,7 +1,7 @@
 //! `analyze --whole-app`: what a whole-app port needs on top of the unit plan. The app's entry
 //! points and shape, every external dependency (imported or declared) with its Rust crate, the
 //! port order as pieces (units that import each other move together), and the decisions to put
-//! to the user in the grilling round.
+//! to the user before the port starts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -816,7 +816,7 @@ fn plan(root: &Path, report: &Report, declared: BTreeSet<String>) -> WholeApp {
                 format!("dependency {}", dep.name),
                 format!("Which crate replaces {} ({users})?", dep.name),
                 format!(
-                    "Research it against primary sources into blood/research/{}.md before porting what uses it",
+                    "Find one and write how it differs in blood/research/{}.md before porting what uses it",
                     dep.name.replace(['/', ':'], "-")
                 ),
             ),

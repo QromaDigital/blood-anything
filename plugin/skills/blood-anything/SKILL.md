@@ -10,8 +10,8 @@ goal is the whole app, and call a unit's port done only when `gate` passes. A wh
 only when `blood-anything obligations <repo> --check` also lists nothing and `app lift` has passed.
 
 **Whole app to a pure Blood app** (the user wants the app rewritten in Blood, with the original kept
-only as reference): read [whole-app.md](whole-app.md) first and follow it. It grills the user on
-the decisions, researches the dependencies, records the whole app, puts a Blood front door in front
+only as reference): read [whole-app.md](whole-app.md) first and follow it. It settles the
+decisions with the user, checks the dependencies, records the whole app, puts a Blood front door in front
 of the original, runs the steps below for every unit, then lifts the app to a standalone
 binary without the original (or, for a library, one crate). CLIs, HTTP servers and libraries.
 

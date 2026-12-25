@@ -10,19 +10,16 @@ against the original.
 The [whole-app skill](../skills/blood-anything/whole-app.md) walks the agent through it, starting
 with the decisions only you can make:
 
-- **Grilling**: the agent asks in rounds, each question with its recommended answer, until every
-  decision the port depends on is settled, and writes each one as an ADR in `blood/DECISIONS.md`,
-  with `blood/GLOSSARY.md` mapping the original's terms to Blood names.
-- **Research**: background agents read each dependency's primary sources and write
-  `blood/research/<topic>.md`, with every semantic trap they found.
+- **Decisions**: the agent sends you one numbered list, each decision with the answer it would take,
+  and you change the ones you disagree with. They are kept in `blood/DECISIONS.md`, with
+  `blood/GLOSSARY.md` mapping the original's terms to Blood names.
+- **Dependencies**: the agent compares each library with its Blood replacement, writes where they
+  differ in `blood/research/<topic>.md`, and turns each difference into a recorded case.
 - **Across sessions**: `blood/MAP.md` lists every unit with its state; a session claims one unit
   before it starts, and each checkpoint leaves a `blood/HANDOFF.md` for the next session. Units in
   one wave can be ported in parallel by subagents.
-- **Cutover**: the agent does what it can and writes `blood/cutover.sh`, an interactive script for
-  the steps only you can do (deploys, DNS, secrets), with a way back at each step.
-
-Grilling, research and these practices are adapted from
-[Matt Pocock's skills](https://github.com/mattpocock/skills).
+- **Cutover**: the agent does what it can and writes `blood/CUTOVER.md`, a checklist of the steps
+  only you can do (deploys, DNS, secrets), each with a check and a way to undo it.
 
 **Checking a rewrite in any language.** `app record` and `app replay` only run programs: the
 recording is what the original did from the outside (arguments, stdin, files, HTTP), and

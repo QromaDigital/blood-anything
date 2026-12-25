@@ -20,7 +20,7 @@ https://github.com/erkamyaman/rust-anything/blob/main/docs/research/whole-app-po
 A whole-app port outlasts one session, so `blood/MAP.md` carries it between sessions: the goal,
 an index of the ADRs in `DECISIONS.md`, every unit of the plan with its state (`open`,
 `claimed by <session> <date and time>`, `done`), open questions, and what is out of scope. Write
-it after the grilling and keep it current; it points to the other files and never copies them.
+it after step 1 and keep it current; it points to the other files and never copies them.
 
 A session **claims** one unit in the map before it starts, ports that unit, and marks it `done`
 with its gate and replay results. A claim names the cases it means to close and the paths it will
@@ -36,29 +36,23 @@ and ports whose original changed upstream. A gate that "passed in the log" was n
 machine: run `gate` before you rely on it. Run it at each checkpoint and check `MAP.md` against
 it; the generated file is the measured state, `MAP.md` is the plan and the claims.
 
-## 1. Grill the user
+## 1. Settle the decisions
 
-Interview the user until every decision the port depends on is settled. Map them as a **design
-tree**: each decision branches into the ones that hang off it. Ask in **rounds**: a round is the
-whole **frontier**, every decision whose prerequisites are already settled. Number each question,
-give your recommended answer, and word it so "yes" accepts the recommendation:
+Some choices belong to the user, and the port cannot start without them. Get them answered first,
+and look up everything else yourself.
 
-```
-❓ **Q1** - **<title>**: <question, with the choices>
+1. Run `analyze --whole-app` and `profile`, and read the code. `analyze --whole-app` gives the shape
+   and entry points, every dependency with its replacement and fit, the pieces in port order, and a
+   numbered list of decisions with a recommended answer (keep units, blocked units, dependencies
+   with no or partial replacement, tangled units).
+2. Add what the topics below bring up for this app. Drop a topic that does not apply, and one that
+   the code or the user has already answered.
+3. Send the user one numbered list, grouped by topic. For each decision give the choices, the one
+   you would take and why, in a line or two. They can answer "all as suggested" or name the numbers
+   they want changed.
+4. When an answer opens a new decision, send a second, shorter list with only those.
 
-➡️ <recommended answer>
-```
-
-Wait for the answers, recompute the frontier, ask the next round. A question that depends on
-another open question waits for a later round.
-
-Facts are yours to find, never the user's: run `analyze --whole-app` and `profile`, read the code,
-and send subagents for the rest. `analyze --whole-app` gives the shape and entry points, every
-dependency with its replacement and fit, the pieces in port order, and a numbered list of decisions with
-a recommended answer (keep units, blocked units, dependencies with no or partial replacement, tangled
-units): start the tree from them. Questions downstream of a running lookup wait; ask the rest now.
-
-Seed branches (the tree grows from the answers):
+Topics:
 
 - **Shape**: CLI, HTTP server, worker, library, desktop or UI app. Which entry points.
 - **Scope**: every feature, or drop dead and deprecated ones. `keep` units (UI, editor code):
@@ -77,9 +71,8 @@ Seed branches (the tree grows from the answers):
 - **Checkpoints**: when you stop for the user's go-ahead (default: after each wave of the plan).
 - **Cutover**: switch at once, or run the Blood app beside the original first.
 
-Done when the frontier is empty and the user confirms you share one understanding. Write every
-decision to `blood/DECISIONS.md` as a short ADR, one section each, numbered in order and never
-renumbered; it is the source of truth for the rest of the port:
+Read the settled list back to the user and start when they agree. Record each decision in
+`blood/DECISIONS.md` as a short decision record (ADR). Number them in order and never reuse a number:
 
 ```
 ## ADR-007: Keep the config file format
@@ -89,20 +82,22 @@ Decision: <what we do>
 Consequences: <what it rules in and out>
 ```
 
-A changed decision gets a new ADR that supersedes the old one. Start `blood/GLOSSARY.md` beside it:
-each of the original's domain terms, its meaning, and its name in Blood (type, namespace, function),
-so every unit names the same thing the same way. Add to it as units bring new terms.
+When a decision changes, write a new record and mark the old one superseded. Keep
+`blood/GLOSSARY.md` next to it, a table of the original's terms, what they mean and what they are
+called in Blood, so that every unit uses the same names. Extend it when a unit brings a new term.
 
-## 2. Research, in the background
+## 2. Check the dependencies
 
-For each dependency and framework decision, and each risk the plan flags as `high`, send a
-background subagent to research it against **primary sources** only: the source library's own
-docs and code, `blood guide` and `blood show`, language specs. Each writes one file,
-`blood/research/<topic>.md`, citing the source of every claim and listing the semantic traps it
-found.
+A replacement that behaves a little differently is the usual reason that a port's cases differ.
+Before you port a unit, check each dependency it uses, and each risk the plan flags as `high`:
 
-Keep working while they read: only units that depend on a pending topic wait for it. Read a
-topic's file before porting any unit it covers.
+- Read the installed version of the original library, its code or its own documentation, for the
+  functions the app calls. Read the Blood side with `blood guide` and `blood show`.
+- Write down where the two differ: defaults, rounding, ordering, encodings, errors, empty input.
+  Put it in `blood/research/<topic>.md`, with the file or page each point comes from.
+- Turn each difference into an input for step 3, so that the recording covers it.
+
+Units that do not use the dependency need not wait for this.
 
 ## 3. Record the whole app
 
@@ -126,7 +121,7 @@ and `app record` sorts it into three kinds, each listed by case:
 - `lines`: a different number of lines. That stretch became `...`, which matches anything.
 
 Never accept noise silently: an `order` or `lines` case is exactly the behavior that can change
-for real in a port. Ask the user about each one in the grilling (is the order part of the
+for real in a port. Ask the user about each one (is the order part of the
 contract? should the output be sorted?), and narrow a `lines` wildcard by hand, or with an input
 that makes the output stable, where you can. Normalize noise in the case, never in the port.
 
@@ -367,12 +362,11 @@ Report to the user: replay results, gate results for every crate, speed against 
 every known behavior difference. The user decides the cutover. Leave the original in place as
 reference until they say otherwise.
 
-Do every cutover step you can yourself. For the steps only the user can do (deploys, DNS, secrets,
-store listings, switching production traffic, retiring the original), write `blood/cutover.sh`: an
-interactive bash script that walks them through one step at a time, says what to do and where,
-waits for Enter, checks the result where a command can (the new binary answers, a health route is
-up), and offers the way back at each step (the original kept beside the new app). Tell the user
-to run it.
+Do the cutover steps that you can do. Deploys, DNS, secrets, store listings, switching live traffic
+and retiring the original are the user's: write those in `blood/CUTOVER.md` as a numbered checklist.
+Each step says where to do it, what to type or click, the command that shows it worked (the new
+binary answers, a health route is up), and how to undo it. Keep the original deployable until the
+last step is done.
 
 ## Rules
 
