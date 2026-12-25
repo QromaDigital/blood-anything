@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** `diff --profile android` failed on Android 11, which does not let adb read the folder the
+  test app wrote its result to.
+
 ## 0.1.5
 
 - **Fixed on Android chips other than 64-bit ARM:** every crash of the port that the app caught kept some

@@ -29,8 +29,7 @@ public final class BloodAnythingRunner extends Instrumentation {
                     System.setProperty("blood-anything." + key, value);
                 }
             }
-            File out = new File(getContext().getExternalFilesDir(null), "diff.json");
-            result.putString("out", out.getPath());
+            File out = new File(getTargetContext().getFilesDir(), "diff.json");
             BloodAnythingDriver.main(
                     new String[] {"diff", options.getString("targets"), options.getString("cases"), out.getPath(), "0"});
             finish(Activity.RESULT_OK, result);

@@ -431,7 +431,7 @@ impl<'a> App<'a> {
             &manifest,
             format!(
                 r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{name}">
-  <application android:hasCode="true" android:extractNativeLibs="true"/>
+  <application android:hasCode="true" android:debuggable="true" android:extractNativeLibs="true"/>
   <instrumentation android:name="bloodanything.BloodAnythingRunner" android:targetPackage="{name}"/>
 </manifest>
 "#,
@@ -525,15 +525,19 @@ impl<'a> App<'a> {
             crate::process::BUILD,
         )?;
         // `Activity.RESULT_OK`; a crash of the app prints another code, or none.
-        let remote = out
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("INSTRUMENTATION_RESULT: out="));
-        match remote {
-            Some(remote) if out.contains("INSTRUMENTATION_CODE: -1") => {
-                self.device.pull(remote.trim(), local)
-            }
-            _ => bail!("the Android driver failed:\n{}", out.trim()),
+        if !out.contains("INSTRUMENTATION_CODE: -1") {
+            bail!("the Android driver failed:\n{}", out.trim());
         }
+        // Only the app reads its own folder, and Android 11 closes the shared one to adb as well.
+        let remote = format!("{}/diff.json", self.device.dir);
+        let copy = format!("run-as {} cat files/diff.json > {remote}", self.name);
+        adb(
+            Some(&self.device.serial),
+            &["shell", &copy],
+            "read the test app's result",
+            Duration::from_secs(60),
+        )?;
+        self.device.pull(&remote, local)
     }
 }
 
