@@ -98,4 +98,4 @@ To change a type, change it in `src/port.rs`, run `blood-anything refresh <crate
 
 ## License
 
-MIT, as the original: see [LICENSE-MIT](LICENSE-MIT).
+MIT, as the original: see [LICENSE-MIT](LICENSE-MIT). What it builds on: [CREDITS.md](CREDITS.md).
