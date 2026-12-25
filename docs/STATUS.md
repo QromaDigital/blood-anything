@@ -14,16 +14,14 @@ The finished ports were built and checked again with a development build of 0.0.
 - **Go, Ruby, PHP, C#, C and Swift** were run on [small originals](../demo/ports) of three or four
   functions: numbers, text, lists and errors. [This workflow](../.github/workflows/ports.yml) makes
   those ports again on every push, and checks that one planted mistake is caught in each language.
-- **Tests** of version 0.1.4. A test whose tools are missing skips itself and counts as passed. On
-  Windows one failed in the full run, on a busy PC, and passed when run again: it has a time limit. On
-  the Mac one failed in the first full run, because Git was still tidying the test's own project, and all
-  passed in the second.
+- **Tests** of version 0.1.5. A test whose tools are missing skips itself and counts as passed. On
+  Windows one failed in the full run, on a busy PC, and passed when run again: it has a time limit.
 
   | System | Blood | Passed | Failed |
   | --- | --- | --- | --- |
-  | Windows 11 x64 | 0.0.19 | 5,060 | 0 |
-  | Linux x64 (GitHub) | 0.0.20 | 5,264 | 0 |
-  | macOS arm64 (GitHub) | 0.0.20 | 5,260 | 0 |
+  | Windows 11 x64 | 0.0.19 | 5,061 | 0 |
+  | Linux x64 (GitHub) | 0.0.20 | 5,265 | 0 |
+  | macOS arm64 (GitHub) | 0.0.20 | 5,261 | 0 |
 
   The Linux machine also has Go, Ruby, PHP, C# and a C compiler, so recording and comparing ran there
   for those languages, with a Rust stand-in as the port and not a Blood one.
