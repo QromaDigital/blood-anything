@@ -187,8 +187,7 @@ The finished ports were built and checked again with a development build of 0.0.
 - **Go, Ruby, PHP, C#, C and Swift** were run on [small originals](../demo/ports) of three or four
   functions: numbers, text, lists and errors. [This workflow](../.github/workflows/ports.yml) makes
   those ports again on every push, and checks that one planted mistake is caught in each language.
-- **Tests** of version 0.1.5. A test whose tools are missing skips itself and counts as passed. On
-  Windows one failed in the full run, on a busy PC, and passed when run again: it has a time limit.
+- **Tests** of version 0.1.6. A test whose tools are missing skips itself and counts as passed.
 
   | System | Blood | Passed | Failed |
   | --- | --- | --- | --- |
