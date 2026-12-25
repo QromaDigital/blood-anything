@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.6
 
 - **Fixed:** `diff --profile android` failed on Android 11, which does not let adb read the folder the
   test app wrote its result to.
 - **Fixed:** after the first `build --profile android` of a port, `diff` on a 64-bit ARM phone asked for
   that chip to be built again.
+- **32-bit ARM on Android has now been run:** 537 of 537 calls of a Java sample match on an Android 11
+  emulator, on `arm64-v8a` and `x86_64` too, and GitHub repeats it on every push.
 - **Simpler start to a whole-app port:** the agent sends one numbered list of decisions, compares each
   dependency with its Blood replacement, and leaves your cutover steps as a checklist in
   `blood/CUTOVER.md` in place of the script `blood/cutover.sh`.
