@@ -344,7 +344,6 @@ pub use native::Export;
 )))]
 mod native {
     use super::*;
-    use std::cell::RefCell;
     use std::ffi::{CStr, c_char};
     #[cfg(not(target_os = "android"))]
     use std::io::Write;
@@ -472,11 +471,8 @@ mod native {
     }
 
     thread_local! {
-        static OUT: RefCell<Vec<u8>> = {
-            // SAFETY: registers this thread with Blood's runtime, once.
-            unsafe { (PORT.enter)() };
-            RefCell::new(vec![0; FIRST_REPLY])
-        };
+        // SAFETY: registers this thread with Blood's runtime, once.
+        static ENTERED: i32 = unsafe { (PORT.enter)() };
     }
 
     /// One exported function of the port.
@@ -499,39 +495,36 @@ mod native {
             let call = *self
                 .call
                 .get_or_init(|| unsafe { symbol(&PORT.library, self.name) });
-            // A destructor may run while the thread's own values are being dropped.
-            let bytes = OUT
-                .try_with(|out| ask(call, handle, &args.0, &mut out.borrow_mut()))
-                .unwrap_or_else(|_| ask(call, handle, &args.0, &mut vec![0; FIRST_REPLY]));
+            // This one has nothing to drop, so a destructor finds it too.
+            ENTERED.with(|_| ());
+            let mut bytes = spare();
+            let len = run(call, handle, &args.0, FIRST_REPLY, &mut bytes);
+            if len > bytes.len() {
+                // The reply waits on the Blood side, under the handle written to `bytes`.
+                let waiting = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                run(PORT.take, waiting, &[], len, &mut bytes);
+            }
             Reply { bytes, at: 0 }
         }
     }
 
-    fn ask(call: Call, handle: u64, args: &[u8], out: &mut [u8]) -> Vec<u8> {
-        let len = run(call, handle, args, out);
-        if len <= out.len() {
-            let mut reply = spare();
-            reply.extend_from_slice(&out[..len]);
-            return reply;
-        }
-        // The reply waits on the Blood side, under the handle written to `out`.
-        let waiting = u64::from_le_bytes(out[..8].try_into().unwrap());
-        let mut whole = vec![0; len];
-        run(PORT.take, waiting, &[], &mut whole);
-        whole
-    }
-
-    fn run(call: Call, handle: u64, args: &[u8], out: &mut [u8]) -> usize {
+    /// Blood writes the reply straight into `out`, which gets room for at least `room` bytes. Returns
+    /// the reply's length: when it is more than `out` holds, only the handle of the reply is there.
+    fn run(call: Call, handle: u64, args: &[u8], room: usize, out: &mut Vec<u8>) -> usize {
+        out.clear();
+        out.reserve(room);
         // SAFETY: both buffers live through the call and do not overlap; Blood checks its bounds.
         let len = unsafe {
-            call(handle, args.as_ptr(), args.len(), out.as_mut_ptr(), out.len())
-        };
+            call(handle, args.as_ptr(), args.len(), out.as_mut_ptr(), out.capacity())
+        } as usize;
         // SAFETY: plain reads of this thread's trap record.
         if unsafe { (PORT.trap_code)() } != 0 {
             let message = unsafe { CStr::from_ptr((PORT.trap_message)()) };
             panic!("{}", message.to_string_lossy());
         }
-        len as usize
+        // SAFETY: Blood wrote the reply, or the 8 bytes of its handle.
+        unsafe { out.set_len(if len <= out.capacity() { len } else { 8 }) };
+        len
     }
 }
 

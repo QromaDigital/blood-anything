@@ -837,7 +837,7 @@ pub fn napi_rs(m: &Manifest, api: &PortApi) -> String {
     for f in fns {
         out.push_str(&f.rust);
     }
-    out
+    out + &crate::codegen_quick::napi_rs(m, api)
 }
 
 /// The functions `index.cjs` sends over the wire: their wrapper also refuses lone surrogates and
@@ -883,6 +883,7 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
         &names,
     );
     out.push_str(WIRE_CJS);
+    out.push_str(crate::codegen_quick::runtime_cjs(m, api));
     for f in &fns {
         let n = f.params.len();
         let names: Vec<String> = (0..n).map(|i| format!("a{i}")).collect();
@@ -913,13 +914,14 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
         // `Maximum call stack size exceeded` for every string, because its own lone-surrogate
         // guard called the wrapper. A computed key keeps `Function#name` (and quotes
         // `__proto__`, which a literal key would not make a property).
+        let (quick, tried) = crate::codegen_quick::wrapper_cjs(m, api, f.port);
         let _ = write!(
             out,
             "\n// `{js}`: binary wire; the JSON version handles inputs of other shapes.\n{{\n\
              const json = module.exports.{js}\nconst call = native.{wire_js}\n\
              const encode = ({args}) => {{\nat = 0\n{enc}return true\n}}\n\
              const decode = () => {{\nlet t\n{dec}return t\n}}\n\
-             module.exports.{js} = {{ [{key}]: function ({args}) {{\n{checks}  try {{\n    \
+             {quick}module.exports.{js} = {{ [{key}]: function ({args}) {{\n{tried}{checks}  try {{\n    \
              if (arguments.length <= {n} && !busy) {{\n      busy = true\n      try {{\n        \
              if (encode({args}) && wireCall(call)) return decode()\n      }} finally {{\n        \
              busy = false\n      }}\n    }}\n    \

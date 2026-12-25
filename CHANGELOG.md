@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.7
+
+- **Small calls from Node are about as fast as with rust-anything, or faster.** A TS/JS port is now also
+  compiled to WebAssembly, inside the same `.node` file, and calls with numbers, booleans, short text and
+  short lists of numbers run there without leaving JavaScript. On a Windows PC `gcd(1071, 462)` went from
+  225 to 114 ns, against 139 ns with rust-anything 6.4.0, and a slug of 10 characters from 548 to 377 ns,
+  against 517 ns.
+- Everything else still goes to the native library: longer arguments, other types, errors, crashes,
+  functions that take long, and ports that reach outside themselves (`std.os`, `extern`, the clock).
+- **Every native call is cheaper**, in all languages: the reply is written once instead of copied. That
+  took about 15 of 100 ns off a small one.
+
+Run `blood-anything refresh` and then `build` on an existing port to get this.
+
 ## 0.1.6
 
 - **Fixed:** `diff --profile android` failed on Android 11, which does not let adb read the folder the

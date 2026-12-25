@@ -69,21 +69,23 @@ with Blood yet.
 ## Speed next to Rust
 
 The same functions, ported once to Blood with this tool and once to Rust with rust-anything 6.4.0,
-called from Node on the same Windows PC through N-API. Best of nine rounds, crossing included. The
-Blood column is version 0.1.2, which copies text and lists of numbers across in one step.
+called from Node on the same Windows PC. Best of nine rounds, crossing included. The Blood column is
+version 0.1.7, which runs small calls in WebAssembly and the others through N-API.
 
 | Function and input | Node | Blood | Rust |
 | --- | --- | --- | --- |
-| Edit distance, 256 characters | 789 µs | 92 µs | 87 µs |
-| Edit distance, 10 characters | 1.9 µs | 0.76 µs | 0.72 µs |
-| Slug, 1,000 characters | 10.5 µs | 4.4 µs | 12.6 µs |
-| Slug, 10 characters | 0.12 µs | 0.77 µs | 0.47 µs |
-| Mean of 50,000 numbers | 154 µs | 181 µs | 394 µs |
-| Greatest common divisor | 0.02 µs | 0.23 µs | 0.14 µs |
+| Edit distance, 256 characters | 834 µs | 96 µs | 89 µs |
+| Edit distance, 10 characters | 1.9 µs | 0.66 µs | 0.71 µs |
+| Slug, 1,000 characters | 11.3 µs | 4.6 µs | 13.7 µs |
+| Slug, 10 characters | 0.12 µs | 0.38 µs | 0.52 µs |
+| Mean of 50,000 numbers | 154 µs | 177 µs | 375 µs |
+| Mean of 10 numbers | 0.04 µs | 0.21 µs | 0.21 µs |
+| Greatest common divisor | 0.02 µs | 0.11 µs | 0.14 µs |
 
-So heavy work is close to Rust, and a function that does very little is slower than in Node with
-either language, because the call has to leave JavaScript. Port the function that holds the loop. The
-slug is written over bytes in Blood and over characters in Rust, which is part of its difference.
+So Blood is ahead of Rust or level with it here, except in the long edit distance, where it is 5 to 10%
+slower. A function that does very little is still slower than in Node with either language, because the
+call has to leave JavaScript or cross into WebAssembly. Port the function that holds the loop. The slug
+is written over bytes in Blood and over characters in Rust, which is part of its difference.
 
 A batch (`--batch`) gives the biggest gain: it crosses once and runs on all cores. The edit distance
 of one text to many, on the same PC with 12 threads:

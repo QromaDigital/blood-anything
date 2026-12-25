@@ -41,6 +41,7 @@ pub mod codegen_kotlin;
 pub mod codegen_php;
 pub mod codegen_powershell;
 pub mod codegen_py;
+pub mod codegen_quick;
 pub mod codegen_ruby;
 pub mod codegen_swift;
 pub mod codegen_tswire;

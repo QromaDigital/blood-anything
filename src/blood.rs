@@ -26,7 +26,7 @@ pub const SIGNATURES: &str = "src/port.rs";
 pub const RUNTIME: &str = "src/port/blood.rs";
 /// What `src/port/blood.rs` embeds, by the target Cargo compiles for.
 const LIBRARY: &str = ".blood-anything/port.cdylib";
-const WASM: &str = ".blood-anything/port.wasm";
+pub const WASM: &str = ".blood-anything/port.wasm";
 pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
 const RUNTIME_RS: &str = include_str!("blood/runtime.rs.in");
@@ -1022,6 +1022,10 @@ pub fn generate(manifest: &Manifest, source: &str, blood: &str) -> Result<Option
     if regexp {
         extra.push_str(REGEXP_RS);
     }
+    extra.push_str(&crate::codegen_quick::runtime_rs(
+        manifest,
+        &crate::codegen::parse_port(&signatures),
+    ));
     let mut glue = GLUE_BLOOD.replace("{NAMESPACE}", &namespace);
     for (ty, wide) in [
         ("u16", ".to_u64()"),
@@ -1719,7 +1723,65 @@ pub fn build(crate_dir: &Path, target: Option<&str>) -> Result<()> {
         &made,
         target,
     )?;
-    install(&made, &file)
+    install(&made, &file)?;
+    if target.is_none() {
+        build_quick(crate_dir, &manifest)?;
+    }
+    Ok(())
+}
+
+/// The WebAssembly that small calls from Node run in. A port that cannot have it gets an empty file,
+/// and the native library answers all its calls.
+fn build_quick(crate_dir: &Path, manifest: &Manifest) -> Result<()> {
+    let signatures = std::fs::read_to_string(crate_dir.join(SIGNATURES))?;
+    if !crate::codegen_quick::uses(manifest, &crate::codegen::parse_port(&signatures)) {
+        return Ok(());
+    }
+    let file = crate_dir.join(WASM);
+    let made = crate_dir.join(".blood-anything/blood-build/port.wasm");
+    if only_computes(crate_dir)? {
+        let built = compile(
+            &mut command(crate_dir)?,
+            &namespace(manifest),
+            &made,
+            Some(WASM_TARGET),
+        )
+        .and_then(|()| install(&made, &file));
+        let Err(e) = built else {
+            return Ok(());
+        };
+        eprintln!(
+            "Note: the port does not build as WebAssembly, so its small calls take the slower native route: {e:#}"
+        );
+    }
+    if std::fs::metadata(&file).map_or(true, |known| known.len() > 0) {
+        std::fs::write(&file, []).with_context(|| format!("writing {}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// Every Blood file under `src/` that is not generated, in its subfolders too.
+fn only_computes(crate_dir: &Path) -> Result<bool> {
+    let generated: Vec<PathBuf> = [GLUE, PINNED]
+        .into_iter()
+        .chain(helpers(crate::lang::Lang::Ts).iter().map(|(path, _)| *path))
+        .map(|path| crate_dir.join(path))
+        .collect();
+    let mut folders = vec![crate_dir.join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "blood")
+                && !generated.contains(&path)
+                && !crate::codegen_quick::only_computes(&std::fs::read_to_string(&path)?)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The module with its stack pointer, the linker's first global, exported: `src/port/blood.rs`
